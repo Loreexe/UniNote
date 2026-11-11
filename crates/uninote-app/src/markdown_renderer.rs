@@ -4,23 +4,63 @@
 //! in Pango Markup e individua i blocchi matematici LaTeX (`$$...$$` e `$inline$`)
 //! per il disegno vettoriale composito su contesti Cairo.
 
-use crate::math_renderer::render_latex_to_surface;
+use crate::math_renderer::render_latex_styled;
 use gtk4::cairo;
 use gtk4::pango;
 use std::borrow::Cow;
 use uninote_core::model::{TextItem, TextLayer};
 
-/// Rappresentazione di un blocco di contenuto all'interno di una casella di testo.
-#[derive(Debug, Clone)]
+/// Frammento inline all'interno di un blocco tipografico (paragrafo, titolo o elenco).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InlineSpan {
+    /// Frammento di testo formattato con Pango Markup (grassetto, corsivo, codice, entità XML).
+    Text(String),
+    /// Formula matematica LaTeX inline (sintassi LaTeX pura senza delimitatori '$').
+    Math(String),
+}
+
+impl InlineSpan {
+    /// Restituisce il contenuto testuale o la formula del frammento.
+    pub fn content(&self) -> &str {
+        match self {
+            InlineSpan::Text(s) | InlineSpan::Math(s) => s,
+        }
+    }
+
+    /// Restituisce true se il frammento è una formula matematica LaTeX.
+    pub fn is_math(&self) -> bool {
+        matches!(self, InlineSpan::Math(_))
+    }
+}
+
+/// Rappresentazione di un blocco di contenuto all'interno di una casella di testo o foglio.
+#[derive(Debug, Clone, PartialEq)]
 pub enum ParsedBlock {
-    /// Paragrafo o titolo tipografico formattato con Pango Markup.
+    /// Paragrafo o titolo tipografico formattato con solo Pango Markup (per retrocompatibilità).
     Markup {
         text: String,
         font_size: f64,
         is_heading: bool,
     },
+    /// Paragrafo tipografico contenente uno o più frammenti inline (testo e/o formule matematiche).
+    Paragraph {
+        spans: Vec<InlineSpan>,
+        font_size: f64,
+        is_heading: bool,
+    },
     /// Formula matematica a blocco centrato (`$$ ... $$`).
     MathDisplay { latex: String },
+}
+
+impl ParsedBlock {
+    /// Restituisce la dimensione del font associata al blocco.
+    pub fn font_size(&self, base_font_size: f64) -> f64 {
+        match self {
+            ParsedBlock::Markup { font_size, .. } => *font_size,
+            ParsedBlock::Paragraph { font_size, .. } => *font_size,
+            ParsedBlock::MathDisplay { .. } => base_font_size * 1.3,
+        }
+    }
 }
 
 /// Esegue l'escape dei caratteri speciali XML per generare Pango Markup valido.
@@ -81,11 +121,175 @@ pub fn markdown_line_to_pango(line: &str) -> String {
     s
 }
 
+/// Verifica se il carattere al byte index `byte_idx` è preceduto da un numero dispari di backslash (escaped).
+pub fn is_char_escaped(s: &str, byte_idx: usize) -> bool {
+    if byte_idx >= s.len() {
+        return false;
+    }
+    let bytes = s.as_bytes();
+    let mut backslash_count = 0;
+    let mut j = byte_idx;
+    while j > 0 && bytes[j - 1] == b'\\' {
+        backslash_count += 1;
+        j -= 1;
+    }
+    backslash_count % 2 == 1
+}
+
+/// Converte sequenze di escape `\$` (precedute da un numero dispari di backslash) in caratteri letterali `$`.
+/// Se il dollaro è preceduto da un numero pari di backslash (es. `\\$`), il dollaro NON è escaped
+/// e i backslash vengono preservati coerentemente con `is_char_escaped`.
+pub fn unescape_dollars(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut backslash_count = 0;
+
+    for c in s.chars() {
+        if c == '\\' {
+            backslash_count += 1;
+        } else if c == '$' {
+            if backslash_count % 2 == 1 {
+                // Numero dispari di backslash: il dollaro è escaped (\$ -> $)
+                for _ in 0..backslash_count - 1 {
+                    out.push('\\');
+                }
+                out.push('$');
+            } else {
+                // Numero pari di backslash: il dollaro NON è escaped (es. \\$)
+                for _ in 0..backslash_count {
+                    out.push('\\');
+                }
+                out.push('$');
+            }
+            backslash_count = 0;
+        } else {
+            for _ in 0..backslash_count {
+                out.push('\\');
+            }
+            backslash_count = 0;
+            out.push(c);
+        }
+    }
+
+    for _ in 0..backslash_count {
+        out.push('\\');
+    }
+
+    out
+}
+
+/// Scompone una singola riga di testo in frammenti inline di testo formattato (Pango Markup) e formule LaTeX.
+pub fn tokenize_inline_spans(line: &str) -> Vec<InlineSpan> {
+    let mut spans = Vec::new();
+    let mut last_idx = 0;
+    let mut i = 0;
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+
+    while i < len {
+        if bytes[i] == b'$' && !is_char_escaped(line, i) {
+            // Se incontra un doppio dollaro $$ inline non vuoto, saltalo per evitare parsing anomalo
+            if i + 1 < len && bytes[i + 1] == b'$' && !is_char_escaped(line, i + 1) {
+                i += 2;
+                continue;
+            }
+
+            // Ricerca del delimitatore di chiusura '$' non preceduto da backslash
+            let open_idx = i;
+            let mut close_idx = None;
+            let mut j = open_idx + 1;
+
+            while j < len {
+                if bytes[j] == b'$' && !is_char_escaped(line, j) {
+                    if j + 1 < len && bytes[j + 1] == b'$' && !is_char_escaped(line, j + 1) {
+                        j += 2;
+                        continue;
+                    }
+                    close_idx = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+
+            if let Some(end_idx) = close_idx {
+                let inner = &line[open_idx + 1..end_idx];
+                let followed_by_digit = end_idx + 1 < len && bytes[end_idx + 1].is_ascii_digit();
+                let invalid_end_char = inner.ends_with('-')
+                    || inner.ends_with('+')
+                    || inner.ends_with('/')
+                    || inner.ends_with('*')
+                    || inner.ends_with('~')
+                    || inner.ends_with('=')
+                    || inner.ends_with('(');
+
+                // Regola Obsidian/Pandoc:
+                // 1. non vuoto
+                // 2. nessun spazio a ridosso dei delimitatori (apertura e chiusura)
+                // 3. il dollaro di chiusura non deve essere immediatamente seguito da cifre numeriche (evita falsi positivi di valuta $10-$20)
+                // 4. la formula non deve terminare con operatori incompleti o punteggiatura di range (es. 10-)
+                if !inner.is_empty()
+                    && !inner.starts_with(' ')
+                    && !inner.ends_with(' ')
+                    && !followed_by_digit
+                    && !invalid_end_char
+                {
+                    // 1. Emetti il frammento di testo precedente
+                    if open_idx > last_idx {
+                        let text_chunk = &line[last_idx..open_idx];
+                        let processed = markdown_line_to_pango(&unescape_dollars(text_chunk));
+                        if !processed.is_empty() {
+                            spans.push(InlineSpan::Text(processed));
+                        }
+                    }
+                    // 2. Emetti la formula matematica LaTeX (raw, senza escape XML)
+                    spans.push(InlineSpan::Math(inner.to_string()));
+                    last_idx = end_idx + 1;
+                    i = last_idx;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    // Emetti l'eventuale porzione finale di testo
+    if last_idx < len {
+        let text_chunk = &line[last_idx..len];
+        let processed = markdown_line_to_pango(&unescape_dollars(text_chunk));
+        if !processed.is_empty() {
+            spans.push(InlineSpan::Text(processed));
+        }
+    }
+
+    if spans.is_empty() && !line.is_empty() {
+        spans.push(InlineSpan::Text(markdown_line_to_pango(&unescape_dollars(
+            line,
+        ))));
+    }
+
+    spans
+}
+
 /// Scompone il testo grezzo di una casella in blocchi tipografici e formule matematiche.
 pub fn parse_text_blocks(raw_text: &str, base_font_size: f64) -> Vec<ParsedBlock> {
+    let safe_base_size = if base_font_size.is_finite() && base_font_size > 0.0 {
+        base_font_size.clamp(4.0, 288.0)
+    } else {
+        14.0
+    };
     let mut blocks = Vec::new();
     let lines: Vec<&str> = raw_text.lines().collect();
     let mut idx = 0;
+
+    if lines.is_empty() {
+        if !raw_text.is_empty() {
+            blocks.push(ParsedBlock::Paragraph {
+                spans: vec![InlineSpan::Text(String::new())],
+                font_size: safe_base_size,
+                is_heading: false,
+            });
+        }
+        return blocks;
+    }
 
     while idx < lines.len() {
         let line = lines[idx].trim();
@@ -124,7 +328,7 @@ pub fn parse_text_blocks(raw_text: &str, base_font_size: f64) -> Vec<ParsedBlock
                         idx += 1;
                     }
                 }
-                let full_latex = math_lines.join(" ");
+                let full_latex = math_lines.join("\n");
                 if !full_latex.is_empty() {
                     blocks.push(ParsedBlock::MathDisplay { latex: full_latex });
                 }
@@ -132,41 +336,45 @@ pub fn parse_text_blocks(raw_text: &str, base_font_size: f64) -> Vec<ParsedBlock
             }
         }
 
-        // 2. Titoli Markdown: #, ##, ###
+        // 2. Titoli Markdown: #, ##, ### (supportano formule inline nel titolo)
         if let Some(title) = line.strip_prefix("### ") {
-            blocks.push(ParsedBlock::Markup {
-                text: format!("<b>{}</b>", markdown_line_to_pango(title)),
-                font_size: base_font_size * 1.18,
+            let spans = tokenize_inline_spans(title);
+            blocks.push(ParsedBlock::Paragraph {
+                spans,
+                font_size: safe_base_size * 1.18,
                 is_heading: true,
             });
             idx += 1;
             continue;
         }
         if let Some(title) = line.strip_prefix("## ") {
-            blocks.push(ParsedBlock::Markup {
-                text: format!("<b>{}</b>", markdown_line_to_pango(title)),
-                font_size: base_font_size * 1.35,
+            let spans = tokenize_inline_spans(title);
+            blocks.push(ParsedBlock::Paragraph {
+                spans,
+                font_size: safe_base_size * 1.35,
                 is_heading: true,
             });
             idx += 1;
             continue;
         }
         if let Some(title) = line.strip_prefix("# ") {
-            blocks.push(ParsedBlock::Markup {
-                text: format!("<b>{}</b>", markdown_line_to_pango(title)),
-                font_size: base_font_size * 1.6,
+            let spans = tokenize_inline_spans(title);
+            blocks.push(ParsedBlock::Paragraph {
+                spans,
+                font_size: safe_base_size * 1.6,
                 is_heading: true,
             });
             idx += 1;
             continue;
         }
 
-        // 3. Elenchi puntati: - elemento o * elemento
+        // 3. Elenchi puntati: - elemento o * elemento (supportano formule inline)
         if line.starts_with("- ") || line.starts_with("* ") {
             let bullet_line = format!("• {}", &line[2..]);
-            blocks.push(ParsedBlock::Markup {
-                text: markdown_line_to_pango(&bullet_line),
-                font_size: base_font_size,
+            let spans = tokenize_inline_spans(&bullet_line);
+            blocks.push(ParsedBlock::Paragraph {
+                spans,
+                font_size: safe_base_size,
                 is_heading: false,
             });
             idx += 1;
@@ -174,17 +382,674 @@ pub fn parse_text_blocks(raw_text: &str, base_font_size: f64) -> Vec<ParsedBlock
         }
 
         // 4. Paragrafo ordinario
-        if !line.is_empty() {
-            blocks.push(ParsedBlock::Markup {
-                text: markdown_line_to_pango(line),
-                font_size: base_font_size,
-                is_heading: false,
-            });
+        if line.is_empty() {
+            idx += 1;
+            continue;
         }
+        let spans = tokenize_inline_spans(line);
+        blocks.push(ParsedBlock::Paragraph {
+            spans,
+            font_size: safe_base_size,
+            is_heading: false,
+        });
         idx += 1;
     }
 
     blocks
+}
+
+/// Disegna una formula inline allineata alla baseline della riga di testo Pango.
+pub fn draw_inline_math(
+    cr: &cairo::Context,
+    latex: &str,
+    x: f64,
+    line_baseline_y: f64,
+    font_size: f64,
+    color: [f64; 4],
+) -> f64 {
+    let safe_size = if font_size.is_finite() && font_size > 0.0 {
+        font_size.clamp(4.0, 288.0)
+    } else {
+        14.0
+    };
+
+    match render_latex_styled(latex, safe_size, color, false) {
+        Ok(math) => {
+            let surf_w = math.surface.width() as f64;
+            let surf_h = math.surface.height() as f64;
+            if surf_w <= 0.0 || surf_h <= 0.0 {
+                return 0.0;
+            }
+
+            let draw_y = line_baseline_y - math.baseline_pt;
+
+            let _ = cr.save();
+            cr.translate(x, draw_y);
+            cr.scale(math.width_pt / surf_w, math.height_pt / surf_h);
+            let _ = cr.set_source_surface(&math.surface, 0.0, 0.0);
+            let pattern = cr.source();
+            pattern.set_filter(cairo::Filter::Bilinear);
+            let _ = cr.paint();
+            let _ = cr.restore();
+
+            math.width_pt
+        }
+        Err(_) => {
+            let layout = pangocairo::functions::create_layout(cr);
+            let mut desc = pango::FontDescription::new();
+            desc.set_family("monospace");
+            desc.set_size((safe_size * 0.9 * pango::SCALE as f64).round() as i32);
+            layout.set_font_description(Some(&desc));
+            layout.set_markup(&format!(
+                "<span foreground=\"#E05555\">${}$</span>",
+                escape_pango(latex)
+            ));
+
+            let baseline_pango = layout.baseline() as f64 / pango::SCALE as f64;
+            let draw_y = line_baseline_y - baseline_pango;
+
+            let _ = cr.save();
+            cr.move_to(x, draw_y);
+            pangocairo::functions::show_layout(cr, &layout);
+            let _ = cr.restore();
+
+            let (w, _) = layout.pixel_size();
+            (w as f64).max(0.0)
+        }
+    }
+}
+
+/// Disegna una formula a blocco centrata orizzontalmente nello spazio disponibile.
+pub fn draw_display_math(
+    cr: &cairo::Context,
+    latex: &str,
+    min_x: f64,
+    cur_y: f64,
+    available_w: f64,
+    font_size: f64,
+    color: [f64; 4],
+) -> f64 {
+    let safe_size = if font_size.is_finite() && font_size > 0.0 {
+        font_size.clamp(4.0, 288.0)
+    } else {
+        14.0
+    };
+    let safe_available_w = if available_w.is_finite() && available_w > 0.0 {
+        available_w
+    } else {
+        20.0
+    };
+    let safe_min_x = if min_x.is_finite() { min_x } else { 0.0 };
+    let safe_cur_y = if cur_y.is_finite() { cur_y } else { 0.0 };
+
+    match render_latex_styled(latex, safe_size, color, true) {
+        Ok(math) => {
+            let surf_w = math.surface.width() as f64;
+            let surf_h = math.surface.height() as f64;
+            if surf_w <= 0.0 || surf_h <= 0.0 {
+                return 0.0;
+            }
+
+            let scale_fit = if math.width_pt > safe_available_w {
+                safe_available_w / math.width_pt
+            } else {
+                1.0
+            };
+            let actual_w = math.width_pt * scale_fit;
+            let actual_h = math.height_pt * scale_fit;
+
+            let draw_x = safe_min_x + (safe_available_w - actual_w) * 0.5;
+            let draw_y = safe_cur_y + 8.0;
+
+            let _ = cr.save();
+            cr.translate(draw_x, draw_y);
+            cr.scale(
+                (math.width_pt / surf_w) * scale_fit,
+                (math.height_pt / surf_h) * scale_fit,
+            );
+            let _ = cr.set_source_surface(&math.surface, 0.0, 0.0);
+            let pattern = cr.source();
+            pattern.set_filter(cairo::Filter::Bilinear);
+            let _ = cr.paint();
+            let _ = cr.restore();
+
+            actual_h + 16.0
+        }
+        Err(err_msg) => {
+            let layout = pangocairo::functions::create_layout(cr);
+            let mut desc = pango::FontDescription::new();
+            desc.set_family("monospace");
+            desc.set_size((safe_size * 0.85 * pango::SCALE as f64).round() as i32);
+            layout.set_font_description(Some(&desc));
+            layout.set_markup(&format!(
+                "<span foreground=\"#E05555\">$$ {} $$</span>\n<span size=\"smaller\" foreground=\"#888888\">{}</span>",
+                escape_pango(latex),
+                escape_pango(&err_msg)
+            ));
+            layout.set_width((safe_available_w * pango::SCALE as f64).round() as i32);
+            layout.set_wrap(pango::WrapMode::WordChar);
+
+            let (w, h) = layout.pixel_size();
+            let w = (w as f64).min(safe_available_w).max(0.0);
+            let h = (h as f64).max(0.0);
+            let draw_x = safe_min_x + (safe_available_w - w) * 0.5;
+            let draw_y = safe_cur_y + 8.0;
+
+            let card_w = (w + 12.0).max(4.0);
+            let card_h = (h + 8.0).max(4.0);
+            let corner_r = 4.0f64.min(card_w * 0.25).min(card_h * 0.25);
+
+            let _ = cr.save();
+            cr.set_source_rgba(0.9, 0.2, 0.2, 0.08);
+            draw_rounded_rect(cr, draw_x - 6.0, draw_y - 4.0, card_w, card_h, corner_r);
+            let _ = cr.fill();
+            cr.set_source_rgba(0.9, 0.2, 0.2, 0.35);
+            cr.set_line_width(1.0);
+            draw_rounded_rect(cr, draw_x - 6.0, draw_y - 4.0, card_w, card_h, corner_r);
+            let _ = cr.stroke();
+
+            cr.move_to(draw_x, draw_y);
+            cr.set_source_rgba(0.9, 0.2, 0.2, 1.0);
+            pangocairo::functions::show_layout(cr, &layout);
+            let _ = cr.restore();
+
+            h + 24.0
+        }
+    }
+}
+
+/// Helper per estrarre il nome di un tag XML da una stringa di apertura (es. "b" da "<b>" o "span" da "<span ...>").
+fn extract_pango_tag_name(open_tag: &str) -> Option<&str> {
+    let s = open_tag.strip_prefix('<')?;
+    let without_slash = s.strip_prefix('/').unwrap_or(s);
+    let name_end = without_slash
+        .find(|c: char| c.is_whitespace() || c == '>' || c == '/')
+        .unwrap_or(without_slash.len());
+    if name_end > 0 {
+        Some(&without_slash[..name_end])
+    } else {
+        None
+    }
+}
+
+/// Genera la stringa di chiusura per tutti i tag XML correntemente aperti in ordine inverso (LIFO).
+fn active_pango_close_tags(open_tags: &[String]) -> String {
+    let mut close = String::new();
+    for tag in open_tags.iter().rev() {
+        if let Some(tag_name) = extract_pango_tag_name(tag) {
+            close.push_str("</");
+            close.push_str(tag_name);
+            close.push('>');
+        }
+    }
+    close
+}
+
+/// Token per frammenti di testo Pango con markup bilanciato per singola parola o carattere.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarkupWordToken {
+    /// Frammento XML valido e autoconclusivo per Pango (es. `<b>Passo </b>`).
+    pub markup: String,
+    /// Testo puro corrispondente senza tag XML (es. `"Passo "`).
+    pub plain_text: String,
+}
+
+/// Suddivide una stringa di Pango Markup in token autoconclusivi (per parola o per carattere),
+/// bilanciando automaticamente i tag XML aperti su ogni confine di token ed evitando la rottura di tag o entità.
+pub fn split_markup_tokens(markup: &str, by_char: bool) -> Vec<MarkupWordToken> {
+    let mut open_tags: Vec<String> = Vec::new();
+    let mut tokens: Vec<MarkupWordToken> = Vec::new();
+    let mut cur_markup: Vec<String> = Vec::new();
+    let mut cur_plain = String::new();
+    let bytes = markup.as_bytes();
+    let n = bytes.len();
+    let mut i = 0;
+
+    while i < n {
+        if bytes[i] == b'<' {
+            if let Some(close_offset) = markup[i..].find('>') {
+                let close_pos = i + close_offset;
+                let tag_str = &markup[i..=close_pos];
+                if tag_str.starts_with("</") {
+                    if let Some(close_name) = extract_pango_tag_name(tag_str) {
+                        if let Some(pos) = open_tags.iter().rposition(|t| {
+                            extract_pango_tag_name(t).is_some_and(|name| name == close_name)
+                        }) {
+                            open_tags.remove(pos);
+                        }
+                    }
+                    cur_markup.push(tag_str.to_string());
+                } else if tag_str.ends_with("/>") {
+                    cur_markup.push(tag_str.to_string());
+                } else {
+                    open_tags.push(tag_str.to_string());
+                    cur_markup.push(tag_str.to_string());
+                }
+                i = close_pos + 1;
+                continue;
+            }
+        }
+
+        // Gestione entità XML (es. &amp;, &lt;, &gt;)
+        if bytes[i] == b'&' {
+            if let Some(semi_offset) = markup[i..].find(';') {
+                if semi_offset <= 10 {
+                    let ent_str = &markup[i..=i + semi_offset];
+                    cur_markup.push(ent_str.to_string());
+                    cur_plain.push_str(ent_str);
+                    i += semi_offset + 1;
+                    if by_char {
+                        let full_markup = format!(
+                            "{}{}",
+                            cur_markup.join(""),
+                            active_pango_close_tags(&open_tags)
+                        );
+                        tokens.push(MarkupWordToken {
+                            markup: full_markup,
+                            plain_text: std::mem::take(&mut cur_plain),
+                        });
+                        cur_markup = open_tags.clone();
+                    }
+                    continue;
+                }
+            }
+        }
+
+        let ch = markup[i..].chars().next().unwrap_or(' ');
+        let ch_len = ch.len_utf8();
+        if !by_char && ch == ' ' {
+            cur_markup.push(" ".to_string());
+            cur_plain.push(' ');
+            let full_markup = format!(
+                "{}{}",
+                cur_markup.join(""),
+                active_pango_close_tags(&open_tags)
+            );
+            tokens.push(MarkupWordToken {
+                markup: full_markup,
+                plain_text: std::mem::take(&mut cur_plain),
+            });
+            cur_markup = open_tags.clone();
+        } else if by_char {
+            cur_markup.push(ch.to_string());
+            cur_plain.push(ch);
+            let full_markup = format!(
+                "{}{}",
+                cur_markup.join(""),
+                active_pango_close_tags(&open_tags)
+            );
+            tokens.push(MarkupWordToken {
+                markup: full_markup,
+                plain_text: std::mem::take(&mut cur_plain),
+            });
+            cur_markup = open_tags.clone();
+        } else {
+            cur_markup.push(ch.to_string());
+            cur_plain.push(ch);
+        }
+        i += ch_len;
+    }
+
+    if !cur_plain.is_empty() {
+        let full_markup = format!(
+            "{}{}",
+            cur_markup.join(""),
+            active_pango_close_tags(&open_tags)
+        );
+        tokens.push(MarkupWordToken {
+            markup: full_markup,
+            plain_text: cur_plain,
+        });
+    }
+
+    tokens
+}
+
+enum SpanTokenKind<'a> {
+    Text(String),
+    Math(&'a str),
+}
+
+struct SpanToken<'a> {
+    kind: SpanTokenKind<'a>,
+    width: f64,
+    height: f64,
+    baseline: f64,
+}
+
+struct ParagraphRenderConfig {
+    font_size: f64,
+    is_heading: bool,
+    margin_x: f64,
+    start_y: f64,
+    max_text_w: f64,
+    color: [f64; 4],
+    draw: bool,
+}
+
+fn render_or_measure_paragraph_spans(
+    cr: &cairo::Context,
+    spans: &[InlineSpan],
+    cfg: &ParagraphRenderConfig,
+) -> f64 {
+    let safe_font_size = if cfg.font_size.is_finite() && cfg.font_size > 0.0 {
+        cfg.font_size.clamp(4.0, 288.0)
+    } else {
+        14.0
+    };
+
+    if spans.is_empty() {
+        let layout = pangocairo::functions::create_layout(cr);
+        let mut desc = pango::FontDescription::new();
+        desc.set_family("sans-serif");
+        desc.set_size((safe_font_size * pango::SCALE as f64).round() as i32);
+        if cfg.is_heading {
+            desc.set_weight(pango::Weight::Bold);
+        }
+        layout.set_font_description(Some(&desc));
+        let (_, pango_h) = layout.pixel_size();
+        return (pango_h as f64).max(safe_font_size * 1.35);
+    }
+
+    let has_math = spans.iter().any(|s| matches!(s, InlineSpan::Math(_)));
+    if !has_math {
+        let layout = pangocairo::functions::create_layout(cr);
+        let mut desc = pango::FontDescription::new();
+        desc.set_family("sans-serif");
+        desc.set_size((safe_font_size * pango::SCALE as f64).round() as i32);
+        if cfg.is_heading {
+            desc.set_weight(pango::Weight::Bold);
+        }
+        layout.set_font_description(Some(&desc));
+
+        let full_text: String = spans.iter().map(|s| s.content()).collect();
+        layout.set_markup(&full_text);
+        layout.set_width((cfg.max_text_w * pango::SCALE as f64).round() as i32);
+        layout.set_wrap(pango::WrapMode::WordChar);
+
+        if cfg.draw {
+            cr.set_source_rgba(cfg.color[0], cfg.color[1], cfg.color[2], cfg.color[3]);
+            cr.move_to(cfg.margin_x, cfg.start_y);
+            pangocairo::functions::show_layout(cr, &layout);
+        }
+
+        let (_, h) = layout.pixel_size();
+        return (h as f64).max(safe_font_size * 1.35);
+    }
+
+    let layout = pangocairo::functions::create_layout(cr);
+    let mut desc = pango::FontDescription::new();
+    desc.set_family("sans-serif");
+    desc.set_size((safe_font_size * pango::SCALE as f64).round() as i32);
+    if cfg.is_heading {
+        desc.set_weight(pango::Weight::Bold);
+    }
+    layout.set_font_description(Some(&desc));
+
+    let (_, pango_h) = layout.pixel_size();
+    let default_baseline = layout.baseline() as f64 / pango::SCALE as f64;
+    let default_h = (pango_h as f64)
+        .max(default_baseline)
+        .max(safe_font_size * 1.35);
+
+    let mut tokens: Vec<SpanToken> = Vec::new();
+    for span in spans {
+        match span {
+            InlineSpan::Text(txt) => {
+                let word_tokens = split_markup_tokens(txt, false);
+                for word_tok in word_tokens {
+                    layout.set_markup(&word_tok.markup);
+                    let (w, h) = layout.pixel_size();
+                    let w_pt = w as f64;
+                    let h_pt = h as f64;
+                    let base_pt = layout.baseline() as f64 / pango::SCALE as f64;
+
+                    tokens.push(SpanToken {
+                        kind: SpanTokenKind::Text(word_tok.markup),
+                        width: w_pt,
+                        height: h_pt,
+                        baseline: base_pt,
+                    });
+                }
+            }
+            InlineSpan::Math(latex) => {
+                match render_latex_styled(latex, safe_font_size, cfg.color, false) {
+                    Ok(math) => {
+                        tokens.push(SpanToken {
+                            kind: SpanTokenKind::Math(latex.as_str()),
+                            width: math.width_pt,
+                            height: math.height_pt,
+                            baseline: math.baseline_pt,
+                        });
+                    }
+                    Err(_) => {
+                        let fb_layout = pangocairo::functions::create_layout(cr);
+                        let mut fb_desc = pango::FontDescription::new();
+                        fb_desc.set_family("monospace");
+                        fb_desc.set_size((safe_font_size * 0.9 * pango::SCALE as f64) as i32);
+                        fb_layout.set_font_description(Some(&fb_desc));
+                        fb_layout.set_markup(&format!(
+                            "<span foreground=\"#E05555\">${}$</span>",
+                            escape_pango(latex)
+                        ));
+                        let (w, h) = fb_layout.pixel_size();
+                        let base_pt = fb_layout.baseline() as f64 / pango::SCALE as f64;
+                        tokens.push(SpanToken {
+                            kind: SpanTokenKind::Math(latex.as_str()),
+                            width: w as f64,
+                            height: h as f64,
+                            baseline: base_pt,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let mut lines: Vec<Vec<SpanToken>> = Vec::new();
+    let mut current_line: Vec<SpanToken> = Vec::new();
+    let mut current_line_w = 0.0;
+
+    for tok in tokens {
+        if current_line_w + tok.width <= cfg.max_text_w {
+            current_line_w += tok.width;
+            current_line.push(tok);
+        } else {
+            if !current_line.is_empty() {
+                lines.push(std::mem::take(&mut current_line));
+                current_line_w = 0.0;
+            }
+            if tok.width <= cfg.max_text_w || !matches!(tok.kind, SpanTokenKind::Text(_)) {
+                current_line_w = tok.width;
+                current_line.push(tok);
+            } else if let SpanTokenKind::Text(word) = tok.kind {
+                let char_tokens = split_markup_tokens(&word, true);
+                for char_tok in char_tokens {
+                    layout.set_markup(&char_tok.markup);
+                    let (cw, ch) = layout.pixel_size();
+                    let c_base = layout.baseline() as f64 / pango::SCALE as f64;
+                    let c_tok = SpanToken {
+                        kind: SpanTokenKind::Text(char_tok.markup),
+                        width: cw as f64,
+                        height: ch as f64,
+                        baseline: c_base,
+                    };
+                    if current_line_w > 0.0 && current_line_w + c_tok.width > cfg.max_text_w {
+                        lines.push(std::mem::take(&mut current_line));
+                        current_line_w = 0.0;
+                    }
+                    current_line_w += c_tok.width;
+                    current_line.push(c_tok);
+                }
+            }
+        }
+    }
+    if !current_line.is_empty() {
+        lines.push(current_line);
+    }
+
+    let start_y = cfg.start_y;
+    let mut cur_y = cfg.start_y;
+
+    for line in lines {
+        let mut line_max_above: f64 = default_baseline;
+        let mut line_max_below: f64 = default_h - default_baseline;
+
+        for tok in &line {
+            line_max_above = line_max_above.max(tok.baseline);
+            line_max_below = line_max_below.max(tok.height - tok.baseline);
+        }
+
+        let line_h = (line_max_above + line_max_below).max(default_h);
+        let line_baseline_y = cur_y + line_max_above;
+
+        if cfg.draw {
+            let mut cur_x = cfg.margin_x;
+            for tok in line {
+                match tok.kind {
+                    SpanTokenKind::Text(word) => {
+                        let item_y = line_baseline_y - tok.baseline;
+                        layout.set_markup(&word);
+                        cr.set_source_rgba(cfg.color[0], cfg.color[1], cfg.color[2], cfg.color[3]);
+                        cr.move_to(cur_x, item_y);
+                        pangocairo::functions::show_layout(cr, &layout);
+                        cur_x += tok.width;
+                    }
+                    SpanTokenKind::Math(latex) => {
+                        let adv = draw_inline_math(
+                            cr,
+                            latex,
+                            cur_x,
+                            line_baseline_y,
+                            safe_font_size,
+                            cfg.color,
+                        );
+                        cur_x += adv;
+                    }
+                }
+            }
+        }
+
+        cur_y += line_h;
+    }
+
+    (cur_y - start_y).max(default_h)
+}
+
+/// Calcola l'altezza naturale in punti tipografici di un `TextItem` dato il testo grezzo,
+/// la dimensione del font e la larghezza del riquadro, applicando il word-wrapping dinamico
+/// con Pango Cairo e `pango::WrapMode::WordChar`.
+pub fn measure_text_item_height(raw_text: &str, font_size: f64, width: f64) -> f64 {
+    let effective_width = if width.is_finite() && width > 20.0 {
+        width
+    } else {
+        20.0
+    };
+    let max_text_w = (effective_width - 16.0).max(20.0);
+    let base_size = if font_size.is_finite() && font_size > 0.0 {
+        font_size.clamp(4.0, 288.0)
+    } else {
+        14.0
+    };
+
+    let trimmed = raw_text.trim();
+    if trimmed.is_empty() {
+        return 28.0;
+    }
+
+    let blocks = parse_text_blocks(raw_text, base_size);
+    if blocks.is_empty() {
+        return 28.0;
+    }
+
+    let surface = match cairo::ImageSurface::create(cairo::Format::ARgb32, 1, 1) {
+        Ok(s) => s,
+        Err(_) => return (blocks.len() as f64 * (base_size * 1.4 + 6.0) + 16.0).max(28.0),
+    };
+    let cr = match cairo::Context::new(&surface) {
+        Ok(c) => c,
+        Err(_) => return (blocks.len() as f64 * (base_size * 1.4 + 6.0) + 16.0).max(28.0),
+    };
+
+    let mut total_h = 8.0;
+
+    for block in blocks {
+        match block {
+            ParsedBlock::MathDisplay { latex } => {
+                match render_latex_styled(&latex, base_size, [0.0, 0.0, 0.0, 1.0], true) {
+                    Ok(math) => {
+                        let scale = if math.width_pt > max_text_w {
+                            max_text_w / math.width_pt
+                        } else {
+                            1.0
+                        };
+                        let actual_h = math.height_pt * scale;
+                        total_h += actual_h + 16.0;
+                    }
+                    Err(err_msg) => {
+                        let layout = pangocairo::functions::create_layout(&cr);
+                        let mut desc = pango::FontDescription::new();
+                        desc.set_family("monospace");
+                        desc.set_size((base_size * 0.85 * pango::SCALE as f64).round() as i32);
+                        layout.set_font_description(Some(&desc));
+                        layout.set_markup(&format!(
+                            "<span foreground=\"#E05555\">$$ {} $$</span>\n<span size=\"smaller\" foreground=\"#888888\">{}</span>",
+                            escape_pango(&latex),
+                            escape_pango(&err_msg)
+                        ));
+                        layout.set_width((max_text_w * pango::SCALE as f64).round() as i32);
+                        layout.set_wrap(pango::WrapMode::WordChar);
+                        let (_, h) = layout.pixel_size();
+                        total_h += (h as f64) + 24.0;
+                    }
+                }
+            }
+            ParsedBlock::Paragraph {
+                spans,
+                font_size: block_font_size,
+                is_heading,
+            } => {
+                let cfg = ParagraphRenderConfig {
+                    font_size: block_font_size,
+                    is_heading,
+                    margin_x: 0.0,
+                    start_y: 0.0,
+                    max_text_w,
+                    color: [0.0, 0.0, 0.0, 1.0],
+                    draw: false,
+                };
+                let h = render_or_measure_paragraph_spans(&cr, &spans, &cfg);
+                total_h += h + 6.0;
+            }
+            ParsedBlock::Markup {
+                text,
+                font_size: block_font_size,
+                is_heading,
+            } => {
+                let safe_block_size = if block_font_size.is_finite() && block_font_size > 0.0 {
+                    block_font_size.clamp(4.0, 288.0)
+                } else {
+                    base_size
+                };
+                let layout = pangocairo::functions::create_layout(&cr);
+                let mut desc = pango::FontDescription::new();
+                desc.set_family("sans-serif");
+                desc.set_size((safe_block_size * pango::SCALE as f64).round() as i32);
+                if is_heading {
+                    desc.set_weight(pango::Weight::Bold);
+                }
+                layout.set_font_description(Some(&desc));
+                layout.set_markup(&text);
+                layout.set_width((max_text_w * pango::SCALE as f64).round() as i32);
+                layout.set_wrap(pango::WrapMode::WordChar);
+
+                let (_, h) = layout.pixel_size();
+                total_h += (h as f64) + 6.0;
+            }
+        }
+    }
+
+    total_h.max(28.0)
 }
 
 /// Disegna un `TextItem` (sia formula di fondo che casella di testo) sul contesto Cairo fornito.
@@ -192,68 +1057,11 @@ pub fn draw_text_item(cr: &cairo::Context, item: &TextItem, is_dark: bool) {
     let bbox = item.bbox.normalized();
     let width = bbox.width();
     let height = bbox.height();
-    if width <= 0.0 || height <= 0.0 {
+    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
         return;
     }
 
     let _ = cr.save();
-
-    // Disegno sfondo e bordo per caselle normali se presenti
-    if item.layer == TextLayer::Normal {
-        if let Some(fill) = item.background_fill {
-            cr.set_source_rgba(fill[0], fill[1], fill[2], fill[3]);
-            let r = 8.0f64.min(width * 0.1).min(height * 0.1);
-            draw_rounded_rect(cr, bbox.min_x, bbox.min_y, width, height, r);
-            let _ = cr.fill();
-        }
-        if let Some(border) = item.border_color {
-            cr.set_source_rgba(border[0], border[1], border[2], border[3]);
-            cr.set_line_width(1.0);
-            let r = 8.0f64.min(width * 0.1).min(height * 0.1);
-            draw_rounded_rect(cr, bbox.min_x, bbox.min_y, width, height, r);
-            let _ = cr.stroke();
-        }
-    }
-
-    // Se è una formula LaTeX pura sul layer di fondo
-    if item.layer == TextLayer::Underlay {
-        let trimmed = item.raw_text.trim();
-        let latex_content =
-            if trimmed.starts_with("$$") && trimmed.ends_with("$$") && trimmed.len() > 2 {
-                &trimmed[2..trimmed.len() - 2]
-            } else {
-                trimmed
-            };
-
-        if let Some(surf) = render_latex_to_surface(latex_content) {
-            let tex_w = surf.width() as f64;
-            let tex_h = surf.height() as f64;
-            if tex_w > 0.0 && tex_h > 0.0 {
-                // Centra la formula all'interno del bounding box
-                let target_w = tex_w.min(width);
-                let scale = target_w / tex_w;
-                let target_h = tex_h * scale;
-
-                let draw_x = bbox.min_x + (width - target_w) * 0.5;
-                let draw_y = bbox.min_y + (height - target_h) * 0.5;
-
-                let _ = cr.save();
-                cr.translate(draw_x, draw_y);
-                cr.scale(scale, scale);
-                let _ = cr.set_source_surface(&surf, 0.0, 0.0);
-                let _ = cr.paint();
-                let _ = cr.restore();
-            }
-            let _ = cr.restore();
-            return;
-        }
-    }
-
-    // Rendering tipografico a blocchi per caselle di testo o fallback
-    let blocks = parse_text_blocks(&item.raw_text, item.font_size);
-    let mut cur_y = bbox.min_y + 8.0;
-    let margin_x = bbox.min_x + 8.0;
-    let max_text_w = (width - 16.0).max(20.0);
 
     let default_color = if is_dark {
         [0.92, 0.92, 0.94, 1.0]
@@ -266,44 +1074,126 @@ pub fn draw_text_item(cr: &cairo::Context, item: &TextItem, is_dark: bool) {
         default_color
     };
 
+    let (margin_x, max_text_w, mut cur_y) = match item.layer {
+        TextLayer::Normal => {
+            // Disegno sfondo e bordo per caselle normali se presenti
+            if let Some(fill) = item.background_fill {
+                cr.set_source_rgba(fill[0], fill[1], fill[2], fill[3]);
+                let r = 8.0f64.min(width * 0.1).min(height * 0.1);
+                draw_rounded_rect(cr, bbox.min_x, bbox.min_y, width, height, r);
+                let _ = cr.fill();
+            }
+            if let Some(border) = item.border_color {
+                cr.set_source_rgba(border[0], border[1], border[2], border[3]);
+                cr.set_line_width(1.0);
+                let r = 8.0f64.min(width * 0.1).min(height * 0.1);
+                draw_rounded_rect(cr, bbox.min_x, bbox.min_y, width, height, r);
+                let _ = cr.stroke();
+            }
+            (bbox.min_x + 8.0, (width - 16.0).max(20.0), bbox.min_y + 8.0)
+        }
+        TextLayer::Underlay => {
+            // Underlay non ha sfondo né bordo
+            (bbox.min_x + 8.0, (width - 16.0).max(20.0), bbox.min_y + 8.0)
+        }
+    };
+
+    let safe_item_font_size = if item.font_size.is_finite() && item.font_size > 0.0 {
+        item.font_size.clamp(4.0, 288.0)
+    } else {
+        14.0
+    };
+
+    // Retrocompatibilità per formule LaTeX pure sul layer di fondo prive di delimitatori '$'
+    if item.layer == TextLayer::Underlay
+        && !item.raw_text.contains('$')
+        && item.raw_text.trim().starts_with('\\')
+    {
+        let trimmed = item.raw_text.trim();
+        if let Ok(math) = render_latex_styled(trimmed, safe_item_font_size, color, true) {
+            let surf_w = math.surface.width() as f64;
+            let surf_h = math.surface.height() as f64;
+            if surf_w > 0.0 && surf_h > 0.0 {
+                let scale_fit = if math.width_pt > max_text_w {
+                    max_text_w / math.width_pt
+                } else {
+                    1.0
+                };
+                let actual_w = math.width_pt * scale_fit;
+                let actual_h = math.height_pt * scale_fit;
+                let draw_x = bbox.min_x + (width - actual_w) * 0.5;
+                let draw_y = bbox.min_y + (height - actual_h) * 0.5;
+
+                let _ = cr.save();
+                cr.translate(draw_x, draw_y);
+                cr.scale(
+                    (math.width_pt / surf_w) * scale_fit,
+                    (math.height_pt / surf_h) * scale_fit,
+                );
+                let _ = cr.set_source_surface(&math.surface, 0.0, 0.0);
+                let pattern = cr.source();
+                pattern.set_filter(cairo::Filter::Bilinear);
+                let _ = cr.paint();
+                let _ = cr.restore();
+                let _ = cr.restore();
+                return;
+            }
+        }
+    }
+
+    let blocks = parse_text_blocks(&item.raw_text, safe_item_font_size);
+
     for block in blocks {
         match block {
             ParsedBlock::MathDisplay { latex } => {
-                if let Some(surf) = render_latex_to_surface(&latex) {
-                    let tex_w = surf.width() as f64;
-                    let tex_h = surf.height() as f64;
-                    if tex_w > 0.0 && tex_h > 0.0 {
-                        let target_w = tex_w.min(max_text_w);
-                        let scale = target_w / tex_w;
-                        let target_h = tex_h * scale;
-                        let draw_x = margin_x + (max_text_w - target_w) * 0.5;
-
-                        let _ = cr.save();
-                        cr.translate(draw_x, cur_y);
-                        cr.scale(scale, scale);
-                        let _ = cr.set_source_surface(&surf, 0.0, 0.0);
-                        let _ = cr.paint();
-                        let _ = cr.restore();
-
-                        cur_y += target_h + 8.0;
-                    }
-                }
+                let block_h = draw_display_math(
+                    cr,
+                    &latex,
+                    margin_x,
+                    cur_y,
+                    max_text_w,
+                    safe_item_font_size,
+                    color,
+                );
+                cur_y += block_h;
+            }
+            ParsedBlock::Paragraph {
+                spans,
+                font_size,
+                is_heading,
+            } => {
+                let cfg = ParagraphRenderConfig {
+                    font_size,
+                    is_heading,
+                    margin_x,
+                    start_y: cur_y,
+                    max_text_w,
+                    color,
+                    draw: true,
+                };
+                let h = render_or_measure_paragraph_spans(cr, &spans, &cfg);
+                cur_y += h + 6.0;
             }
             ParsedBlock::Markup {
                 text,
                 font_size,
                 is_heading,
             } => {
+                let safe_markup_size = if font_size.is_finite() && font_size > 0.0 {
+                    font_size.clamp(4.0, 288.0)
+                } else {
+                    safe_item_font_size
+                };
                 let layout = pangocairo::functions::create_layout(cr);
                 let mut desc = pango::FontDescription::new();
                 desc.set_family("sans-serif");
-                desc.set_size((font_size * pango::SCALE as f64) as i32);
+                desc.set_size((safe_markup_size * pango::SCALE as f64).round() as i32);
                 if is_heading {
                     desc.set_weight(pango::Weight::Bold);
                 }
                 layout.set_font_description(Some(&desc));
                 layout.set_markup(&text);
-                layout.set_width((max_text_w * pango::SCALE as f64) as i32);
+                layout.set_width((max_text_w * pango::SCALE as f64).round() as i32);
                 layout.set_wrap(pango::WrapMode::WordChar);
 
                 cr.set_source_rgba(color[0], color[1], color[2], color[3]);
