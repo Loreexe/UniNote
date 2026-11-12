@@ -1,7 +1,12 @@
 use crate::hud::DiagnosticHud;
 use crate::icons::{create_icon, IconKind};
+use crate::inline_text_editor::{
+    InlineTextEditor, A4_MARGIN_PT, CARET_BLINK_INTERVAL_MS, CARET_THICKNESS_PT,
+    MIN_TEXT_BOX_WIDTH_PT,
+};
 use crate::selection::{
-    compute_scale_factors, HandleId, SelectionDragKind, SelectionHitTestResult,
+    compute_scale_factors, compute_text_reflow_bbox, handle_resizes_text_width, HandleId,
+    SelectionDragKind, SelectionHitTestResult,
 };
 use gtk4::gdk;
 use gtk4::glib;
@@ -11,6 +16,7 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Instant;
+use uninote_core::model::TextLayer;
 use uninote_core::{
     CommandHistory, DocCommand, Document, DocumentFormat, Item, ItemId, ItemKind, PageBackground,
     Viewport,
@@ -100,6 +106,19 @@ pub struct LaserTrail {
     pub is_active: bool,
 }
 
+/// Anteprima del ridimensionamento con reflow dinamico di una casella di testo.
+///
+/// Memorizza il bounding box precedente e quello calcolato durante il drag della maniglia,
+/// così il rendering può mostrare la copia già reflowata e il rilascio può emettere un
+/// unico `DocCommand::EditText` atomico (nessuna deformazione di matrice del font).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TextResizePreview {
+    pub page_index: usize,
+    pub item_id: ItemId,
+    pub old_bbox: Rect,
+    pub new_bbox: Rect,
+}
+
 /// Stato della selezione interattiva su canvas (Lazo libero e Rettangolo diagonale).
 #[derive(Debug, Clone)]
 pub struct SelectionState {
@@ -131,6 +150,8 @@ pub struct SelectionState {
     pub scale_factors: (f64, f64),
     /// Indica se il rapporto d'aspetto deve essere bloccato (true di default per gli angoli).
     pub lock_aspect_ratio: bool,
+    /// Anteprima attiva di reflow dinamico del testo (solo per item Text singoli).
+    pub text_resize: Option<TextResizePreview>,
 }
 
 impl Default for SelectionState {
@@ -150,6 +171,7 @@ impl Default for SelectionState {
             scale_anchor: (0.0, 0.0),
             scale_factors: (1.0, 1.0),
             lock_aspect_ratio: true,
+            text_resize: None,
         }
     }
 }
@@ -177,6 +199,7 @@ impl SelectionState {
         self.scale_anchor = (0.0, 0.0);
         self.scale_factors = (1.0, 1.0);
         self.lock_aspect_ratio = true;
+        self.text_resize = None;
     }
 
     pub fn hit_test_handle_or_bbox(&self, doc_pt: (f64, f64), tolerance: f64) -> bool {
@@ -322,6 +345,11 @@ pub struct CanvasState {
     pub laser_trail: LaserTrail,
     pub laser_tick_active: bool,
     pub laser_width: f64,
+    /// Editor testuale inline (stile Word per l'underlay, caselle trasparenti per il layer normal).
+    pub editor: InlineTextEditor,
+    /// Auto-riferimento debole allo stato condiviso: necessario ai timer GLib (blink del caret)
+    /// che devono rientrare sullo stato senza possedere l'`Rc`. Vuoto nei test headless.
+    pub self_weak: std::rc::Weak<RefCell<CanvasState>>,
 }
 
 impl CanvasState {
@@ -354,6 +382,8 @@ impl CanvasState {
             laser_trail: LaserTrail::default(),
             laser_tick_active: false,
             laser_width: 5.0,
+            editor: InlineTextEditor::inactive(),
+            self_weak: std::rc::Weak::new(),
         }
     }
 
@@ -377,6 +407,10 @@ impl CanvasState {
     }
 
     pub fn undo(&mut self) -> bool {
+        // Un eventuale editor inline attivo viene committato prima dell'undo.
+        if self.editor.is_active() {
+            self.commit_inline_editor();
+        }
         let res = self.history.undo(&mut self.document);
         if res {
             self.persist_changes();
@@ -386,6 +420,9 @@ impl CanvasState {
     }
 
     pub fn redo(&mut self) -> bool {
+        if self.editor.is_active() {
+            self.commit_inline_editor();
+        }
         let res = self.history.redo(&mut self.document);
         if res {
             self.persist_changes();
@@ -412,6 +449,136 @@ impl CanvasState {
         self.save_status = SaveStatus::Saving(rev);
         if let Some(ref worker) = self.storage_worker {
             worker.save_revision(self.document.clone(), rev);
+        }
+    }
+
+    /// Commit atomico dell'editor inline senza dipendere da widget GTK (testabile headless).
+    ///
+    /// Esegue in cronologia `EraseItems` se il target è stato svuotato, altrimenti
+    /// `AddText`/`EditText`; persiste e chiude sempre l'editor (stop blink + reset).
+    /// Ritorna `true` se è stato eseguito un comando sul documento.
+    pub fn commit_inline_editor(&mut self) -> bool {
+        if !self.editor.is_active() {
+            return false;
+        }
+
+        let page_index = self.editor.page_index;
+        let page_id = self.editor.page_id;
+
+        // Guardia di coerenza: il documento potrebbe essere stato sostituito/caricato nel frattempo.
+        let page_id_matches = self
+            .document
+            .pages
+            .get(page_index)
+            .is_some_and(|page| page.id == page_id);
+        if !page_id_matches {
+            self.stop_caret_blink();
+            self.editor.reset();
+            return false;
+        }
+
+        if self.editor.should_prune_on_commit() {
+            let erased: Vec<Item> = match self.editor.target_item_id {
+                Some(item_id) => self
+                    .document
+                    .pages
+                    .get(page_index)
+                    .map(|page| {
+                        page.items
+                            .iter()
+                            .filter(|it| it.id == item_id)
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                None => Vec::new(),
+            };
+
+            if erased.is_empty() {
+                self.stop_caret_blink();
+                self.editor.reset();
+                return false;
+            }
+
+            self.history.execute(
+                DocCommand::EraseItems {
+                    page_id,
+                    erased_items: erased,
+                },
+                &mut self.document,
+            );
+            self.persist_changes();
+            self.stop_caret_blink();
+            self.editor.reset();
+            return true;
+        }
+
+        if let Some(item_id) = self.editor.target_item_id {
+            let still_there = self
+                .document
+                .pages
+                .get(page_index)
+                .is_some_and(|page| page.items.iter().any(|it| it.id == item_id));
+            if !still_there {
+                self.stop_caret_blink();
+                self.editor.reset();
+                return false;
+            }
+        }
+
+        let next_item_id = self.alloc_item_id();
+        let cmd = self.editor.commit_command(next_item_id);
+        let committed = cmd.is_some();
+        if let Some(cmd) = cmd {
+            self.history.execute(cmd, &mut self.document);
+            self.persist_changes();
+        }
+        self.stop_caret_blink();
+        self.editor.reset();
+        committed
+    }
+
+    /// Avvia il timer GLib del blink del caret (500 ms) legato a questa area di disegno.
+    pub fn start_caret_blink(&mut self, area: &gtk4::DrawingArea) {
+        self.stop_caret_blink();
+        if !self.editor.is_active() {
+            return;
+        }
+
+        self.editor.caret_visible = true;
+        let weak_state = self.self_weak.clone();
+        let weak_area = area.downgrade();
+        let source_id = glib::timeout_add_local(
+            std::time::Duration::from_millis(CARET_BLINK_INTERVAL_MS),
+            move || {
+                let Some(state_rc) = weak_state.upgrade() else {
+                    return glib::ControlFlow::Break;
+                };
+                let Ok(mut st) = state_rc.try_borrow_mut() else {
+                    // Rientranza durante un accesso allo stato: riprova al prossimo tick.
+                    return glib::ControlFlow::Continue;
+                };
+                if !st.editor.is_active() {
+                    st.editor.blink_source_id = None;
+                    return glib::ControlFlow::Break;
+                }
+                st.editor.caret_visible = !st.editor.caret_visible;
+                drop(st);
+                if let Some(area) = weak_area.upgrade() {
+                    area.queue_draw();
+                }
+                glib::ControlFlow::Continue
+            },
+        );
+        self.editor.blink_source_id = Some(source_id);
+    }
+
+    /// Ferma e deregistra il timer del blink del caret, se attivo.
+    pub fn stop_caret_blink(&mut self) {
+        if let Some(source_id) = self.editor.blink_source_id.take() {
+            // In glib 0.20 l'unica API disponibile è `SourceId::remove` (consuma l'id e
+            // va invocata solo su un source ancora registrato).
+            source_id.remove();
         }
     }
 }
@@ -483,6 +650,7 @@ impl NoteCanvas {
         });
 
         let state = Rc::new(RefCell::new(CanvasState::new()));
+        state.borrow_mut().self_weak = Rc::downgrade(&state);
         let app_start = Instant::now();
         let zoom_callbacks = Rc::new(RefCell::new(Vec::new()));
         let tool_callbacks = Rc::new(RefCell::new(Vec::new()));
@@ -499,6 +667,7 @@ impl NoteCanvas {
         canvas.setup_capture_controller();
         canvas.setup_stylus_controller();
         canvas.setup_mouse_controller();
+        canvas.setup_key_controller();
         canvas.setup_motion_controller();
         canvas.setup_scroll_and_zoom_controllers();
         canvas.setup_touch_long_press_controller();
@@ -535,6 +704,10 @@ impl NoteCanvas {
 
     pub fn set_active_tool(&self, tool: ActiveTool) {
         let mut st = self.state.borrow_mut();
+        // Il commit dell'editor inline deve precedere qualsiasi cambio di strumento.
+        if st.editor.is_active() {
+            st.commit_inline_editor();
+        }
         st.active_tool = tool;
         if tool != ActiveTool::Select {
             st.selection.clear();
@@ -570,6 +743,107 @@ impl NoteCanvas {
 
     pub fn active_tool(&self) -> ActiveTool {
         self.state.borrow().active_tool
+    }
+
+    /// Attiva l'editor testuale inline nel punto documento indicato, per il layer richiesto.
+    ///
+    /// Se un editor era già attivo, viene prima committato (chiusura atomica). Per
+    /// `TextLayer::Underlay` riapre l'ultima formula di fondo colpita, altrimenti crea un
+    /// editor underlay ancorato ai margini A4. Per `TextLayer::Normal` riapre la prima
+    /// casella trasparente colpita, altrimenti ne crea una nuova nel punto cliccato.
+    pub fn activate_inline_editor(&self, doc_pt: (f64, f64), layer: TextLayer) {
+        if !doc_pt.0.is_finite() || !doc_pt.1.is_finite() {
+            return;
+        }
+
+        let mut st = self.state.borrow_mut();
+        if st.editor.is_active() {
+            st.commit_inline_editor();
+        }
+        if st.document.pages.is_empty() {
+            return;
+        }
+
+        let page_index = match st.document.format {
+            DocumentFormat::Whiteboard => 0,
+            DocumentFormat::Notebook => {
+                Viewport::find_page_index_at_y(doc_pt.1, st.document.pages.len())
+            }
+        }
+        .min(st.document.pages.len().saturating_sub(1));
+
+        let Some(page) = st.document.pages.get(page_index) else {
+            return;
+        };
+        let page_id = page.id;
+
+        let existing: Option<(ItemId, uninote_core::model::TextItem)> =
+            if layer == TextLayer::Underlay {
+                page.items.iter().rev().find_map(|it| match &it.kind {
+                    ItemKind::Text(t)
+                        if t.is_underlay()
+                            && t.bbox.normalized().contains_point(doc_pt.0, doc_pt.1) =>
+                    {
+                        Some((it.id, t.clone()))
+                    }
+                    _ => None,
+                })
+            } else {
+                // Hit-test dal fronte (z-index più alto) come per l'underlay: con più caselle
+                // sovrapposte si edita quella visivamente in cima.
+                page.items.iter().rev().find_map(|it| match &it.kind {
+                    ItemKind::Text(t)
+                        if !t.is_underlay()
+                            && t.bbox.normalized().contains_point(doc_pt.0, doc_pt.1) =>
+                    {
+                        Some((it.id, t.clone()))
+                    }
+                    _ => None,
+                })
+            };
+
+        let new_editor = match existing {
+            Some((item_id, text)) => {
+                let mut editor = InlineTextEditor::activate_existing(
+                    page_index,
+                    page_id,
+                    item_id,
+                    &text.raw_text,
+                    text.bbox.normalized(),
+                    text.layer,
+                    text.font_size,
+                    text.text_color,
+                    Some(doc_pt),
+                );
+                // Lo z-index originale non fa parte della firma congelata di activate_existing,
+                // ma serve al TextItem live costruito da build_display_item.
+                editor.original_z_index = text.z_index;
+                editor
+            }
+            None => match layer {
+                TextLayer::Underlay => InlineTextEditor::activate_underlay(page_index, page_id),
+                TextLayer::Normal => {
+                    InlineTextEditor::activate_text_box(page_index, page_id, doc_pt)
+                }
+            },
+        };
+
+        st.editor = new_editor;
+        st.selection.clear();
+        st.start_caret_blink(&self.area);
+        drop(st);
+
+        // Il focus è indispensabile perché il controller tastiera riceva gli eventi.
+        self.area.grab_focus();
+        self.area.queue_draw();
+    }
+
+    /// Commit atomico dell'editor inline (AddText/EditText/EraseItems) + chiusura e ridisegno.
+    pub fn commit_and_close_inline_editor(&self) {
+        let mut st = self.state.borrow_mut();
+        st.commit_inline_editor();
+        drop(st);
+        self.area.queue_draw();
     }
 
     pub fn laser_width(&self) -> f64 {
@@ -1668,6 +1942,8 @@ impl NoteCanvas {
     }
 
     pub fn new_document(&self) {
+        // Chiude l'editor inline sul documento precedente prima di sostituirlo.
+        self.commit_and_close_inline_editor();
         let mut st = self.state.borrow_mut();
         st.document = Document::new_empty("Nuovo Quaderno");
         st.history = CommandHistory::default();
@@ -1696,6 +1972,7 @@ impl NoteCanvas {
 
     /// Crea un nuovo documento con titolo, formato e sfondo specificati.
     pub fn create_document(&self, title: &str, format: DocumentFormat, bg: PageBackground) {
+        self.commit_and_close_inline_editor();
         let mut st = self.state.borrow_mut();
         st.document = match format {
             DocumentFormat::Notebook => {
@@ -1732,6 +2009,7 @@ impl NoteCanvas {
     }
 
     pub fn open_file(&self, path: PathBuf) -> Result<(), String> {
+        self.commit_and_close_inline_editor();
         let store = DocumentStore::open_or_create(&path).map_err(|e| e.to_string())?;
         let doc = store.load_document().map_err(|e| e.to_string())?;
         let max_id = doc.max_item_id();
@@ -1847,6 +2125,7 @@ impl NoteCanvas {
 
     /// Carica un nuovo documento sostituendo lo stato corrente e aggiornando l'HUD e la vista.
     pub fn load_document(&self, doc: uninote_core::Document) {
+        self.commit_and_close_inline_editor();
         let mut doc = doc;
         doc.rebuild_spatial_indices();
         let max_id = doc.max_item_id();
@@ -2139,7 +2418,9 @@ impl NoteCanvas {
                                         });
 
                                     if let Some(item) = item_opt {
-                                        if Self::item_is_underlay(item) {
+                                        if Self::item_is_underlay(item)
+                                            && !Self::is_editor_target(&st, item)
+                                        {
                                             Self::draw_item_with_selection(
                                                 cr,
                                                 item,
@@ -2151,6 +2432,16 @@ impl NoteCanvas {
                                         }
                                     }
                                 }
+
+                                // Editor inline: l'underlay live è fuso col foglio e disegnato
+                                // prima della passata dell'inchiostro.
+                                Self::draw_inline_editor_item(
+                                    cr,
+                                    &st,
+                                    page.index,
+                                    TextLayer::Underlay,
+                                    is_dark,
+                                );
 
                                 // Passata 2: Tratti, immagini e caselle di testo al livello ordinario
                                 for spatial_item in &visible_items {
@@ -2169,7 +2460,9 @@ impl NoteCanvas {
                                         });
 
                                     if let Some(item) = item_opt {
-                                        if !Self::item_is_underlay(item) {
+                                        if !Self::item_is_underlay(item)
+                                            && !Self::is_editor_target(&st, item)
+                                        {
                                             Self::draw_item_with_selection(
                                                 cr,
                                                 item,
@@ -2181,6 +2474,15 @@ impl NoteCanvas {
                                         }
                                     }
                                 }
+
+                                // Editor inline: casella di testo live sopra all'inchiostro.
+                                Self::draw_inline_editor_item(
+                                    cr,
+                                    &st,
+                                    page.index,
+                                    TextLayer::Normal,
+                                    is_dark,
+                                );
 
                                 if st.selection.is_dragging
                                     && st.selection.page_index == Some(page.index)
@@ -2208,7 +2510,9 @@ impl NoteCanvas {
                             // Fallback sicuro su scansione lineare se l'indice non è ancora popolato
                             visible_strokes += page.items.len();
                             for item in &page.items {
-                                if Self::item_is_underlay(item) {
+                                if Self::item_is_underlay(item)
+                                    && !Self::is_editor_target(&st, item)
+                                {
                                     Self::draw_item_with_selection(
                                         cr,
                                         item,
@@ -2219,8 +2523,17 @@ impl NoteCanvas {
                                     );
                                 }
                             }
+                            Self::draw_inline_editor_item(
+                                cr,
+                                &st,
+                                page.index,
+                                TextLayer::Underlay,
+                                is_dark,
+                            );
                             for item in &page.items {
-                                if !Self::item_is_underlay(item) {
+                                if !Self::item_is_underlay(item)
+                                    && !Self::is_editor_target(&st, item)
+                                {
                                     Self::draw_item_with_selection(
                                         cr,
                                         item,
@@ -2231,6 +2544,13 @@ impl NoteCanvas {
                                     );
                                 }
                             }
+                            Self::draw_inline_editor_item(
+                                cr,
+                                &st,
+                                page.index,
+                                TextLayer::Normal,
+                                is_dark,
+                            );
                         }
                         let _ = cr.restore();
 
@@ -2297,7 +2617,9 @@ impl NoteCanvas {
                                     });
 
                                 if let Some(item) = item_opt {
-                                    if Self::item_is_underlay(item) {
+                                    if Self::item_is_underlay(item)
+                                        && !Self::is_editor_target(&st, item)
+                                    {
                                         Self::draw_item_with_selection(
                                             cr,
                                             item,
@@ -2309,6 +2631,15 @@ impl NoteCanvas {
                                     }
                                 }
                             }
+
+                            // Editor inline: underlay live prima della passata dell'inchiostro.
+                            Self::draw_inline_editor_item(
+                                cr,
+                                &st,
+                                page.index,
+                                TextLayer::Underlay,
+                                is_dark,
+                            );
 
                             // Passata 2: Tratti, immagini e caselle di testo al livello ordinario
                             for spatial_item in &visible_items {
@@ -2325,7 +2656,9 @@ impl NoteCanvas {
                                     });
 
                                 if let Some(item) = item_opt {
-                                    if !Self::item_is_underlay(item) {
+                                    if !Self::item_is_underlay(item)
+                                        && !Self::is_editor_target(&st, item)
+                                    {
                                         Self::draw_item_with_selection(
                                             cr,
                                             item,
@@ -2337,6 +2670,15 @@ impl NoteCanvas {
                                     }
                                 }
                             }
+
+                            // Editor inline: casella di testo live sopra all'inchiostro.
+                            Self::draw_inline_editor_item(
+                                cr,
+                                &st,
+                                page.index,
+                                TextLayer::Normal,
+                                is_dark,
+                            );
 
                             if st.selection.is_dragging {
                                 for &sel_id in &st.selection.selected_ids {
@@ -2377,6 +2719,9 @@ impl NoteCanvas {
                                         continue;
                                     }
                                 }
+                                if Self::is_editor_target(&st, item) {
+                                    continue;
+                                }
                                 visible_strokes += 1;
                                 Self::draw_item_with_selection(
                                     cr,
@@ -2387,6 +2732,14 @@ impl NoteCanvas {
                                     is_dark,
                                 );
                             }
+                            // Editor inline (fallback a scansione lineare): item live sopra a tutto.
+                            Self::draw_inline_editor_item(
+                                cr,
+                                &st,
+                                page.index,
+                                st.editor.layer,
+                                is_dark,
+                            );
                         }
                     }
                     let _ = cr.restore();
@@ -2404,6 +2757,10 @@ impl NoteCanvas {
 
             // 4. Disegno overlay di selezione (Lasso trail, rubber band, bbox tratteggiato #6DD2FF con maniglia)
             Self::draw_selection_overlay(cr, &st.selection, &vp, is_dark);
+
+            // 4b. Caret lampeggiante dell'editor inline (overlay in coordinate documento,
+            //     nessuna allocazione heap per frame: solo stack e `Rect`).
+            Self::draw_inline_caret(cr, &st, &vp, is_dark);
 
             // 5. Disegno indicatore visivo live del raggio della gomma (overlay a schermo)
             if st.active_tool == ActiveTool::Eraser || st.eraser_pointer.is_some() {
@@ -2453,6 +2810,78 @@ impl NoteCanvas {
         }
     }
 
+    /// `true` se l'item è il target dell'editor inline attivo (va saltato nel documento).
+    #[inline]
+    fn is_editor_target(st: &CanvasState, item: &uninote_core::Item) -> bool {
+        st.editor.is_active() && st.editor.target_item_id == Some(item.id)
+    }
+
+    /// Disegna l'item temporaneo dell'editor inline se pagina e layer coincidono con la passata.
+    #[inline]
+    fn draw_inline_editor_item(
+        cr: &gtk4::cairo::Context,
+        st: &CanvasState,
+        page_index: usize,
+        layer: TextLayer,
+        is_dark: bool,
+    ) {
+        if !st.editor.is_active() || st.editor.page_index != page_index || st.editor.layer != layer
+        {
+            return;
+        }
+        let display_item = st.editor.build_display_item();
+        crate::markdown_renderer::draw_text_item(cr, &display_item, is_dark);
+    }
+
+    /// Disegna il caret dell'editor inline in overlay con transform viewport.
+    ///
+    /// Colore contrastante rispetto al tema (`#ECEFF4` su scuro, `#172126` su chiaro),
+    /// spessore `CARET_THICKNESS_PT`; nessuna allocazione heap nel percorso per frame.
+    fn draw_inline_caret(
+        cr: &gtk4::cairo::Context,
+        st: &CanvasState,
+        vp: &Viewport,
+        is_dark: bool,
+    ) {
+        if !st.editor.is_active() || !st.editor.caret_visible {
+            return;
+        }
+
+        let caret = st.editor.caret_rect();
+        if !caret.min_x.is_finite()
+            || !caret.min_y.is_finite()
+            || !caret.max_y.is_finite()
+            || !vp.zoom.is_finite()
+        {
+            return;
+        }
+
+        let (screen_x, screen_y) = vp.document_to_screen((caret.min_x, caret.min_y));
+        let height = (caret.max_y - caret.min_y) * vp.zoom;
+        let width = (CARET_THICKNESS_PT * vp.zoom).max(1.0);
+        if !screen_x.is_finite()
+            || !screen_y.is_finite()
+            || !height.is_finite()
+            || height <= 0.0
+            || width <= 0.0
+        {
+            return;
+        }
+
+        let _ = cr.save();
+        cr.set_dash(&[], 0.0);
+        if is_dark {
+            // #ECEFF4 ghiaccio su foglio scuro
+            cr.set_source_rgb(0.925, 0.937, 0.957);
+        } else {
+            // #172126 grafite profondo su foglio chiaro
+            cr.set_source_rgb(0.090, 0.129, 0.149);
+        }
+        cr.rectangle(screen_x, screen_y, width, height);
+        let _ = cr.fill();
+        let _ = cr.restore();
+    }
+
     #[inline]
     pub fn draw_item_with_selection(
         cr: &gtk4::cairo::Context,
@@ -2483,6 +2912,17 @@ impl NoteCanvas {
         selection: &SelectionState,
         is_dark: bool,
     ) {
+        // Anteprima live del reflow con le maniglie: copia dell'item con il nuovo bbox,
+        // nessuna deformazione di matrice del font (il testo viene reimpaginato da Pango).
+        if let Some(preview) = selection.text_resize {
+            if preview.item_id == item_id {
+                let mut resized = text.clone();
+                resized.bbox = preview.new_bbox;
+                crate::markdown_renderer::draw_text_item(cr, &resized, is_dark);
+                return;
+            }
+        }
+
         let is_selected_drag = selection.is_dragging && selection.selected_ids.contains(&item_id);
         if is_selected_drag {
             let _ = cr.save();
@@ -2719,6 +3159,95 @@ impl NoteCanvas {
         }
     }
 
+    fn setup_key_controller(&self) {
+        let key_controller = gtk4::EventControllerKey::new();
+        let state_clone = self.state.clone();
+        let area_clone = self.area.clone();
+
+        key_controller.connect_key_pressed(move |_controller, keyval, _keycode, modifiers| {
+            let mut st = state_clone.borrow_mut();
+            if !st.editor.is_active() {
+                return glib::Propagation::Proceed;
+            }
+
+            let ctrl = modifiers.contains(gdk::ModifierType::CONTROL_MASK);
+            let alt = modifiers.contains(gdk::ModifierType::ALT_MASK);
+            let mut handled = true;
+
+            match keyval {
+                gdk::Key::Escape => {
+                    st.commit_inline_editor();
+                }
+                gdk::Key::Return | gdk::Key::KP_Enter => {
+                    if ctrl {
+                        st.commit_inline_editor();
+                    } else {
+                        st.editor.insert_char('\n');
+                    }
+                }
+                gdk::Key::Tab => {
+                    st.editor.insert_str("    ");
+                }
+                gdk::Key::BackSpace => {
+                    st.editor.backspace();
+                }
+                gdk::Key::Delete => {
+                    st.editor.delete_next();
+                }
+                gdk::Key::Left => {
+                    st.editor.move_left();
+                }
+                gdk::Key::Right => {
+                    st.editor.move_right();
+                }
+                gdk::Key::Up => {
+                    st.editor.move_up();
+                }
+                gdk::Key::Down => {
+                    st.editor.move_down();
+                }
+                gdk::Key::Home => {
+                    st.editor.move_home();
+                }
+                gdk::Key::End => {
+                    st.editor.move_end();
+                }
+                _ => {
+                    if ctrl || alt {
+                        // L'editing inline assorbe tutte le scorciatoie: Ctrl+Z / Ctrl+Y / Ctrl+S
+                        // muterebbero il documento mentre il buffer non è ancora committato.
+                        // Ctrl+Enter resta l'unico commit esplicito (gestito sopra); si esce
+                        // dall'editing con Escape o cambiando strumento.
+                        handled = true;
+                    } else if let Some(c) = keyval.to_unicode() {
+                        if c.is_control() {
+                            handled = false;
+                        } else {
+                            st.editor.insert_char(c);
+                        }
+                    } else {
+                        handled = false;
+                    }
+                }
+            }
+
+            if handled && st.editor.is_active() {
+                // Ogni tasto riaccende il caret e riavvia il ciclo di blink.
+                st.editor.caret_visible = true;
+            }
+            drop(st);
+
+            if handled {
+                area_clone.queue_draw();
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        });
+
+        self.area.add_controller(key_controller);
+    }
+
     fn setup_capture_controller(&self) {
         let legacy = gtk4::EventControllerLegacy::new();
         legacy.set_propagation_phase(gtk4::PropagationPhase::Capture);
@@ -2841,66 +3370,16 @@ impl NoteCanvas {
                 return;
             }
 
-            // Gestione Strumento Formula LaTeX di Fondo (Stylus Down)
-            if st.active_tool == ActiveTool::MathUnderlay {
-                let page_idx = match st.document.format {
-                    DocumentFormat::Whiteboard => 0,
-                    DocumentFormat::Notebook => {
-                        Viewport::find_page_index_at_y(doc_y, st.document.pages.len())
-                    }
-                };
-                let existing = if let Some(page) = st.document.pages.get(page_idx) {
-                    page.items.iter().rev().find_map(|it| {
-                        if let ItemKind::Text(ref t) = it.kind {
-                            if t.is_underlay() && t.bbox.normalized().contains_point(doc_x, doc_y) {
-                                return Some((it.id, t.clone()));
-                            }
-                        }
-                        None
-                    })
+            // Gestione Strumenti Formula LaTeX di Fondo / Casella di Testo (Stylus Down):
+            // editing inline diretto sul foglio, senza popover modale.
+            if matches!(st.active_tool, ActiveTool::MathUnderlay | ActiveTool::Text) {
+                let layer = if st.active_tool == ActiveTool::MathUnderlay {
+                    TextLayer::Underlay
                 } else {
-                    None
+                    TextLayer::Normal
                 };
                 drop(st);
-                crate::text_overlay::show_math_underlay_popover(
-                    &area,
-                    state.clone(),
-                    (x, y),
-                    (doc_x, doc_y),
-                    existing,
-                );
-                return;
-            }
-
-            // Gestione Strumento Casella di Testo (Stylus Down)
-            if st.active_tool == ActiveTool::Text {
-                let page_idx = match st.document.format {
-                    DocumentFormat::Whiteboard => 0,
-                    DocumentFormat::Notebook => {
-                        Viewport::find_page_index_at_y(doc_y, st.document.pages.len())
-                    }
-                };
-                let existing = if let Some(page) = st.document.pages.get(page_idx) {
-                    page.items.iter().rev().find_map(|it| {
-                        if let ItemKind::Text(ref t) = it.kind {
-                            if !t.is_underlay() && t.bbox.normalized().contains_point(doc_x, doc_y)
-                            {
-                                return Some((it.id, t.clone()));
-                            }
-                        }
-                        None
-                    })
-                } else {
-                    None
-                };
-                drop(st);
-                crate::text_overlay::show_text_box_popover(
-                    &area,
-                    state.clone(),
-                    (x, y),
-                    (doc_x, doc_y),
-                    existing,
-                );
+                canvas_down.activate_inline_editor((doc_x, doc_y), layer);
                 return;
             }
 
@@ -3435,69 +3914,16 @@ impl NoteCanvas {
                     return;
                 }
 
-                // Gestione Strumento Formula LaTeX di Fondo (Mouse Click)
-                if st.active_tool == ActiveTool::MathUnderlay {
-                    let page_idx = match st.document.format {
-                        DocumentFormat::Whiteboard => 0,
-                        DocumentFormat::Notebook => {
-                            Viewport::find_page_index_at_y(doc_y, st.document.pages.len())
-                        }
-                    };
-                    let existing = if let Some(page) = st.document.pages.get(page_idx) {
-                        page.items.iter().rev().find_map(|it| {
-                            if let ItemKind::Text(ref t) = it.kind {
-                                if t.is_underlay()
-                                    && t.bbox.normalized().contains_point(doc_x, doc_y)
-                                {
-                                    return Some((it.id, t.clone()));
-                                }
-                            }
-                            None
-                        })
+                // Gestione Strumenti Formula LaTeX di Fondo / Casella di Testo (Mouse Click):
+                // editing inline diretto sul foglio, senza popover modale.
+                if matches!(st.active_tool, ActiveTool::MathUnderlay | ActiveTool::Text) {
+                    let layer = if st.active_tool == ActiveTool::MathUnderlay {
+                        TextLayer::Underlay
                     } else {
-                        None
+                        TextLayer::Normal
                     };
                     drop(st);
-                    crate::text_overlay::show_math_underlay_popover(
-                        &area,
-                        state.clone(),
-                        (start_x, start_y),
-                        (doc_x, doc_y),
-                        existing,
-                    );
-                    return;
-                }
-
-                // Gestione Strumento Casella di Testo (Mouse Click)
-                if st.active_tool == ActiveTool::Text {
-                    let page_idx = match st.document.format {
-                        DocumentFormat::Whiteboard => 0,
-                        DocumentFormat::Notebook => {
-                            Viewport::find_page_index_at_y(doc_y, st.document.pages.len())
-                        }
-                    };
-                    let existing = if let Some(page) = st.document.pages.get(page_idx) {
-                        page.items.iter().rev().find_map(|it| {
-                            if let ItemKind::Text(ref t) = it.kind {
-                                if !t.is_underlay()
-                                    && t.bbox.normalized().contains_point(doc_x, doc_y)
-                                {
-                                    return Some((it.id, t.clone()));
-                                }
-                            }
-                            None
-                        })
-                    } else {
-                        None
-                    };
-                    drop(st);
-                    crate::text_overlay::show_text_box_popover(
-                        &area,
-                        state.clone(),
-                        (start_x, start_y),
-                        (doc_x, doc_y),
-                        existing,
-                    );
+                    canvas_begin.activate_inline_editor((doc_x, doc_y), layer);
                     return;
                 }
 
@@ -3762,13 +4188,18 @@ impl NoteCanvas {
 
         self.area.add_controller(drag);
 
-        // Controller Doppio Clic su Caselle di Testo o Formule LaTeX (Live Edit Stile Obsidian)
+        // Controller Doppio Clic su Caselle di Testo o Formule LaTeX: attiva l'editor inline
+        // direttamente sull'elemento colpito (nessun popover modale).
         let click = gtk4::GestureClick::new();
         click.set_button(gdk::BUTTON_PRIMARY);
         let state_click = self.state.clone();
-        let area_click = self.area.clone();
+        let canvas_click = self.clone();
         click.connect_pressed(move |_, n_press, x, y| {
-            if n_press == 2 {
+            if n_press != 2 {
+                return;
+            }
+
+            let (doc_x, doc_y, hit_layer) = {
                 let st = state_click.borrow();
                 let (doc_x, doc_y) = st.viewport.screen_to_document((x, y));
                 let page_idx = match st.document.format {
@@ -3777,40 +4208,19 @@ impl NoteCanvas {
                         Viewport::find_page_index_at_y(doc_y, st.document.pages.len())
                     }
                 };
-                let text_hit = if let Some(page) = st.document.pages.get(page_idx) {
-                    page.items.iter().rev().find_map(|it| {
-                        if let ItemKind::Text(ref t) = it.kind {
-                            if t.bbox.normalized().contains_point(doc_x, doc_y) {
-                                return Some((it.id, t.clone()));
-                            }
+                let hit_layer = st.document.pages.get(page_idx).and_then(|page| {
+                    page.items.iter().rev().find_map(|it| match &it.kind {
+                        ItemKind::Text(t) if t.bbox.normalized().contains_point(doc_x, doc_y) => {
+                            Some(t.layer)
                         }
-                        None
+                        _ => None,
                     })
-                } else {
-                    None
-                };
+                });
+                (doc_x, doc_y, hit_layer)
+            };
 
-                if let Some((item_id, item)) = text_hit {
-                    let is_underlay = item.is_underlay();
-                    drop(st);
-                    if is_underlay {
-                        crate::text_overlay::show_math_underlay_popover(
-                            &area_click,
-                            state_click.clone(),
-                            (x, y),
-                            (doc_x, doc_y),
-                            Some((item_id, item)),
-                        );
-                    } else {
-                        crate::text_overlay::show_text_box_popover(
-                            &area_click,
-                            state_click.clone(),
-                            (x, y),
-                            (doc_x, doc_y),
-                            Some((item_id, item)),
-                        );
-                    }
-                }
+            if let Some(layer) = hit_layer {
+                canvas_click.activate_inline_editor((doc_x, doc_y), layer);
             }
         });
         self.area.add_controller(click);
@@ -4426,6 +4836,112 @@ impl NoteCanvas {
         }
     }
 
+    /// Tenta di aggiornare l'anteprima di reflow del testo durante il drag di una maniglia.
+    ///
+    /// Ritorna `true` solo se la maniglia ridimensiona la larghezza e la selezione contiene
+    /// esattamente un item di tipo `Text`; in tal caso aggiorna `selection.text_resize`
+    /// (anteprima live) e `selection.bbox`, azzerando i fattori di scala di matrice.
+    fn update_text_resize_preview(
+        st: &mut CanvasState,
+        handle: HandleId,
+        doc_pt: (f64, f64),
+    ) -> bool {
+        if !handle_resizes_text_width(handle) || !doc_pt.0.is_finite() || !doc_pt.1.is_finite() {
+            return false;
+        }
+
+        let (page_index, item_id) = match (
+            st.selection.page_index,
+            st.selection.selected_ids.as_slice(),
+        ) {
+            (Some(index), [id]) => (index, *id),
+            _ => return false,
+        };
+
+        let (raw_text, font_size, is_underlay, old_bbox) = {
+            let Some(page) = st.document.pages.get(page_index) else {
+                return false;
+            };
+            let Some(item) = page.items.iter().find(|it| it.id == item_id) else {
+                return false;
+            };
+            let ItemKind::Text(text) = &item.kind else {
+                return false;
+            };
+            (
+                text.raw_text.clone(),
+                text.font_size,
+                text.is_underlay(),
+                text.bbox.normalized(),
+            )
+        };
+
+        let Some(mut new_bbox) =
+            compute_text_reflow_bbox(handle, &old_bbox, doc_pt, MIN_TEXT_BOX_WIDTH_PT, |width| {
+                crate::markdown_renderer::measure_text_item_height(&raw_text, font_size, width)
+            })
+        else {
+            return false;
+        };
+        new_bbox = new_bbox.normalized();
+        if !new_bbox.min_x.is_finite()
+            || !new_bbox.min_y.is_finite()
+            || !new_bbox.max_x.is_finite()
+            || !new_bbox.max_y.is_finite()
+        {
+            return false;
+        }
+
+        if is_underlay {
+            // Clamp del bordo destro al margine destro A4, preservando la larghezza minima.
+            let page_rect = Viewport::page_rect(page_index);
+            let min_right = new_bbox.min_x + MIN_TEXT_BOX_WIDTH_PT;
+            let max_right = (page_rect.x + page_rect.width - A4_MARGIN_PT).max(min_right);
+            new_bbox.max_x = new_bbox.max_x.clamp(min_right, max_right);
+        }
+
+        st.selection.text_resize = Some(TextResizePreview {
+            page_index,
+            item_id,
+            old_bbox,
+            new_bbox,
+        });
+        st.selection.bbox = Some(new_bbox);
+        st.selection.scale_factors = (1.0, 1.0);
+        true
+    }
+
+    /// Committa il ridimensionamento testo in un unico `DocCommand::EditText` atomico.
+    fn commit_text_resize_preview(st: &mut CanvasState, preview: TextResizePreview) {
+        let Some(page) = st.document.pages.get(preview.page_index) else {
+            return;
+        };
+        let page_id = page.id;
+        let old_text = match page.items.iter().find(|it| it.id == preview.item_id) {
+            Some(item) => match &item.kind {
+                ItemKind::Text(text) => text.raw_text.clone(),
+                _ => return,
+            },
+            None => return,
+        };
+
+        st.selection.bbox = Some(preview.new_bbox);
+        if preview.old_bbox == preview.new_bbox {
+            return;
+        }
+
+        let cmd = DocCommand::EditText {
+            page_id,
+            item_id: preview.item_id,
+            old_text: old_text.clone(),
+            new_text: old_text,
+            old_bbox: preview.old_bbox,
+            new_bbox: preview.new_bbox,
+        };
+        st.history.execute(cmd, &mut st.document);
+        st.persist_changes();
+    }
+
     /// Gestisce l'inizio del contatto (Down) per lo strumento di selezione.
     pub fn handle_selection_down(st: &mut CanvasState, doc_pt: (f64, f64), is_shift: bool) {
         let hit_res = st.selection.hit_test(doc_pt, &st.viewport);
@@ -4522,16 +5038,20 @@ impl NoteCanvas {
                     }
                 }
                 SelectionDragKind::ScaleHandle(handle) => {
-                    if let Some(ref bbox) = st.selection.bbox {
-                        st.selection.lock_aspect_ratio = !is_shift;
-                        let (anchor, factors) = SelectionState::compute_scale_factors(
-                            handle,
-                            bbox,
-                            doc_pt,
-                            st.selection.lock_aspect_ratio,
-                        );
-                        st.selection.scale_anchor = anchor;
-                        st.selection.scale_factors = factors;
+                    // Ridimensionamento con reflow dinamico per una singola casella di testo:
+                    // niente deformazione di matrice, altezza ricalcolata da Pango.
+                    if !Self::update_text_resize_preview(st, handle, doc_pt) {
+                        if let Some(ref bbox) = st.selection.bbox {
+                            st.selection.lock_aspect_ratio = !is_shift;
+                            let (anchor, factors) = SelectionState::compute_scale_factors(
+                                handle,
+                                bbox,
+                                doc_pt,
+                                st.selection.lock_aspect_ratio,
+                            );
+                            st.selection.scale_anchor = anchor;
+                            st.selection.scale_factors = factors;
+                        }
                     }
                 }
                 SelectionDragKind::None => {}
@@ -4554,6 +5074,16 @@ impl NoteCanvas {
 
     /// Gestisce il rilascio del contatto (Up / Drag End) per lo strumento di selezione.
     pub fn handle_selection_up(st: &mut CanvasState) {
+        // Commit prioritario del reflow testo (una sola EditText atomica, nessuna scala).
+        if let Some(preview) = st.selection.text_resize.take() {
+            st.selection.is_dragging = false;
+            st.selection.drag_kind = SelectionDragKind::None;
+            st.selection.drag_start_doc = None;
+            st.selection.scale_factors = (1.0, 1.0);
+            Self::commit_text_resize_preview(st, preview);
+            return;
+        }
+
         if st.selection.is_dragging {
             match st.selection.drag_kind {
                 SelectionDragKind::Translate => {
@@ -5325,5 +5855,237 @@ mod tests {
             let white = (1.0, 1.0, 1.0, alpha);
             assert_eq!(adapt_ink_color(white, false).3, alpha);
         }
+    }
+
+    /// Stato canvas minimale con un singolo quaderno A4, per i test headless dell'editor inline.
+    fn inline_test_state() -> CanvasState {
+        let mut st = CanvasState::new();
+        st.document = Document::new_notebook("Test Editor Inline");
+        st
+    }
+
+    /// Inserisce un item di testo direttamente nel documento (senza passare dai comandi).
+    fn push_text_item(
+        st: &mut CanvasState,
+        raw_text: &str,
+        bbox: Rect,
+        layer: TextLayer,
+    ) -> ItemId {
+        let page_id = st.document.pages[0].id;
+        let id = st.alloc_item_id();
+        let text = uninote_core::model::TextItem::new(page_id, raw_text, bbox, layer);
+        st.document.pages[0].items.push(Item::new_text(id, 1, text));
+        id
+    }
+
+    fn approx_eq(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-3
+    }
+
+    fn text_item_of(st: &CanvasState, item_id: ItemId) -> uninote_core::model::TextItem {
+        st.document.pages[0]
+            .items
+            .iter()
+            .find(|it| it.id == item_id)
+            .and_then(|it| match &it.kind {
+                ItemKind::Text(t) => Some(t.clone()),
+                _ => None,
+            })
+            .expect("item di testo presente nel documento")
+    }
+
+    #[test]
+    fn commit_inline_editor_add_text_box_su_documento() {
+        let mut st = inline_test_state();
+        let page_id = st.document.pages[0].id;
+        let initial_items = st.document.pages[0].items.len();
+
+        st.editor = InlineTextEditor::activate_text_box(0, page_id, (120.0, 240.0));
+        assert!(st.editor.insert_str("Ciao è"));
+        assert!(st.commit_inline_editor());
+
+        assert!(!st.editor.is_active());
+        assert_eq!(st.document.pages[0].items.len(), initial_items + 1);
+        let added = st.document.pages[0]
+            .items
+            .iter()
+            .find_map(|it| match &it.kind {
+                ItemKind::Text(t) => Some(t.clone()),
+                _ => None,
+            })
+            .expect("item di testo aggiunto");
+        assert_eq!(added.raw_text, "Ciao è");
+        assert_eq!(st.history.current_revision, 1);
+    }
+
+    #[test]
+    fn commit_inline_editor_modifica_testo_esistente() {
+        let mut st = inline_test_state();
+        let page_id = st.document.pages[0].id;
+        let bbox = Rect::new(100.0, 100.0, 300.0, 180.0);
+        let item_id = push_text_item(&mut st, "abc", bbox, TextLayer::Normal);
+
+        st.editor = InlineTextEditor::activate_existing(
+            0,
+            page_id,
+            item_id,
+            "abc",
+            bbox,
+            TextLayer::Normal,
+            16.0,
+            [0.0, 0.0, 0.0, 1.0],
+            None,
+        );
+        assert!(st.editor.insert_str("!"));
+        assert!(st.commit_inline_editor());
+
+        assert_eq!(text_item_of(&st, item_id).raw_text, "abc!");
+        assert_eq!(st.history.current_revision, 1);
+        assert!(!st.editor.is_active());
+    }
+
+    #[test]
+    fn commit_inline_editor_elimina_target_svuotato() {
+        let mut st = inline_test_state();
+        let page_id = st.document.pages[0].id;
+        let bbox = Rect::new(100.0, 100.0, 300.0, 180.0);
+        let item_id = push_text_item(&mut st, "abc", bbox, TextLayer::Normal);
+
+        st.editor = InlineTextEditor::activate_existing(
+            0,
+            page_id,
+            item_id,
+            "abc",
+            bbox,
+            TextLayer::Normal,
+            16.0,
+            [0.0, 0.0, 0.0, 1.0],
+            None,
+        );
+        st.editor.buffer.clear();
+        st.editor.cursor_byte_idx = 0;
+        assert!(st.editor.should_prune_on_commit());
+        assert!(st.commit_inline_editor());
+
+        assert!(st.document.pages[0].items.iter().all(|it| it.id != item_id));
+        assert_eq!(st.history.current_revision, 1);
+        assert!(!st.editor.is_active());
+    }
+
+    #[test]
+    fn commit_inline_editor_senza_modifiche_non_tocca_il_documento() {
+        let mut st = inline_test_state();
+        let page_id = st.document.pages[0].id;
+        let bbox = Rect::new(100.0, 100.0, 300.0, 180.0);
+        let item_id = push_text_item(&mut st, "abc", bbox, TextLayer::Normal);
+
+        st.editor = InlineTextEditor::activate_existing(
+            0,
+            page_id,
+            item_id,
+            "abc",
+            bbox,
+            TextLayer::Normal,
+            16.0,
+            [0.0, 0.0, 0.0, 1.0],
+            None,
+        );
+        assert!(!st.commit_inline_editor());
+
+        assert_eq!(st.document.pages[0].items.len(), 1);
+        assert_eq!(text_item_of(&st, item_id).raw_text, "abc");
+        assert_eq!(st.history.current_revision, 0);
+        assert!(!st.editor.is_active());
+    }
+
+    #[test]
+    fn commit_inline_editor_ignora_documento_sostituito() {
+        let mut st = inline_test_state();
+        st.editor = InlineTextEditor::activate_text_box(0, uuid::Uuid::new_v4(), (10.0, 10.0));
+        assert!(st.editor.insert_str("x"));
+
+        assert!(!st.commit_inline_editor());
+
+        assert!(!st.editor.is_active());
+        assert_eq!(st.history.current_revision, 0);
+        assert!(st.document.pages[0].items.is_empty());
+    }
+
+    #[test]
+    fn text_resize_maniglia_destra_committa_edit_text_atomico() {
+        let mut st = inline_test_state();
+        let bbox = Rect::new(100.0, 100.0, 300.0, 180.0);
+        let item_id = push_text_item(&mut st, "Testo che va a capo", bbox, TextLayer::Normal);
+        st.selection.page_index = Some(0);
+        st.selection.selected_ids = vec![item_id];
+        st.selection.bbox = Some(bbox);
+        st.selection.is_dragging = true;
+        st.selection.drag_kind = SelectionDragKind::ScaleHandle(HandleId::RightMiddle);
+        st.selection.drag_start_doc = Some((300.0, 140.0));
+
+        assert!(NoteCanvas::handle_selection_motion(
+            &mut st,
+            (400.0, 140.0),
+            false
+        ));
+
+        let preview = st
+            .selection
+            .text_resize
+            .expect("anteprima di reflow attiva durante il drag");
+        assert_eq!(preview.item_id, item_id);
+        assert!(approx_eq(preview.new_bbox.min_x, 100.0));
+        assert!(approx_eq(preview.new_bbox.width(), 300.0));
+        assert_eq!(st.selection.scale_factors, (1.0, 1.0));
+        assert!(approx_eq(
+            st.selection.bbox.expect("bbox aggiornata").max_x,
+            400.0
+        ));
+
+        NoteCanvas::handle_selection_up(&mut st);
+
+        assert!(st.selection.text_resize.is_none());
+        let resized = text_item_of(&st, item_id);
+        assert_eq!(resized.raw_text, "Testo che va a capo");
+        assert!(approx_eq(resized.bbox.width(), 300.0));
+        assert!(approx_eq(resized.bbox.max_x, 400.0));
+        assert_eq!(st.history.current_revision, 1);
+    }
+
+    #[test]
+    fn text_resize_underlay_clampa_al_margine_a4() {
+        let mut st = inline_test_state();
+        let page_rect = Viewport::page_rect(0);
+        let anchor_x = page_rect.x + A4_MARGIN_PT;
+        let anchor_y = page_rect.y + A4_MARGIN_PT;
+        let bbox = Rect::new(anchor_x, anchor_y, anchor_x + 200.0, anchor_y + 40.0);
+        let item_id = push_text_item(&mut st, "Formula", bbox, TextLayer::Underlay);
+        st.selection.page_index = Some(0);
+        st.selection.selected_ids = vec![item_id];
+        st.selection.bbox = Some(bbox);
+        st.selection.is_dragging = true;
+        st.selection.drag_kind = SelectionDragKind::ScaleHandle(HandleId::RightMiddle);
+        st.selection.drag_start_doc = Some((anchor_x + 200.0, anchor_y + 20.0));
+
+        assert!(NoteCanvas::handle_selection_motion(
+            &mut st,
+            (page_rect.x + page_rect.width + 500.0, anchor_y + 20.0),
+            false
+        ));
+
+        let preview = st
+            .selection
+            .text_resize
+            .expect("anteprima di reflow underlay");
+        let expected_right = page_rect.x + page_rect.width - A4_MARGIN_PT;
+        assert!(approx_eq(preview.new_bbox.max_x, expected_right));
+        assert!(preview.new_bbox.width() >= MIN_TEXT_BOX_WIDTH_PT - 1e-3);
+
+        NoteCanvas::handle_selection_up(&mut st);
+        assert_eq!(
+            text_item_of(&st, item_id).raw_text,
+            "Formula",
+            "il reflow non deve mai modificare il testo"
+        );
     }
 }

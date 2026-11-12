@@ -47,6 +47,16 @@
   </categories>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.6.0" date="2026-11-12">
+      <description>
+        <p>Release v0.6.0: scrittura di fondo stile Word direttamente sul foglio A4 con editing inline (cursore sul canvas, margini 54 pt, larghezza utile 487,28 pt, a capo automatico e paragrafi con Invio) e formule Obsidian $...$ / $$...$$ renderizzate con STIX Two Math sotto l'inchiostro. Caselle di testo tipografiche completamente trasparenti attivate al clic con cursore inline, ridimensionamento con le 8 maniglie che reimpagina il testo in tempo reale (word-wrap Pango) adattando l'altezza del bounding box e commit atomico con undo/redo. Rimosso ogni popover modale di editing: il vecchio modulo text_overlay è eliminato e l'editing avviene interamente sul canvas con cursore lampeggiante a 500 ms.</p>
+      </description>
+    </release>
+    <release version="0.5.4" date="2026-11-10">
+      <description>
+        <p>Release v0.5.4: formule matematiche LaTeX in stile Obsidian su due livelli separati, con rendering vettoriale STIX Two Math e cache LRU. TextLayer::Underlay per le formule sul fondo del foglio, annotabili con penna ed evidenziatore; TextLayer::Normal per le caselle di testo tipografiche con Markdown completo.</p>
+      </description>
+    </release>
     <release version="0.5.3" date="2026-11-10">
       <description>
         <p>Release v0.5.3: Armonizzazione estetica globale UI/UX (Material You M3 e Libadwaita). Barra superiore con pulsanti e icone coerenti ad altezza 36px e raggio 10px, barra di ricerca centrata, dialogo di creazione con 3 card di anteprima sfondi, finestra Impostazioni con larghezza minima 840px senza troncamenti nei titoli delle schede, widget interattivo di calibrazione pressione stilo, contrasto maniglie di selezione WCAG AA e rimozione completa delle cartelle cloud a favore dell'approccio locale offline-first.</p>

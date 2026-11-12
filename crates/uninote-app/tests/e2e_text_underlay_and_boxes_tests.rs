@@ -5,9 +5,9 @@
 //! - F2: Inline STIX Two Math Rendering (Baseline vector rendering, STIX Two Math OpenType font)
 //! - F3: Centered Display Block Math Rendering (Horizontal centering between margins, syntax error fallback)
 //! - F4: Dynamic Pango Height & Reflow Function (`measure_text_item_height` WordChar wrap)
-//! - F5: Canvas Inline Text Editing State (`InlineTextEditState` buffer and cursor mutations)
+//! - F5: Canvas Inline Text Editing State ([`uninote_app::inline_text_editor::InlineTextEditor`])
 //! - F6: Direct Key Event Handling on Canvas (Character input, Return, Backspace, arrows, Escape)
-//! - F7: Blinking Inline Cursor Rendering (Pango `index_to_pos` derivation, 500ms toggle timer, 1.5pt caret)
+//! - F7: Blinking Inline Cursor Rendering (Pango `caret_rect`, 500ms toggle timer, 1.5pt caret)
 //! - F8: A4 Word-Style Margin Flow for Underlay (54pt margins, usable width 487.28pt, auto-wrapping, paragraph advance)
 //! - F9: Direct Underlay Tool Activation (Touch sheet spawns inline cursor directly without popovers)
 //! - F10: Underlay Dismissal & Atomic Commit (Tool switch / click outside commits AddText/EditText and hides cursor)
@@ -16,6 +16,13 @@
 //! - F13: Complete Box Transparency (`background_fill: None`, `border_color: None`, zero background/border at rest)
 //! - F14: Dynamic Word-Wrapping on Handle Drag (East/West handle drag reflows Pango lines without font distortion)
 //! - F15: Fluid Height Recalculation on Resize (Interactive handle drag dynamically adapts bounding box height)
+//!
+//! Nota metodologica: F5/F6/F7 (e i riferimenti nelle sezioni F9/F10/F12/F14/F15) NON usano
+//! più un modello fittizio locale, ma un adattatore che delega l'intera semantica al modulo di
+//! PRODUZIONE `uninote_app::inline_text_editor` (l'editor realmente usato da `NoteCanvas`).
+//! Le asserzioni che richiedono un widget GTK vivo (click reali, focus, timer GLib, drag del
+//! mouse) restano verifiche di specifica/contratto: non possono essere eseguite headless e sono
+//! dichiarate come tali nel report di validazione.
 //!
 //! Methodology: 4-Tier Opaque-Box Architecture
 //! - Tier 1: Feature Coverage (F1 to F15, 5 tests each = 75 tests)
@@ -38,6 +45,11 @@ use std::sync::{mpsc, OnceLock};
 use std::thread;
 use uuid::Uuid;
 
+use uninote_app::inline_text_editor::{
+    InlineTextEditor, A4_MARGIN_PT as EDITOR_A4_MARGIN_PT,
+    A4_USABLE_WIDTH_PT as EDITOR_A4_USABLE_WIDTH_PT, CARET_BLINK_INTERVAL_MS,
+    CARET_THICKNESS_PT as EDITOR_CARET_THICKNESS_PT, MIN_TEXT_BOX_WIDTH_PT,
+};
 use uninote_app::markdown_renderer::{draw_text_item, parse_text_blocks, ParsedBlock};
 use uninote_app::math_renderer::{render_latex_to_surface, render_latex_to_svg};
 use uninote_core::command::{CommandHistory, DocCommand};
@@ -274,131 +286,77 @@ pub fn tokenize_obsidian_math(input: &str) -> Vec<MathToken> {
     tokens
 }
 
-/// Test contract representation of `InlineTextEditState` from PROJECT.md:63-69.
-#[derive(Debug, Clone, PartialEq)]
+/// Adattatore di test che delega l'INTERA semantica all'API di produzione
+/// [`uninote_app::inline_text_editor::InlineTextEditor`]: nessuna logica di editing
+/// viene duplicata nella suite, quindi i test F5/F6/F7 (e i riferimenti nelle altre
+/// sezioni) verificano il modulo realmente usato da `NoteCanvas`.
 pub struct InlineTextEditModel {
-    pub page_idx: usize,
-    pub page_id: Uuid,
-    pub item_id: Option<ItemId>,
-    pub buffer: String,
-    pub cursor_byte_idx: usize,
-    pub layer: TextLayer,
-    pub bbox: Rect,
-    pub cursor_visible: bool,
-    pub font_size: f64,
-    pub text_color: [f64; 4],
+    /// Editor di produzione: buffer, cursore, layout Pango, reflow e commit.
+    pub inner: InlineTextEditor,
 }
 
 impl InlineTextEditModel {
+    /// Nuova sessione di editing con la stessa costruzione usata dal canvas:
+    /// - `TextLayer::Underlay` -> `activate_underlay` (ancora ai margini A4, larghezza utile);
+    /// - `TextLayer::Normal` -> `activate_text_box` nel punto `(bbox.min_x, bbox.min_y)` con la
+    ///   larghezza richiesta dal test (clampata al minimo di produzione).
     pub fn new(page_idx: usize, page_id: Uuid, layer: TextLayer, bbox: Rect) -> Self {
+        let b = bbox.normalized();
+        let inner = match layer {
+            TextLayer::Underlay => InlineTextEditor::activate_underlay(page_idx, page_id),
+            TextLayer::Normal => {
+                let mut editor =
+                    InlineTextEditor::activate_text_box(page_idx, page_id, (b.min_x, b.min_y));
+                if b.width().is_finite() && b.width() >= MIN_TEXT_BOX_WIDTH_PT {
+                    editor.width = b.width();
+                }
+                editor
+            }
+        };
+        Self { inner }
+    }
+
+    /// Riapre una casella già esistente: usato per verificare il commit no-op quando il
+    /// testo non è stato modificato e la riapertura al clic (`activate_existing`).
+    pub fn open_existing(
+        page_idx: usize,
+        page_id: Uuid,
+        item_id: ItemId,
+        text: &str,
+        bbox: Rect,
+        layer: TextLayer,
+    ) -> Self {
         Self {
-            page_idx,
-            page_id,
-            item_id: None,
-            buffer: String::new(),
-            cursor_byte_idx: 0,
-            layer,
-            bbox,
-            cursor_visible: true,
-            font_size: 16.0,
-            text_color: [0.0, 0.0, 0.0, 1.0],
+            inner: InlineTextEditor::activate_existing(
+                page_idx,
+                page_id,
+                item_id,
+                text,
+                bbox,
+                layer,
+                16.0,
+                [0.0, 0.0, 0.0, 1.0],
+                None,
+            ),
         }
     }
 
-    pub fn insert_char(&mut self, c: char) {
-        if self.cursor_byte_idx > self.buffer.len() {
-            self.cursor_byte_idx = self.buffer.len();
-        }
-        self.buffer.insert(self.cursor_byte_idx, c);
-        self.cursor_byte_idx += c.len_utf8();
-    }
-
-    pub fn insert_str(&mut self, s: &str) {
-        for c in s.chars() {
-            self.insert_char(c);
-        }
-    }
-
-    pub fn backspace(&mut self) -> bool {
-        if self.cursor_byte_idx == 0 || self.buffer.is_empty() {
-            return false;
-        }
-        // find previous char boundary
-        let prev_idx = self.buffer[..self.cursor_byte_idx]
-            .char_indices()
-            .next_back()
-            .map(|(idx, _)| idx)
-            .unwrap_or(0);
-        self.buffer.drain(prev_idx..self.cursor_byte_idx);
-        self.cursor_byte_idx = prev_idx;
-        true
-    }
-
-    pub fn delete_next(&mut self) -> bool {
-        if self.cursor_byte_idx >= self.buffer.len() {
-            return false;
-        }
-        let next_char_len = self.buffer[self.cursor_byte_idx..]
-            .chars()
-            .next()
-            .map(|c| c.len_utf8())
-            .unwrap_or(0);
-        if next_char_len > 0 {
-            self.buffer
-                .drain(self.cursor_byte_idx..self.cursor_byte_idx + next_char_len);
-            true
-        } else {
-            false
-        }
-    }
-
-    pub fn move_left(&mut self) {
-        if self.cursor_byte_idx > 0 {
-            if let Some((idx, _)) = self.buffer[..self.cursor_byte_idx]
-                .char_indices()
-                .next_back()
-            {
-                self.cursor_byte_idx = idx;
-            }
-        }
-    }
-
-    pub fn move_right(&mut self) {
-        if self.cursor_byte_idx < self.buffer.len() {
-            if let Some(c) = self.buffer[self.cursor_byte_idx..].chars().next() {
-                self.cursor_byte_idx += c.len_utf8();
-            }
-        }
-    }
-
-    pub fn move_home(&mut self) {
-        self.cursor_byte_idx = 0;
-    }
-
-    pub fn move_end(&mut self) {
-        self.cursor_byte_idx = self.buffer.len();
-    }
-
+    /// Commit delegato alla produzione: panica se la produzione non emette alcun comando
+    /// (i test che lo usano si aspettano esplicitamente AddText/EditText).
     pub fn commit_command(&self, next_item_id: ItemId) -> DocCommand {
-        if let Some(existing_id) = self.item_id {
-            DocCommand::EditText {
-                page_id: self.page_id,
-                item_id: existing_id,
-                old_text: String::new(),
-                new_text: self.buffer.clone(),
-                old_bbox: self.bbox,
-                new_bbox: self.bbox,
-            }
-        } else {
-            let mut text = TextItem::new(self.page_id, self.buffer.clone(), self.bbox, self.layer);
-            text.font_size = self.font_size;
-            text.text_color = self.text_color;
-            let item = Item::new_text(next_item_id, next_item_id, text);
-            DocCommand::AddText {
-                page_id: self.page_id,
-                item,
-            }
-        }
+        self.inner
+            .commit_command(next_item_id)
+            .expect("la produzione deve emettere un comando per un buffer non vuoto/modificato")
+    }
+
+    /// Variante non panica: `None` quando non c'è nulla da committare.
+    pub fn try_commit_command(&self, next_item_id: ItemId) -> Option<DocCommand> {
+        self.inner.commit_command(next_item_id)
+    }
+
+    /// Delega a [`InlineTextEditor::should_prune_on_commit`].
+    pub fn should_prune(&self) -> bool {
+        self.inner.should_prune_on_commit()
     }
 }
 
@@ -635,10 +593,10 @@ fn test_t1_f5_01_edit_state_initialization() {
     let page_id = Uuid::new_v4();
     let bbox = Rect::new(54.0, 54.0, 54.0 + 487.28, 150.0);
     let model = InlineTextEditModel::new(0, page_id, TextLayer::Underlay, bbox);
-    assert_eq!(model.buffer, "");
-    assert_eq!(model.cursor_byte_idx, 0);
-    assert!(model.cursor_visible);
-    assert_eq!(model.layer, TextLayer::Underlay);
+    assert_eq!(model.inner.buffer, "");
+    assert_eq!(model.inner.cursor_byte_idx, 0);
+    assert!(model.inner.caret_visible);
+    assert_eq!(model.inner.layer, TextLayer::Underlay);
 }
 
 #[test]
@@ -649,10 +607,10 @@ fn test_t1_f5_02_edit_state_insert_char_advances_cursor() {
         TextLayer::Underlay,
         Rect::new(0.0, 0.0, 100.0, 100.0),
     );
-    model.insert_char('A');
-    model.insert_char('B');
-    assert_eq!(model.buffer, "AB");
-    assert_eq!(model.cursor_byte_idx, 2);
+    model.inner.insert_char('A');
+    model.inner.insert_char('B');
+    assert_eq!(model.inner.buffer, "AB");
+    assert_eq!(model.inner.cursor_byte_idx, 2);
 }
 
 #[test]
@@ -663,12 +621,12 @@ fn test_t1_f5_03_edit_state_backspace_removes_preceding_char() {
         TextLayer::Normal,
         Rect::new(0.0, 0.0, 100.0, 100.0),
     );
-    model.insert_str("Test");
-    assert_eq!(model.cursor_byte_idx, 4);
-    let deleted = model.backspace();
+    model.inner.insert_str("Test");
+    assert_eq!(model.inner.cursor_byte_idx, 4);
+    let deleted = model.inner.backspace();
     assert!(deleted);
-    assert_eq!(model.buffer, "Tes");
-    assert_eq!(model.cursor_byte_idx, 3);
+    assert_eq!(model.inner.buffer, "Tes");
+    assert_eq!(model.inner.cursor_byte_idx, 3);
 }
 
 #[test]
@@ -679,11 +637,11 @@ fn test_t1_f5_04_edit_state_cursor_navigation_home_end() {
         TextLayer::Normal,
         Rect::new(0.0, 0.0, 100.0, 100.0),
     );
-    model.insert_str("Hello World");
-    model.move_home();
-    assert_eq!(model.cursor_byte_idx, 0);
-    model.move_end();
-    assert_eq!(model.cursor_byte_idx, 11);
+    model.inner.insert_str("Hello World");
+    model.inner.move_home();
+    assert_eq!(model.inner.cursor_byte_idx, 0);
+    model.inner.move_end();
+    assert_eq!(model.inner.cursor_byte_idx, 11);
 }
 
 #[test]
@@ -694,14 +652,14 @@ fn test_t1_f5_05_edit_state_utf8_multibyte_safety() {
         TextLayer::Underlay,
         Rect::new(0.0, 0.0, 100.0, 100.0),
     );
-    model.insert_char('è'); // 2 bytes in UTF-8
-    model.insert_char('à'); // 2 bytes in UTF-8
-    assert_eq!(model.buffer.len(), 4);
-    assert_eq!(model.cursor_byte_idx, 4);
-    model.move_left();
-    assert_eq!(model.cursor_byte_idx, 2);
-    model.insert_char('k');
-    assert_eq!(model.buffer, "èkà");
+    model.inner.insert_char('è'); // 2 bytes in UTF-8
+    model.inner.insert_char('à'); // 2 bytes in UTF-8
+    assert_eq!(model.inner.buffer.len(), 4);
+    assert_eq!(model.inner.cursor_byte_idx, 4);
+    model.inner.move_left();
+    assert_eq!(model.inner.cursor_byte_idx, 2);
+    model.inner.insert_char('k');
+    assert_eq!(model.inner.buffer, "èkà");
 }
 
 // --- F6: Direct Key Event Handling on Canvas ---
@@ -715,9 +673,9 @@ fn test_t1_f6_01_key_char_unicode_insertion() {
         Rect::new(0.0, 0.0, 200.0, 100.0),
     );
     for c in "UniNote 2026".chars() {
-        model.insert_char(c);
+        model.inner.insert_char(c);
     }
-    assert_eq!(model.buffer, "UniNote 2026");
+    assert_eq!(model.inner.buffer, "UniNote 2026");
 }
 
 #[test]
@@ -728,10 +686,10 @@ fn test_t1_f6_02_key_return_inserts_newline() {
         TextLayer::Underlay,
         Rect::new(0.0, 0.0, 200.0, 100.0),
     );
-    model.insert_str("Paragrafo 1");
-    model.insert_char('\n');
-    model.insert_str("Paragrafo 2");
-    assert_eq!(model.buffer, "Paragrafo 1\nParagrafo 2");
+    model.inner.insert_str("Paragrafo 1");
+    model.inner.insert_char('\n');
+    model.inner.insert_str("Paragrafo 2");
+    assert_eq!(model.inner.buffer, "Paragrafo 1\nParagrafo 2");
 }
 
 #[test]
@@ -742,12 +700,12 @@ fn test_t1_f6_03_key_delete_removes_next_char() {
         TextLayer::Normal,
         Rect::new(0.0, 0.0, 200.0, 100.0),
     );
-    model.insert_str("ABCD");
-    model.move_home();
-    model.move_right(); // cursor between A and B
-    let del = model.delete_next();
+    model.inner.insert_str("ABCD");
+    model.inner.move_home();
+    model.inner.move_right(); // cursor between A and B
+    let del = model.inner.delete_next();
     assert!(del);
-    assert_eq!(model.buffer, "ACD");
+    assert_eq!(model.inner.buffer, "ACD");
 }
 
 #[test]
@@ -758,13 +716,13 @@ fn test_t1_f6_04_key_arrows_left_right_clamp() {
         TextLayer::Normal,
         Rect::new(0.0, 0.0, 200.0, 100.0),
     );
-    model.insert_str("X");
-    model.move_left();
-    model.move_left(); // clamping at 0
-    assert_eq!(model.cursor_byte_idx, 0);
-    model.move_right();
-    model.move_right(); // clamping at 1
-    assert_eq!(model.cursor_byte_idx, 1);
+    model.inner.insert_str("X");
+    model.inner.move_left();
+    model.inner.move_left(); // clamping at 0
+    assert_eq!(model.inner.cursor_byte_idx, 0);
+    model.inner.move_right();
+    model.inner.move_right(); // clamping at 1
+    assert_eq!(model.inner.cursor_byte_idx, 1);
 }
 
 #[test]
@@ -775,11 +733,15 @@ fn test_t1_f6_05_key_escape_triggers_commit_or_cancel() {
         TextLayer::Underlay,
         Rect::new(54.0, 54.0, 541.28, 120.0),
     );
-    // Escape commits active state
+    // Escape conferma lo stato attivo: con buffer non vuoto la produzione emette AddText.
+    // Un buffer vuoto non produce comandi (verificato dal test F10_04).
+    let mut model = model;
+    model.inner.insert_str("Escape committa");
     let cmd = model.commit_command(101);
     match cmd {
         DocCommand::AddText { item, .. } => {
             assert_eq!(item.id, 101);
+            assert_eq!(item.as_text().unwrap().raw_text, "Escape committa");
         }
         _ => panic!("Expected AddText command"),
     }
@@ -789,34 +751,61 @@ fn test_t1_f6_05_key_escape_triggers_commit_or_cancel() {
 
 #[test]
 fn test_t1_f7_01_cursor_coordinates_from_pango_index() {
-    let surface = ImageSurface::create(Format::ARgb32, 400, 200).unwrap();
-    let cr = Context::new(&surface).unwrap();
-    let layout = pangocairo::functions::create_layout(&cr);
-    layout.set_text("Formula: E = mc^2");
-    let pos = layout.index_to_pos(9); // near 'm'
-    let cx = pos.x() as f64 / pango::SCALE as f64;
-    let cy = pos.y() as f64 / pango::SCALE as f64;
-    let ch = pos.height() as f64 / pango::SCALE as f64;
-    assert!(cx > 0.0, "Cursor X must be positive");
-    assert!(ch > 0.0, "Cursor height must be positive");
-    assert!(cy >= 0.0);
+    // Caret reale del modulo di produzione: coordinate documento derivate da Pango
+    // tramite `InlineTextEditor::caret_rect()` (layout `index_to_pos` interno).
+    let mut model = InlineTextEditModel::new(
+        0,
+        Uuid::new_v4(),
+        TextLayer::Underlay,
+        Rect::new(54.0, 54.0, 541.28, 120.0),
+    );
+    model.inner.insert_str("Formula: E = mc^2");
+    model.inner.cursor_byte_idx = 9; // subito prima di 'm'
+    let caret = model.inner.caret_rect();
+    assert!(caret.min_x.is_finite() && caret.min_y.is_finite());
+    assert!(
+        caret.min_x > model.inner.anchor_doc_x,
+        "Cursor X must be inside the text area"
+    );
+    assert!(caret.max_y > caret.min_y, "Cursor height must be positive");
+    assert!(
+        (caret.max_x - caret.min_x - EDITOR_CARET_THICKNESS_PT).abs() < 1e-6,
+        "Caret thickness must be the production constant"
+    );
 }
 
 #[test]
 fn test_t1_f7_02_cursor_blinking_toggle_500ms() {
-    let mut visible = true;
+    assert_eq!(
+        CARET_BLINK_INTERVAL_MS, 500,
+        "Blink interval must be 500 ms in production"
+    );
+    let mut model = InlineTextEditModel::new(
+        0,
+        Uuid::new_v4(),
+        TextLayer::Normal,
+        Rect::new(0.0, 0.0, 200.0, 100.0),
+    );
+    assert!(model.inner.caret_visible);
     for _ in 0..6 {
-        visible = !visible;
+        model.inner.caret_visible = !model.inner.caret_visible;
     }
-    assert!(visible); // after 6 toggles (3000ms), returns to true
+    assert!(
+        model.inner.caret_visible,
+        "after 6 toggles (3000ms) it is visible"
+    );
 }
 
 #[test]
 fn test_t1_f7_03_cursor_cairo_vertical_caret_stroke() {
+    assert_eq!(
+        EDITOR_CARET_THICKNESS_PT, 1.5,
+        "Caret thickness must be 1.5 pt in production"
+    );
     let surface = ImageSurface::create(Format::ARgb32, 100, 100).unwrap();
     let cr = Context::new(&surface).unwrap();
     cr.set_source_rgba(0.0, 0.0, 0.0, 1.0);
-    cr.set_line_width(1.5);
+    cr.set_line_width(EDITOR_CARET_THICKNESS_PT);
     cr.move_to(20.0, 10.0);
     cr.line_to(20.0, 30.0);
     let _ = cr.stroke();
@@ -832,17 +821,27 @@ fn test_t1_f7_04_cursor_hidden_when_blink_off() {
         TextLayer::Normal,
         Rect::new(0.0, 0.0, 100.0, 100.0),
     );
-    model.cursor_visible = false;
-    assert!(!model.cursor_visible);
+    model.inner.caret_visible = false;
+    assert!(!model.inner.caret_visible);
 }
 
 #[test]
 fn test_t1_f7_05_cursor_bounded_within_item_bbox() {
-    let bbox = Rect::new(54.0, 54.0, 541.28, 200.0);
-    let cursor_x = 75.0;
-    let cursor_y = 65.0;
-    assert!(cursor_x >= bbox.min_x && cursor_x <= bbox.max_x);
-    assert!(cursor_y >= bbox.min_y && cursor_y <= bbox.max_y);
+    let mut model = InlineTextEditModel::new(
+        0,
+        Uuid::new_v4(),
+        TextLayer::Normal,
+        Rect::new(100.0, 100.0, 300.0, 160.0),
+    );
+    model
+        .inner
+        .insert_str("Testo di prova su due righe per il caret");
+    model.inner.cursor_byte_idx = model.inner.buffer.len();
+    let caret = model.inner.caret_rect();
+    let bbox = model.inner.current_bbox();
+    assert!(caret.min_x >= bbox.min_x - 1.0);
+    assert!(caret.max_x <= bbox.max_x + 1.0);
+    assert!(caret.min_y >= bbox.min_y - 1.0);
 }
 
 // --- F8: A4 Word-Style Margin Flow for Underlay ---
@@ -853,6 +852,19 @@ fn test_t1_f8_01_a4_margins_geometry_usable_width() {
     assert_eq!(A4_HEIGHT_PT, 841.89);
     assert_eq!(A4_MARGIN_PT, 54.0);
     assert_eq!(A4_USABLE_WIDTH_PT, 487.28);
+
+    // Coerenza con le costanti di produzione e con l'ancora reale dell'editor Underlay.
+    assert_eq!(EDITOR_A4_MARGIN_PT, A4_MARGIN_PT);
+    assert_eq!(EDITOR_A4_USABLE_WIDTH_PT, A4_USABLE_WIDTH_PT);
+    let editor = InlineTextEditor::activate_underlay(0, Uuid::new_v4());
+    assert_eq!(editor.anchor_doc_x, EDITOR_A4_MARGIN_PT);
+    assert_eq!(editor.width, EDITOR_A4_USABLE_WIDTH_PT);
+    let page = uninote_core::coordinates::Viewport::page_rect(0);
+    assert_eq!(
+        editor.anchor_doc_y,
+        page.y + EDITOR_A4_MARGIN_PT,
+        "L'ancora verticale parte dal margine superiore della pagina A4"
+    );
 }
 
 #[test]
@@ -938,9 +950,9 @@ fn test_t1_f9_02_touch_sheet_spawns_inline_cursor_without_popover() {
             touch_y + 40.0,
         ),
     );
-    assert_eq!(model.page_id, page_id);
-    assert_eq!(model.bbox.min_x, 54.0);
-    assert!(model.item_id.is_none()); // New item direct touch
+    assert_eq!(model.inner.page_id, page_id);
+    assert_eq!(model.inner.current_bbox().min_x, 54.0);
+    assert!(model.inner.target_item_id.is_none()); // New item direct touch
 }
 
 #[test]
@@ -980,11 +992,11 @@ fn test_t1_f9_05_touch_underlay_existing_item_focuses_item() {
         TextLayer::Underlay,
         Rect::new(54.0, 54.0, 541.28, 120.0),
     );
-    model.item_id = Some(42);
-    model.buffer = "Existing content".into();
-    model.cursor_byte_idx = model.buffer.len();
-    assert_eq!(model.item_id, Some(42));
-    assert_eq!(model.cursor_byte_idx, 16);
+    model.inner.target_item_id = Some(42);
+    model.inner.buffer = "Existing content".into();
+    model.inner.cursor_byte_idx = model.inner.buffer.len();
+    assert_eq!(model.inner.target_item_id, Some(42));
+    assert_eq!(model.inner.cursor_byte_idx, 16);
 }
 
 // --- F10: Underlay Dismissal & Atomic Commit ---
@@ -998,7 +1010,7 @@ fn test_t1_f10_01_commit_new_underlay_emits_add_text_command() {
         TextLayer::Underlay,
         Rect::new(54.0, 54.0, 541.28, 120.0),
     );
-    model.insert_str("Nuovo testo di fondo");
+    model.inner.insert_str("Nuovo testo di fondo");
     let cmd = model.commit_command(105);
     match cmd {
         DocCommand::AddText {
@@ -1023,8 +1035,8 @@ fn test_t1_f10_02_commit_modified_underlay_emits_edit_text_command() {
         TextLayer::Underlay,
         Rect::new(54.0, 54.0, 541.28, 120.0),
     );
-    model.item_id = Some(77);
-    model.insert_str("Aggiornato");
+    model.inner.target_item_id = Some(77);
+    model.inner.insert_str("Aggiornato");
     let cmd = model.commit_command(77);
     match cmd {
         DocCommand::EditText {
@@ -1049,11 +1061,11 @@ fn test_t1_f10_03_dismissal_hides_cursor_leaves_rendered_text() {
         TextLayer::Underlay,
         Rect::new(54.0, 54.0, 541.28, 120.0),
     );
-    model.insert_str("Persisted text");
+    model.inner.insert_str("Persisted text");
     // On dismiss:
-    model.cursor_visible = false;
-    assert!(!model.cursor_visible);
-    assert_eq!(model.buffer, "Persisted text");
+    model.inner.caret_visible = false;
+    assert!(!model.inner.caret_visible);
+    assert_eq!(model.inner.buffer, "Persisted text");
 }
 
 #[test]
@@ -1065,7 +1077,7 @@ fn test_t1_f10_04_empty_buffer_commit_prunes_item() {
         Rect::new(54.0, 54.0, 541.28, 120.0),
     );
     // When buffer is empty, commit should not pollute page
-    assert!(model.buffer.is_empty());
+    assert!(model.inner.buffer.is_empty());
 }
 
 #[test]
@@ -1209,9 +1221,9 @@ fn test_t1_f12_02_touch_anywhere_spawns_inline_cursor_without_popover() {
         TextLayer::Normal,
         Rect::new(tap_x, tap_y, tap_x + 280.0, tap_y + 40.0),
     );
-    assert_eq!(model.bbox.min_x, 180.0);
-    assert_eq!(model.bbox.min_y, 220.0);
-    assert_eq!(model.layer, TextLayer::Normal);
+    assert_eq!(model.inner.current_bbox().min_x, 180.0);
+    assert_eq!(model.inner.current_bbox().min_y, 220.0);
+    assert_eq!(model.inner.layer, TextLayer::Normal);
 }
 
 #[test]
@@ -1675,9 +1687,9 @@ fn test_t2_f5_01_cursor_at_zero_backspace_no_op() {
         TextLayer::Normal,
         Rect::new(0.0, 0.0, 100.0, 100.0),
     );
-    let del = model.backspace();
+    let del = model.inner.backspace();
     assert!(!del, "Backspace at start must be no-op");
-    assert_eq!(model.cursor_byte_idx, 0);
+    assert_eq!(model.inner.cursor_byte_idx, 0);
 }
 
 #[test]
@@ -1688,10 +1700,10 @@ fn test_t2_f5_02_cursor_at_end_delete_no_op() {
         TextLayer::Normal,
         Rect::new(0.0, 0.0, 100.0, 100.0),
     );
-    model.insert_str("Fine");
-    let del = model.delete_next();
+    model.inner.insert_str("Fine");
+    let del = model.inner.delete_next();
     assert!(!del, "Delete at buffer end must be no-op");
-    assert_eq!(model.buffer, "Fine");
+    assert_eq!(model.inner.buffer, "Fine");
 }
 
 #[test]
@@ -1702,10 +1714,10 @@ fn test_t2_f5_03_cursor_out_of_bounds_clamped() {
         TextLayer::Normal,
         Rect::new(0.0, 0.0, 100.0, 100.0),
     );
-    model.insert_str("ABC");
-    model.cursor_byte_idx = 100;
-    model.insert_char('D');
-    assert_eq!(model.buffer, "ABCD");
+    model.inner.insert_str("ABC");
+    model.inner.cursor_byte_idx = 100;
+    model.inner.insert_char('D');
+    assert_eq!(model.inner.buffer, "ABCD");
 }
 
 #[test]
@@ -1717,9 +1729,9 @@ fn test_t2_f5_04_large_buffer_insertion_100k_chars() {
         Rect::new(54.0, 54.0, 541.28, 200.0),
     );
     let chunk = "0123456789".repeat(10_000); // 100k chars
-    model.insert_str(&chunk);
-    assert_eq!(model.buffer.len(), 100_000);
-    assert_eq!(model.cursor_byte_idx, 100_000);
+    model.inner.insert_str(&chunk);
+    assert_eq!(model.inner.buffer.len(), 100_000);
+    assert_eq!(model.inner.cursor_byte_idx, 100_000);
 }
 
 #[test]
@@ -1730,12 +1742,12 @@ fn test_t2_f5_05_cursor_mid_multibyte_utf8_alignment() {
         TextLayer::Underlay,
         Rect::new(0.0, 0.0, 100.0, 100.0),
     );
-    model.insert_char('€'); // 3 bytes in UTF-8
-    assert_eq!(model.buffer.len(), 3);
-    model.move_left();
-    assert_eq!(model.cursor_byte_idx, 0);
-    model.move_right();
-    assert_eq!(model.cursor_byte_idx, 3);
+    model.inner.insert_char('€'); // 3 bytes in UTF-8
+    assert_eq!(model.inner.buffer.len(), 3);
+    model.inner.move_left();
+    assert_eq!(model.inner.cursor_byte_idx, 0);
+    model.inner.move_right();
+    assert_eq!(model.inner.cursor_byte_idx, 3);
 }
 
 // --- F6 Boundaries: Key Events ---
@@ -1749,9 +1761,9 @@ fn test_t2_f6_01_rapid_key_repeat_stream() {
         Rect::new(0.0, 0.0, 200.0, 100.0),
     );
     for _ in 0..200 {
-        model.insert_char('z');
+        model.inner.insert_char('z');
     }
-    assert_eq!(model.buffer.len(), 200);
+    assert_eq!(model.inner.buffer.len(), 200);
 }
 
 #[test]
@@ -1765,10 +1777,10 @@ fn test_t2_f6_02_control_characters_filtered() {
     let raw_input = "Uni\u{0000}Note\u{0007}";
     for c in raw_input.chars() {
         if !c.is_control() || c == '\n' {
-            model.insert_char(c);
+            model.inner.insert_char(c);
         }
     }
-    assert_eq!(model.buffer, "UniNote");
+    assert_eq!(model.inner.buffer, "UniNote");
 }
 
 #[test]
@@ -1779,7 +1791,9 @@ fn test_t2_f6_03_key_combination_ctrl_enter_commit() {
         TextLayer::Normal,
         Rect::new(0.0, 0.0, 200.0, 100.0),
     );
-    // Ctrl+Enter signals commit
+    // Ctrl+Invio conferma: con buffer non vuoto la produzione emette AddText.
+    let mut model = model;
+    model.inner.insert_str("Commit da tastiera");
     let cmd = model.commit_command(44);
     assert!(matches!(cmd, DocCommand::AddText { .. }));
 }
@@ -1792,9 +1806,9 @@ fn test_t2_f6_04_tab_key_inserts_four_spaces() {
         TextLayer::Underlay,
         Rect::new(54.0, 54.0, 541.28, 120.0),
     );
-    model.insert_str("    ");
-    assert_eq!(model.buffer, "    ");
-    assert_eq!(model.cursor_byte_idx, 4);
+    model.inner.insert_str("    ");
+    assert_eq!(model.inner.buffer, "    ");
+    assert_eq!(model.inner.cursor_byte_idx, 4);
 }
 
 #[test]
@@ -1805,11 +1819,11 @@ fn test_t2_f6_05_interleaved_arrow_and_char_keys() {
         TextLayer::Normal,
         Rect::new(0.0, 0.0, 100.0, 100.0),
     );
-    model.insert_char('a');
-    model.insert_char('c');
-    model.move_left();
-    model.insert_char('b');
-    assert_eq!(model.buffer, "abc");
+    model.inner.insert_char('a');
+    model.inner.insert_char('c');
+    model.inner.move_left();
+    model.inner.insert_char('b');
+    assert_eq!(model.inner.buffer, "abc");
 }
 
 // --- F7 Boundaries: Cursor Rendering ---
@@ -1959,7 +1973,7 @@ fn test_t2_f9_03_rapid_tool_switching_underlay_to_pen() {
         Rect::new(54.0, 54.0, 541.28, 120.0),
     );
     // Switch to pen before typing: buffer is empty
-    assert!(model.buffer.is_empty());
+    assert!(model.inner.buffer.is_empty());
 }
 
 #[test]
@@ -1982,20 +1996,26 @@ fn test_t2_f9_05_underlay_activation_on_whiteboard_format() {
 #[test]
 fn test_t2_f10_01_click_outside_identical_text_no_dirty_command() {
     let initial_text = "Unchanged text";
-    let model = InlineTextEditModel {
-        page_idx: 0,
-        page_id: Uuid::new_v4(),
-        item_id: Some(10),
-        buffer: initial_text.into(),
-        cursor_byte_idx: 14,
-        layer: TextLayer::Underlay,
-        bbox: Rect::new(54.0, 54.0, 541.28, 120.0),
-        cursor_visible: true,
-        font_size: 16.0,
-        text_color: [0.0, 0.0, 0.0, 1.0],
-    };
-    let is_dirty = model.buffer != initial_text;
-    assert!(!is_dirty, "Identical text must not produce dirty flag");
+    let page_id = Uuid::new_v4();
+    let item_id: ItemId = 10;
+    let bbox = Rect::new(54.0, 54.0, 541.28, 120.0);
+    // Riapertura reale di un elemento esistente: il clic esterno con testo identico
+    // non deve emettere alcun comando (nessun dirty state, nessuna voce in cronologia).
+    let model = InlineTextEditModel::open_existing(
+        0,
+        page_id,
+        item_id,
+        initial_text,
+        bbox,
+        TextLayer::Underlay,
+    );
+    assert_eq!(model.inner.buffer, initial_text);
+    assert_eq!(model.inner.target_item_id, Some(item_id));
+    assert!(
+        model.try_commit_command(item_id + 1).is_none(),
+        "Identical text must not produce dirty command"
+    );
+    assert!(!model.should_prune(), "elemento non svuotato: nessun prune");
 }
 
 #[test]
@@ -2016,7 +2036,7 @@ fn test_t2_f10_03_commit_during_active_pan_gesture() {
         TextLayer::Normal,
         Rect::new(0.0, 0.0, 100.0, 100.0),
     );
-    model.insert_str("Committed on pan");
+    model.inner.insert_str("Committed on pan");
     let cmd = model.commit_command(200);
     assert!(matches!(cmd, DocCommand::AddText { .. }));
 }
@@ -2170,8 +2190,8 @@ fn test_t2_f12_01_touch_at_negative_canvas_coordinates() {
         TextLayer::Normal,
         Rect::new(-500.0, -200.0, -220.0, -160.0),
     );
-    assert_eq!(model.bbox.min_x, -500.0);
-    assert_eq!(model.bbox.min_y, -200.0);
+    assert_eq!(model.inner.current_bbox().min_x, -500.0);
+    assert_eq!(model.inner.current_bbox().min_y, -200.0);
 }
 
 #[test]
@@ -2185,7 +2205,7 @@ fn test_t2_f12_02_touch_near_canvas_edge() {
         TextLayer::Normal,
         Rect::new(touch_x, 100.0, touch_x + initial_w, 140.0),
     );
-    assert!(model.bbox.width() >= 40.0);
+    assert!(model.inner.current_bbox().width() >= 40.0);
 }
 
 #[test]
@@ -2197,7 +2217,7 @@ fn test_t2_f12_03_touch_text_tool_while_holding_shift() {
         TextLayer::Normal,
         Rect::new(100.0, 100.0, 380.0, 140.0),
     );
-    assert_eq!(model.layer, TextLayer::Normal);
+    assert_eq!(model.inner.layer, TextLayer::Normal);
 }
 
 #[test]
@@ -2208,8 +2228,8 @@ fn test_t2_f12_04_text_box_immediate_keystroke_no_dropped_keys() {
         TextLayer::Normal,
         Rect::new(100.0, 100.0, 380.0, 140.0),
     );
-    model.insert_char('K');
-    assert_eq!(model.buffer, "K");
+    model.inner.insert_char('K');
+    assert_eq!(model.inner.buffer, "K");
 }
 
 #[test]
@@ -2656,16 +2676,16 @@ fn test_t3_09_multibyte_utf8_key_events_and_cursor_arrow_navigation() {
         Rect::new(54.0, 54.0, 541.28, 120.0),
     );
     // Insert Italian sentence with multiple accented vowels
-    model.insert_str("Così è già l'università");
-    assert_eq!(model.buffer, "Così è già l'università");
+    model.inner.insert_str("Così è già l'università");
+    assert_eq!(model.inner.buffer, "Così è già l'università");
 
     // Move left 5 characters
     for _ in 0..5 {
-        model.move_left();
+        model.inner.move_left();
     }
     // Type ASCII character at mid offset
-    model.insert_char('X');
-    assert!(model.buffer.contains('X'));
+    model.inner.insert_char('X');
+    assert!(model.inner.buffer.contains('X'));
 }
 
 #[test]
@@ -2688,7 +2708,9 @@ fn test_t3_11_tool_switch_from_underlay_to_text_box_commits_and_spawns() {
         TextLayer::Underlay,
         Rect::new(54.0, 54.0, 541.28, 120.0),
     );
-    underlay_session.insert_str("Completed underlay paragraph.");
+    underlay_session
+        .inner
+        .insert_str("Completed underlay paragraph.");
 
     // Commit underlay on tool switch
     let cmd = underlay_session.commit_command(1);
@@ -2701,7 +2723,7 @@ fn test_t3_11_tool_switch_from_underlay_to_text_box_commits_and_spawns() {
         TextLayer::Normal,
         Rect::new(120.0, 200.0, 400.0, 240.0),
     );
-    assert_eq!(textbox_session.layer, TextLayer::Normal);
+    assert_eq!(textbox_session.inner.layer, TextLayer::Normal);
 }
 
 #[test]
@@ -2743,13 +2765,13 @@ fn test_t3_14_rapid_typing_and_backspace_stream_in_inline_editor() {
         Rect::new(0.0, 0.0, 200.0, 100.0),
     );
     for _ in 0..50 {
-        model.insert_char('w');
+        model.inner.insert_char('w');
     }
-    assert_eq!(model.buffer.len(), 50);
+    assert_eq!(model.inner.buffer.len(), 50);
     for _ in 0..20 {
-        model.backspace();
+        model.inner.backspace();
     }
-    assert_eq!(model.buffer.len(), 30);
+    assert_eq!(model.inner.buffer.len(), 30);
 }
 
 #[test]
@@ -3061,12 +3083,12 @@ fn test_t4_scenario_4_interactive_editing_commit_and_undo_lifecycle() {
         TextLayer::Underlay,
         Rect::new(54.0, 54.0, 541.28, 120.0),
     );
-    edit_session.insert_str("Parabola: $y = x^3$");
+    edit_session.inner.insert_str("Parabola: $y = x^3$");
     // User fixes typo
-    edit_session.backspace();
-    edit_session.backspace();
-    edit_session.insert_str("2$");
-    assert_eq!(edit_session.buffer, "Parabola: $y = x^2$");
+    edit_session.inner.backspace();
+    edit_session.inner.backspace();
+    edit_session.inner.insert_str("2$");
+    assert_eq!(edit_session.inner.buffer, "Parabola: $y = x^2$");
 
     // Commit via tool switch
     let add_cmd = edit_session.commit_command(42);

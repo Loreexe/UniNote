@@ -512,6 +512,111 @@ pub fn compute_scale_factors(
     ((ox, oy), (sx, sy))
 }
 
+/// Altezza di ripiego (in punti) usata quando il reflow del testo non produce
+/// un'altezza valida e il bounding box originale non ne fornisce una utilizzabile.
+const FALLBACK_TEXT_HEIGHT_PT: f64 = 28.0;
+
+/// Indica se la maniglia ridimensiona la larghezza di una casella di testo.
+///
+/// Sono abilitate le due maniglie laterali (`LeftMiddle`, `RightMiddle`) e i
+/// quattro vertici d'angolo. Le maniglie mediane superiore e inferiore sono
+/// escluse: per il testo l'altezza deriva sempre dal reflow e non è
+/// trascinabile direttamente con il mouse/stilo.
+#[inline]
+pub fn handle_resizes_text_width(handle: HandleId) -> bool {
+    matches!(
+        handle,
+        HandleId::LeftMiddle
+            | HandleId::RightMiddle
+            | HandleId::TopLeft
+            | HandleId::TopRight
+            | HandleId::BottomRight
+            | HandleId::BottomLeft
+    )
+}
+
+/// Calcola il nuovo bounding box di una casella di testo ridimensionata con reflow dinamico.
+///
+/// Semantica orizzontale (il bordo indicato resta fisso):
+/// - `RightMiddle`: bordo sinistro fisso; larghezza = `(cur.x - bbox.min_x).max(min_width)`;
+/// - `LeftMiddle`: bordo destro fisso; larghezza = `(bbox.max_x - cur.x).max(min_width)`;
+/// - vertici: il bordo opposto resta fisso orizzontalmente (`TopLeft`/`BottomLeft` ->
+///   bordo destro; `TopRight`/`BottomRight` -> bordo sinistro) e la larghezza è la
+///   distanza orizzontale dal bordo fisso, clampata a `min_width`.
+///
+/// L'altezza non è mai derivata dal trascinamento verticale: viene sempre ricalcolata
+/// con `measure_height(width)` (reflow del testo, nessuna deformazione di matrice).
+/// Per tutte le maniglie il bordo superiore (`min_y`) resta fisso e la casella cresce
+/// verso il basso, così il testo non "salta" verticalmente durante il ridimensionamento.
+///
+/// Se `measure_height` restituisce un valore non finito o non positivo si ripiega
+/// sull'altezza originale del bounding box, oppure su 28pt se anche quella non è valida.
+/// Ritorna `None` per `TopMiddle`/`BottomMiddle` (altezza non trascinabile), per input
+/// non finiti e per geometrie degeneri (larghezza risultante non positiva).
+pub fn compute_text_reflow_bbox(
+    handle: HandleId,
+    bbox: &Rect,
+    cur_doc_pt: (f64, f64),
+    min_width: f64,
+    measure_height: impl Fn(f64) -> f64,
+) -> Option<Rect> {
+    let (cur_x, cur_y) = cur_doc_pt;
+    if !cur_x.is_finite() || !cur_y.is_finite() || !min_width.is_finite() {
+        return None;
+    }
+    if !bbox.min_x.is_finite()
+        || !bbox.min_y.is_finite()
+        || !bbox.max_x.is_finite()
+        || !bbox.max_y.is_finite()
+    {
+        return None;
+    }
+
+    // Normalizza l'input (il bbox in arrivo può essere invertito) e clampa la larghezza minima.
+    let b = bbox.normalized();
+    let min_w = min_width.max(0.0);
+
+    let (min_x, max_x) = match handle {
+        HandleId::RightMiddle => {
+            let width = (cur_x - b.min_x).max(min_w);
+            (b.min_x, b.min_x + width)
+        }
+        HandleId::LeftMiddle | HandleId::TopLeft | HandleId::BottomLeft => {
+            let width = (b.max_x - cur_x).max(min_w);
+            (b.max_x - width, b.max_x)
+        }
+        HandleId::TopRight | HandleId::BottomRight => {
+            let width = (cur_x - b.min_x).max(min_w);
+            (b.min_x, b.min_x + width)
+        }
+        HandleId::TopMiddle | HandleId::BottomMiddle => return None,
+    };
+
+    let width = max_x - min_x;
+    if !width.is_finite() || width <= 0.0 {
+        return None;
+    }
+
+    // Reflow: altezza sempre funzione della larghezza finale (mai del drag verticale).
+    let mut height = measure_height(width);
+    if !height.is_finite() || height <= 0.0 {
+        height = b.height();
+    }
+    if !height.is_finite() || height <= 0.0 {
+        height = FALLBACK_TEXT_HEIGHT_PT;
+    }
+
+    let out = Rect::new(min_x, b.min_y, max_x, b.min_y + height).normalized();
+    if !out.min_x.is_finite()
+        || !out.min_y.is_finite()
+        || !out.max_x.is_finite()
+        || !out.max_y.is_finite()
+    {
+        return None;
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -551,5 +656,381 @@ mod tests {
 
         assert_eq!(HandleId::RightMiddle.position(&bbox), (110.0, 120.0));
         assert_eq!(HandleId::RightMiddle.anchor_point(&bbox), (10.0, 120.0));
+    }
+
+    /// Bounding box di riferimento per i test di reflow: larghezza 200pt, altezza 100pt.
+    fn sample_bbox() -> Rect {
+        Rect::new(100.0, 100.0, 300.0, 200.0)
+    }
+
+    /// Misura finta con altezza inversamente proporzionale alla larghezza:
+    /// utile per verificare che il reflow ricalcoli sempre l'altezza.
+    fn fake_measure(width: f64) -> f64 {
+        1000.0 / width.max(1.0)
+    }
+
+    #[test]
+    fn test_handle_resizes_text_width_flags() {
+        for handle in HandleId::ALL {
+            let expected = matches!(
+                handle,
+                HandleId::LeftMiddle
+                    | HandleId::RightMiddle
+                    | HandleId::TopLeft
+                    | HandleId::TopRight
+                    | HandleId::BottomRight
+                    | HandleId::BottomLeft
+            );
+            assert_eq!(
+                handle_resizes_text_width(handle),
+                expected,
+                "esito inatteso per {handle:?}"
+            );
+        }
+        assert!(!handle_resizes_text_width(HandleId::TopMiddle));
+        assert!(!handle_resizes_text_width(HandleId::BottomMiddle));
+        assert_eq!(
+            HandleId::ALL
+                .iter()
+                .filter(|h| handle_resizes_text_width(**h))
+                .count(),
+            6
+        );
+    }
+
+    #[test]
+    fn test_reflow_clamps_to_min_width() {
+        let bbox = sample_bbox();
+        let min_width = 60.0;
+        // Per ogni maniglia abilitata il drag porta la larghezza sotto il minimo.
+        let cases = [
+            (HandleId::RightMiddle, (0.0, 150.0)),
+            (HandleId::LeftMiddle, (500.0, 150.0)),
+            (HandleId::TopLeft, (1000.0, 120.0)),
+            (HandleId::TopRight, (-1000.0, 120.0)),
+            (HandleId::BottomLeft, (1000.0, 180.0)),
+            (HandleId::BottomRight, (-1000.0, 180.0)),
+        ];
+        for (handle, cur) in cases {
+            let out = compute_text_reflow_bbox(handle, &bbox, cur, min_width, fake_measure)
+                .expect("reflow atteso per maniglia orizzontale");
+            assert!(
+                (out.width() - min_width).abs() < 1e-9,
+                "{handle:?}: larghezza {} != {min_width}",
+                out.width()
+            );
+            assert!(out.height() > 0.0, "{handle:?}: altezza non positiva");
+            assert_eq!(out.min_y, bbox.min_y, "{handle:?}: bordo superiore mobile");
+            assert_eq!(out.normalized(), out, "{handle:?}: rect non normalizzato");
+        }
+    }
+
+    #[test]
+    fn test_reflow_anchor_per_handle() {
+        let bbox = sample_bbox();
+        let cur = (220.0, 150.0);
+        let min_width = 60.0;
+
+        // RightMiddle: bordo sinistro fisso.
+        let right_mid =
+            compute_text_reflow_bbox(HandleId::RightMiddle, &bbox, cur, min_width, fake_measure)
+                .expect("RightMiddle");
+        assert_eq!(right_mid.min_x, bbox.min_x);
+        assert_eq!(right_mid.max_x, 220.0);
+        assert_eq!(right_mid.min_y, bbox.min_y);
+        assert!((right_mid.height() - fake_measure(120.0)).abs() < 1e-9);
+
+        // LeftMiddle: bordo destro fisso.
+        let left_mid =
+            compute_text_reflow_bbox(HandleId::LeftMiddle, &bbox, cur, min_width, fake_measure)
+                .expect("LeftMiddle");
+        assert_eq!(left_mid.max_x, bbox.max_x);
+        assert_eq!(left_mid.min_x, 220.0);
+        assert_eq!(left_mid.min_y, bbox.min_y);
+        assert!((left_mid.height() - fake_measure(80.0)).abs() < 1e-9);
+
+        // Vertici di sinistra: bordo destro fisso.
+        for handle in [HandleId::TopLeft, HandleId::BottomLeft] {
+            let out = compute_text_reflow_bbox(handle, &bbox, cur, min_width, fake_measure)
+                .expect("vertice sinistro");
+            assert_eq!(out.max_x, bbox.max_x, "{handle:?}: bordo destro mobile");
+            assert_eq!(out.min_x, bbox.max_x - 80.0, "{handle:?}");
+            assert_eq!(out.min_y, bbox.min_y, "{handle:?}: bordo superiore mobile");
+            assert!(
+                (out.height() - fake_measure(80.0)).abs() < 1e-9,
+                "{handle:?}"
+            );
+            assert_eq!(out.normalized(), out, "{handle:?}: rect non normalizzato");
+        }
+
+        // Vertici di destra: bordo sinistro fisso.
+        for handle in [HandleId::TopRight, HandleId::BottomRight] {
+            let out = compute_text_reflow_bbox(handle, &bbox, cur, min_width, fake_measure)
+                .expect("vertice destro");
+            assert_eq!(out.min_x, bbox.min_x, "{handle:?}: bordo sinistro mobile");
+            assert_eq!(out.max_x, bbox.min_x + 120.0, "{handle:?}");
+            assert_eq!(out.min_y, bbox.min_y, "{handle:?}: bordo superiore mobile");
+            assert!(
+                (out.height() - fake_measure(120.0)).abs() < 1e-9,
+                "{handle:?}"
+            );
+            assert_eq!(out.normalized(), out, "{handle:?}: rect non normalizzato");
+        }
+    }
+
+    #[test]
+    fn test_reflow_height_grows_as_width_shrinks() {
+        let bbox = sample_bbox();
+        let wide = compute_text_reflow_bbox(
+            HandleId::RightMiddle,
+            &bbox,
+            (300.0, 150.0),
+            60.0,
+            fake_measure,
+        )
+        .expect("drag largo");
+        let narrow = compute_text_reflow_bbox(
+            HandleId::RightMiddle,
+            &bbox,
+            (160.0, 150.0),
+            60.0,
+            fake_measure,
+        )
+        .expect("drag stretto");
+
+        assert_eq!(wide.width(), 200.0);
+        assert_eq!(narrow.width(), 60.0);
+        assert!((wide.height() - 5.0).abs() < 1e-9);
+        assert!((narrow.height() - 1000.0 / 60.0).abs() < 1e-9);
+        assert!(
+            narrow.height() > wide.height(),
+            "altezza {} non maggiore di {}",
+            narrow.height(),
+            wide.height()
+        );
+    }
+
+    #[test]
+    fn test_reflow_inverted_drag_does_not_panic_and_clamps() {
+        let bbox = sample_bbox();
+        let min_width = 60.0;
+
+        // RightMiddle trascinato oltre il bordo sinistro.
+        let out = compute_text_reflow_bbox(
+            HandleId::RightMiddle,
+            &bbox,
+            (-500.0, 150.0),
+            min_width,
+            fake_measure,
+        )
+        .expect("drag invertito RightMiddle");
+        assert_eq!(out.min_x, bbox.min_x);
+        assert!((out.width() - min_width).abs() < 1e-9);
+
+        // LeftMiddle trascinato oltre il bordo destro.
+        let out = compute_text_reflow_bbox(
+            HandleId::LeftMiddle,
+            &bbox,
+            (900.0, 150.0),
+            min_width,
+            fake_measure,
+        )
+        .expect("drag invertito LeftMiddle");
+        assert_eq!(out.max_x, bbox.max_x);
+        assert!((out.width() - min_width).abs() < 1e-9);
+
+        // TopLeft trascinato oltre il bordo destro: il bordo destro resta fisso.
+        let out = compute_text_reflow_bbox(
+            HandleId::TopLeft,
+            &bbox,
+            (900.0, 120.0),
+            min_width,
+            fake_measure,
+        )
+        .expect("drag invertito TopLeft");
+        assert_eq!(out.max_x, bbox.max_x);
+        assert!((out.width() - min_width).abs() < 1e-9);
+
+        // BottomRight trascinato oltre il bordo sinistro: il bordo sinistro resta fisso.
+        let out = compute_text_reflow_bbox(
+            HandleId::BottomRight,
+            &bbox,
+            (-500.0, 180.0),
+            min_width,
+            fake_measure,
+        )
+        .expect("drag invertito BottomRight");
+        assert_eq!(out.min_x, bbox.min_x);
+        assert!((out.width() - min_width).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_reflow_none_for_vertical_handles() {
+        let bbox = sample_bbox();
+        assert!(compute_text_reflow_bbox(
+            HandleId::TopMiddle,
+            &bbox,
+            (200.0, 50.0),
+            60.0,
+            fake_measure
+        )
+        .is_none());
+        assert!(compute_text_reflow_bbox(
+            HandleId::BottomMiddle,
+            &bbox,
+            (200.0, 300.0),
+            60.0,
+            fake_measure
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn test_reflow_none_for_non_finite_inputs() {
+        let bbox = sample_bbox();
+        for cur in [
+            (f64::NAN, 150.0),
+            (150.0, f64::NAN),
+            (f64::INFINITY, 150.0),
+            (150.0, f64::NEG_INFINITY),
+        ] {
+            assert!(
+                compute_text_reflow_bbox(HandleId::RightMiddle, &bbox, cur, 60.0, fake_measure)
+                    .is_none(),
+                "cur non finito {cur:?} non ha prodotto None"
+            );
+        }
+
+        for bad_bbox in [
+            Rect::new(f64::NAN, 100.0, 300.0, 200.0),
+            Rect::new(100.0, f64::NAN, 300.0, 200.0),
+            Rect::new(100.0, 100.0, f64::INFINITY, 200.0),
+            Rect::new(100.0, 100.0, 300.0, f64::NEG_INFINITY),
+        ] {
+            assert!(
+                compute_text_reflow_bbox(
+                    HandleId::TopLeft,
+                    &bad_bbox,
+                    (150.0, 150.0),
+                    60.0,
+                    fake_measure
+                )
+                .is_none(),
+                "bbox non finito non ha prodotto None"
+            );
+        }
+
+        for bad_min_width in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(
+                compute_text_reflow_bbox(
+                    HandleId::LeftMiddle,
+                    &bbox,
+                    (150.0, 150.0),
+                    bad_min_width,
+                    fake_measure
+                )
+                .is_none(),
+                "min_width non finito {bad_min_width} non ha prodotto None"
+            );
+        }
+    }
+
+    #[test]
+    fn test_reflow_height_fallback_for_invalid_measure() {
+        let bbox = sample_bbox(); // altezza originale 100pt
+        let nan_measure = |_w: f64| f64::NAN;
+        let infinite_measure = |_w: f64| f64::INFINITY;
+        let negative_measure = |_w: f64| -5.0;
+
+        for out in [
+            compute_text_reflow_bbox(
+                HandleId::RightMiddle,
+                &bbox,
+                (200.0, 150.0),
+                60.0,
+                nan_measure,
+            ),
+            compute_text_reflow_bbox(
+                HandleId::RightMiddle,
+                &bbox,
+                (200.0, 150.0),
+                60.0,
+                infinite_measure,
+            ),
+            compute_text_reflow_bbox(
+                HandleId::RightMiddle,
+                &bbox,
+                (200.0, 150.0),
+                60.0,
+                negative_measure,
+            ),
+        ] {
+            let out = out.expect("fallback atteso");
+            assert!((out.height() - 100.0).abs() < 1e-9);
+            assert!(out.height() > 0.0);
+        }
+
+        // Bounding box degenere (altezza nulla): fallback a 28pt.
+        let degenerate = Rect::new(100.0, 100.0, 300.0, 100.0);
+        let out = compute_text_reflow_bbox(
+            HandleId::RightMiddle,
+            &degenerate,
+            (200.0, 100.0),
+            60.0,
+            nan_measure,
+        )
+        .expect("fallback 28pt atteso");
+        assert!((out.height() - FALLBACK_TEXT_HEIGHT_PT).abs() < 1e-9);
+        assert!((out.height() - 28.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_reflow_idempotent() {
+        let bbox = sample_bbox();
+        let cur = (175.0, 175.0);
+        let min_width = 60.0;
+        for handle in HandleId::ALL {
+            if !handle_resizes_text_width(handle) {
+                continue;
+            }
+            let first = compute_text_reflow_bbox(handle, &bbox, cur, min_width, fake_measure)
+                .expect("primo reflow");
+            let second = compute_text_reflow_bbox(handle, &first, cur, min_width, fake_measure)
+                .expect("secondo reflow");
+            assert_eq!(first, second, "{handle:?}: reflow non idempotente");
+        }
+    }
+
+    #[test]
+    fn test_reflow_normalizes_inverted_bbox() {
+        // Input invertito: il bbox in arrivo può avere max < min.
+        let inverted = Rect::new(300.0, 200.0, 100.0, 100.0);
+        let out = compute_text_reflow_bbox(
+            HandleId::RightMiddle,
+            &inverted,
+            (160.0, 150.0),
+            60.0,
+            fake_measure,
+        )
+        .expect("bbox invertito");
+        assert_eq!(out.min_x, 100.0);
+        assert_eq!(out.max_x, 160.0);
+        assert_eq!(out.min_y, 100.0);
+        assert!(out.max_y > out.min_y);
+        assert_eq!(out.normalized(), out);
+    }
+
+    #[test]
+    fn test_reflow_rejects_degenerate_width() {
+        let bbox = sample_bbox();
+        // Larghezza risultante nulla con min_width non positivo: geometria degenere.
+        assert!(compute_text_reflow_bbox(
+            HandleId::RightMiddle,
+            &bbox,
+            (bbox.min_x, 150.0),
+            0.0,
+            fake_measure
+        )
+        .is_none());
     }
 }
