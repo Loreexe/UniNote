@@ -47,6 +47,11 @@
   </categories>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.6.1" date="2026-11-30">
+      <description>
+        <p>Release v0.6.1: testo e formule seguono il tema chiaro/scuro dell'app in entrambi i layer (Underlay e Normal), compresi i documenti salvati con il vecchio nero fisso. Ripristinato il riconoscimento delle formule LaTeX "nude" sul fondo senza delimitatori $ (es. x^2 + y^2 = 1, E=mc^2), mantenendo la scrittura mista con $...$ / $$...$$.</p>
+      </description>
+    </release>
     <release version="0.6.0" date="2026-11-12">
       <description>
         <p>Release v0.6.0: scrittura di fondo stile Word direttamente sul foglio A4 con editing inline (cursore sul canvas, margini 54 pt, larghezza utile 487,28 pt, a capo automatico e paragrafi con Invio) e formule Obsidian $...$ / $$...$$ renderizzate con STIX Two Math sotto l'inchiostro. Caselle di testo tipografiche completamente trasparenti attivate al clic con cursore inline, ridimensionamento con le 8 maniglie che reimpagina il testo in tempo reale (word-wrap Pango) adattando l'altezza del bounding box e commit atomico con undo/redo. Rimosso ogni popover modale di editing: il vecchio modulo text_overlay è eliminato e l'editing avviene interamente sul canvas con cursore lampeggiante a 500 ms.</p>

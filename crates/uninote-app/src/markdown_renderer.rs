@@ -936,10 +936,73 @@ fn render_or_measure_paragraph_spans(
     (cur_y - start_y).max(default_h)
 }
 
+/// Riconosce una formula LaTeX "nuda" (senza delimitatori `$`) nel layer di fondo.
+///
+/// In v0.5.4 lo strumento Formula interpretava l'intero contenuto come LaTeX;
+/// in v0.6.0 l'editing inline è diventato anche una superficie di scrittura,
+/// quindi le formule miste al testo richiedono `$...$`. Questo helper conserva
+/// il caso d'uso rapido "scrivo solo la formula": accetta comandi LaTeX espliciti
+/// (`\frac{1}{2}`) e brevi espressioni con operatori (`x^2 + y^2 = 1`,
+/// `E=mc^2`), ma rifiuta le frasi di prosa (`Oggi ho 2 esami`).
+pub fn bare_math_candidate(text: &str) -> Option<&str> {
+    let trimmed = text.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('$')
+        || trimmed.contains('\n')
+        || trimmed.chars().count() > 512
+    {
+        return None;
+    }
+
+    if trimmed.starts_with('\\') {
+        return Some(trimmed);
+    }
+
+    let has_math_operator = trimmed.chars().any(|c| {
+        matches!(
+            c,
+            '^' | '_' | '=' | '+' | '-' | '*' | '/' | '<' | '>' | '|' | '{' | '}' | '(' | ')'
+        )
+    });
+    if !has_math_operator {
+        return None;
+    }
+
+    // Le parole di prosa hanno normalmente più di tre lettere: una formula usa
+    // variabili brevi e comandi LaTeX. "Oggi ho 2 esami" resta testo.
+    let looks_like_prose = trimmed.split_whitespace().any(|word| {
+        let letters = word.chars().filter(|c| c.is_alphabetic()).count();
+        letters > 3
+            && word
+                .chars()
+                .all(|c| c.is_alphabetic() || c == '\'' || c == '’')
+    });
+    if looks_like_prose {
+        return None;
+    }
+
+    Some(trimmed)
+}
+
 /// Calcola l'altezza naturale in punti tipografici di un `TextItem` dato il testo grezzo,
 /// la dimensione del font e la larghezza del riquadro, applicando il word-wrapping dinamico
 /// con Pango Cairo e `pango::WrapMode::WordChar`.
+///
+/// Mantiene la semantica del layer `Normal` (formule solo con delimitatori `$`).
+#[inline]
 pub fn measure_text_item_height(raw_text: &str, font_size: f64, width: f64) -> f64 {
+    measure_text_item_height_for_layer(raw_text, font_size, width, TextLayer::Normal)
+}
+
+/// Variante di [`measure_text_item_height`] consapevole del layer: sul layer
+/// `Underlay` una formula nuda valida viene misurata con le metriche STIX,
+/// così il riquadro e il cursore restano coerenti con il disegno.
+pub fn measure_text_item_height_for_layer(
+    raw_text: &str,
+    font_size: f64,
+    width: f64,
+    layer: TextLayer,
+) -> f64 {
     let effective_width = if width.is_finite() && width > 20.0 {
         width
     } else {
@@ -955,6 +1018,21 @@ pub fn measure_text_item_height(raw_text: &str, font_size: f64, width: f64) -> f
     let trimmed = raw_text.trim();
     if trimmed.is_empty() {
         return 28.0;
+    }
+
+    if layer == TextLayer::Underlay {
+        if let Some(latex) = bare_math_candidate(raw_text) {
+            if let Ok(math) = render_latex_styled(latex, base_size, [0.0, 0.0, 0.0, 1.0], true) {
+                if math.height_pt.is_finite() && math.height_pt > 0.0 && math.width_pt > 0.0 {
+                    let scale = if math.width_pt > max_text_w {
+                        max_text_w / math.width_pt
+                    } else {
+                        1.0
+                    };
+                    return (math.height_pt * scale + 16.0).max(28.0);
+                }
+            }
+        }
     }
 
     let blocks = parse_text_blocks(raw_text, base_size);
@@ -1052,7 +1130,56 @@ pub fn measure_text_item_height(raw_text: &str, font_size: f64, width: f64) -> f
     total_h.max(28.0)
 }
 
+/// Colore del testo automatico per il tema chiaro/scuro dell'app.
+///
+/// Il tema scuro usa un grigio ghiaccio ad alto contrasto sul foglio Deep Slate,
+/// quello chiaro un grafite profondo sul foglio accademico caldo.
+#[inline]
+pub fn theme_text_color(is_dark: bool) -> [f64; 4] {
+    if is_dark {
+        [0.92, 0.92, 0.94, 1.0]
+    } else {
+        [0.12, 0.12, 0.14, 1.0]
+    }
+}
+
+/// Riconosce il colore "automatico" memorizzato negli item testuali.
+///
+/// - Alpha `0` è il segnale esplicito di automatico introdotto in v0.6.1.
+/// - Il nero opaco `[0, 0, 0, 1]` era il default fisso delle build v0.5.4–v0.6.0,
+///   quando il colore del testo non seguiva ancora il tema: va quindi trattato
+///   come automatico per rendere leggibili i documenti già salvati.
+#[inline]
+fn is_automatic_text_color(color: [f64; 4]) -> bool {
+    if color.iter().any(|channel| !channel.is_finite()) {
+        return true;
+    }
+    let transparent = color[3] <= f64::EPSILON;
+    let legacy_black = color[0].abs() <= 1e-6
+        && color[1].abs() <= 1e-6
+        && color[2].abs() <= 1e-6
+        && (color[3] - 1.0).abs() <= 1e-6;
+    transparent || legacy_black
+}
+
+/// Risolve il colore memorizzato di un `TextItem` nel colore effettivo da disegnare.
+///
+/// I colori automatici (alpha `0`, oppure il nero ereditato dalle vecchie build)
+/// seguono il tema chiaro/scuro; i colori espliciti vengono preservati.
+#[inline]
+pub fn resolve_text_color(stored: [f64; 4], is_dark: bool) -> [f64; 4] {
+    if is_automatic_text_color(stored) {
+        theme_text_color(is_dark)
+    } else {
+        stored
+    }
+}
+
 /// Disegna un `TextItem` (sia formula di fondo che casella di testo) sul contesto Cairo fornito.
+///
+/// Il colore segue il tema dell'app quando l'item usa il valore automatico,
+/// così testo, Markdown e formule LaTeX restano leggibili sia su foglio chiaro
+/// sia su foglio scuro.
 pub fn draw_text_item(cr: &cairo::Context, item: &TextItem, is_dark: bool) {
     let bbox = item.bbox.normalized();
     let width = bbox.width();
@@ -1063,16 +1190,7 @@ pub fn draw_text_item(cr: &cairo::Context, item: &TextItem, is_dark: bool) {
 
     let _ = cr.save();
 
-    let default_color = if is_dark {
-        [0.92, 0.92, 0.94, 1.0]
-    } else {
-        [0.12, 0.12, 0.14, 1.0]
-    };
-    let color = if item.text_color[3] > 0.0 {
-        item.text_color
-    } else {
-        default_color
-    };
+    let color = resolve_text_color(item.text_color, is_dark);
 
     let (margin_x, max_text_w, mut cur_y) = match item.layer {
         TextLayer::Normal => {
@@ -1104,39 +1222,38 @@ pub fn draw_text_item(cr: &cairo::Context, item: &TextItem, is_dark: bool) {
         14.0
     };
 
-    // Retrocompatibilità per formule LaTeX pure sul layer di fondo prive di delimitatori '$'
-    if item.layer == TextLayer::Underlay
-        && !item.raw_text.contains('$')
-        && item.raw_text.trim().starts_with('\\')
-    {
-        let trimmed = item.raw_text.trim();
-        if let Ok(math) = render_latex_styled(trimmed, safe_item_font_size, color, true) {
-            let surf_w = math.surface.width() as f64;
-            let surf_h = math.surface.height() as f64;
-            if surf_w > 0.0 && surf_h > 0.0 {
-                let scale_fit = if math.width_pt > max_text_w {
-                    max_text_w / math.width_pt
-                } else {
-                    1.0
-                };
-                let actual_w = math.width_pt * scale_fit;
-                let actual_h = math.height_pt * scale_fit;
-                let draw_x = bbox.min_x + (width - actual_w) * 0.5;
-                let draw_y = bbox.min_y + (height - actual_h) * 0.5;
+    // Formule LaTeX "nude" sul layer di fondo (senza delimitatori `$`), incluse
+    // espressioni come `x^2 + y^2 = 1` che non iniziano con un comando.
+    if item.layer == TextLayer::Underlay {
+        if let Some(latex) = bare_math_candidate(&item.raw_text) {
+            if let Ok(math) = render_latex_styled(latex, safe_item_font_size, color, true) {
+                let surf_w = math.surface.width() as f64;
+                let surf_h = math.surface.height() as f64;
+                if surf_w > 0.0 && surf_h > 0.0 {
+                    let scale_fit = if math.width_pt > max_text_w {
+                        max_text_w / math.width_pt
+                    } else {
+                        1.0
+                    };
+                    let actual_w = math.width_pt * scale_fit;
+                    let actual_h = math.height_pt * scale_fit;
+                    let draw_x = bbox.min_x + (width - actual_w) * 0.5;
+                    let draw_y = bbox.min_y + (height - actual_h) * 0.5;
 
-                let _ = cr.save();
-                cr.translate(draw_x, draw_y);
-                cr.scale(
-                    (math.width_pt / surf_w) * scale_fit,
-                    (math.height_pt / surf_h) * scale_fit,
-                );
-                let _ = cr.set_source_surface(&math.surface, 0.0, 0.0);
-                let pattern = cr.source();
-                pattern.set_filter(cairo::Filter::Bilinear);
-                let _ = cr.paint();
-                let _ = cr.restore();
-                let _ = cr.restore();
-                return;
+                    let _ = cr.save();
+                    cr.translate(draw_x, draw_y);
+                    cr.scale(
+                        (math.width_pt / surf_w) * scale_fit,
+                        (math.height_pt / surf_h) * scale_fit,
+                    );
+                    let _ = cr.set_source_surface(&math.surface, 0.0, 0.0);
+                    let pattern = cr.source();
+                    pattern.set_filter(cairo::Filter::Bilinear);
+                    let _ = cr.paint();
+                    let _ = cr.restore();
+                    let _ = cr.restore();
+                    return;
+                }
             }
         }
     }

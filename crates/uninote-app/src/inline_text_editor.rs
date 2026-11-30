@@ -15,7 +15,7 @@
 //! live e infine `commit_command` (preceduto da `should_prune_on_commit` per il
 //! caso di svuotamento) per chiudere l'editing applicando un [`DocCommand`].
 
-use crate::markdown_renderer::measure_text_item_height;
+use crate::markdown_renderer::measure_text_item_height_for_layer;
 use glib;
 use gtk4::pango;
 use pangocairo;
@@ -48,8 +48,9 @@ const MIN_CARET_HEIGHT_PT: f64 = 4.0;
 const MIN_FONT_SIZE_PT: f64 = 4.0;
 /// Dimensione massima del font accettata da Pango (protezione input non finiti).
 const MAX_FONT_SIZE_PT: f64 = 288.0;
-/// Colore di testo predefinito (nero opaco, leggibile sul foglio A4 bianco).
-const DEFAULT_TEXT_COLOR: [f64; 4] = [0.0, 0.0, 0.0, 1.0];
+/// Colore di testo predefinito: alpha 0 = automatico, risolto dal renderer
+/// nel colore del tema chiaro/scuro dell'app.
+const DEFAULT_TEXT_COLOR: [f64; 4] = [0.0, 0.0, 0.0, 0.0];
 /// Altezza di ripiego per un buffer vuoto, coerente con `measure_text_item_height`.
 const EMPTY_BUFFER_HEIGHT_PT: f64 = 28.0;
 
@@ -618,8 +619,12 @@ impl InlineTextEditor {
 
     /// Altezza naturale del riquadro per la larghezza corrente (reflow tipografico).
     pub fn reflow_height(&self) -> f64 {
-        let height =
-            measure_text_item_height(&self.buffer, self.safe_font_size(), self.safe_width());
+        let height = measure_text_item_height_for_layer(
+            &self.buffer,
+            self.safe_font_size(),
+            self.safe_width(),
+            self.layer,
+        );
         if height.is_finite() && height > 0.0 {
             height
         } else {

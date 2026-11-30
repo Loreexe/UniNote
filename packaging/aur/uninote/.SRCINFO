@@ -1,6 +1,6 @@
 pkgbase = uninote
 	pkgdesc = Suite accademica Linux nativa per prendere appunti a mano libera con stilo (MPP, Wacom)
-	pkgver = 0.5.4
+	pkgver = 0.6.1
 	pkgrel = 1
 	url = https://github.com/Loreexe/UniNote
 	arch = x86_64
@@ -13,10 +13,11 @@ pkgbase = uninote
 	depends = cairo
 	depends = hicolor-icon-theme
 	depends = shared-mime-info
+	depends = librsvg
 	provides = uninote
 	conflicts = uninote-git
 	options = !lto
-	source = uninote-0.5.4.tar.gz::https://github.com/Loreexe/UniNote/archive/refs/tags/v0.5.4.tar.gz
+	source = uninote-0.6.1.tar.gz::https://github.com/Loreexe/UniNote/archive/refs/tags/v0.6.1.tar.gz
 	sha256sums = SKIP
 
 pkgname = uninote

@@ -1,7 +1,9 @@
 use gtk4::cairo::{Context, Format, ImageSurface};
 use uninote_app::markdown_renderer::{
-    draw_display_math, draw_inline_math, draw_text_item, is_char_escaped, measure_text_item_height,
-    parse_text_blocks, tokenize_inline_spans, unescape_dollars, InlineSpan, ParsedBlock,
+    bare_math_candidate, draw_display_math, draw_inline_math, draw_text_item, is_char_escaped,
+    measure_text_item_height, measure_text_item_height_for_layer, parse_text_blocks,
+    resolve_text_color, theme_text_color, tokenize_inline_spans, unescape_dollars, InlineSpan,
+    ParsedBlock,
 };
 use uninote_app::math_renderer::{
     render_latex_styled, render_latex_to_surface, render_latex_to_svg,
@@ -544,4 +546,187 @@ fn test_render_latex_styled_clamped_font_size_dos_defense() {
 
     let res_negative = render_latex_styled("x + 1", -10.0, [0.0, 0.0, 0.0, 1.0], false);
     assert!(res_negative.is_ok());
+}
+
+// --- Theme-aware text and math colors (v0.6.1 / BUG-005, BUG-006) ---
+
+/// Restituisce (luminanza minima, luminanza massima) dei pixel opachi della superficie.
+fn surface_luminance_bounds(surface: &ImageSurface) -> (f64, f64) {
+    surface.flush();
+    let data = surface.data().expect("surface data");
+    let stride = surface.stride() as usize;
+    let width = surface.width() as usize;
+    let height = surface.height() as usize;
+    let mut min_lum = f64::INFINITY;
+    let mut max_lum = f64::NEG_INFINITY;
+    for y in 0..height {
+        let row = &data[y * stride..y * stride + width * 4];
+        for pixel in row.chunks_exact(4) {
+            // ARgb32 nativo: il canale alpha è l'ultimo byte.
+            let alpha = pixel[3] as f64 / 255.0;
+            if alpha <= 0.0 {
+                continue;
+            }
+            // Per i colori di tema (quasi neutri) l'ordine R/B è ininfluente.
+            let c0 = pixel[0] as f64 / 255.0;
+            let c1 = pixel[1] as f64 / 255.0;
+            let c2 = pixel[2] as f64 / 255.0;
+            let lum = 0.2126 * c0 + 0.7152 * c1 + 0.0722 * c2;
+            min_lum = min_lum.min(lum);
+            max_lum = max_lum.max(lum);
+        }
+    }
+    (min_lum, max_lum)
+}
+
+fn paint_background(surface: &ImageSurface, is_dark: bool) {
+    let cr = Context::new(surface).expect("Context create");
+    if is_dark {
+        cr.set_source_rgb(0.090, 0.129, 0.149);
+    } else {
+        cr.set_source_rgb(0.985, 0.980, 0.965);
+    }
+    cr.paint().expect("background paint");
+}
+
+#[test]
+fn test_resolve_text_color_automatic_and_explicit() {
+    assert_eq!(
+        resolve_text_color([0.0, 0.0, 0.0, 0.0], true),
+        theme_text_color(true)
+    );
+    assert_eq!(
+        resolve_text_color([0.0, 0.0, 0.0, 0.0], false),
+        theme_text_color(false)
+    );
+    // Nero opaco legacy: deve seguire il tema, non restare invisibile su foglio scuro.
+    assert_eq!(
+        resolve_text_color([0.0, 0.0, 0.0, 1.0], true),
+        theme_text_color(true)
+    );
+    assert_eq!(
+        resolve_text_color([0.0, 0.0, 0.0, 1.0], false),
+        theme_text_color(false)
+    );
+    // Colore esplicito: preservato in entrambi i temi.
+    let explicit = [0.8, 0.1, 0.1, 1.0];
+    assert_eq!(resolve_text_color(explicit, true), explicit);
+    assert_eq!(resolve_text_color(explicit, false), explicit);
+}
+
+#[test]
+fn test_text_color_follows_theme_in_both_layers() {
+    for layer in [TextLayer::Underlay, TextLayer::Normal] {
+        for is_dark in [true, false] {
+            let surface =
+                ImageSurface::create(Format::ARgb32, 260, 80).expect("ImageSurface create");
+            paint_background(&surface, is_dark);
+            let cr = Context::new(&surface).expect("Context create");
+            let item = TextItem::new(
+                Uuid::new_v4(),
+                "Tema chiaro e scuro",
+                Rect::new(16.0, 16.0, 240.0, 64.0),
+                layer,
+            );
+            draw_text_item(&cr, &item, is_dark);
+            let (min_lum, max_lum) = surface_luminance_bounds(&surface);
+            if is_dark {
+                assert!(
+                    max_lum > 0.6,
+                    "Testo automatico nel layer {layer:?} deve essere chiaro sul tema scuro (max={max_lum})"
+                );
+            } else {
+                assert!(
+                    min_lum < 0.4,
+                    "Testo automatico nel layer {layer:?} deve essere scuro sul tema chiaro (min={min_lum})"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_legacy_black_text_becomes_light_on_dark_theme() {
+    let surface = ImageSurface::create(Format::ARgb32, 260, 80).expect("ImageSurface create");
+    paint_background(&surface, true);
+    let cr = Context::new(&surface).expect("Context create");
+    let mut item = TextItem::new(
+        Uuid::new_v4(),
+        "Documento v0.6.0",
+        Rect::new(16.0, 16.0, 240.0, 64.0),
+        TextLayer::Underlay,
+    );
+    item.text_color = [0.0, 0.0, 0.0, 1.0];
+    draw_text_item(&cr, &item, true);
+    let (_, max_lum) = surface_luminance_bounds(&surface);
+    assert!(
+        max_lum > 0.6,
+        "Il nero legacy deve essere reinterpretato come colore automatico sul tema scuro (max={max_lum})"
+    );
+}
+
+#[test]
+fn test_latex_surface_uses_requested_theme_color() {
+    let light_math = render_latex_styled("x^2 + 1", 16.0, theme_text_color(true), false)
+        .expect("LaTeX theme-light render");
+    let (_, light_max) = surface_luminance_bounds(&light_math.surface);
+    assert!(
+        light_max > 0.6,
+        "LaTeX sul tema scuro deve usare glifi chiari (max={light_max})"
+    );
+
+    let dark_math = render_latex_styled("x^2 + 1", 16.0, theme_text_color(false), false)
+        .expect("LaTeX theme-dark render");
+    let (dark_min, _) = surface_luminance_bounds(&dark_math.surface);
+    assert!(
+        dark_min < 0.4,
+        "LaTeX sul tema chiaro deve usare glifi scuri (min={dark_min})"
+    );
+}
+
+#[test]
+fn test_bare_math_candidate_accepts_formulas_and_rejects_prose() {
+    for formula in [
+        "x^2",
+        "E=mc^2",
+        "x^2 + y^2 = 1",
+        r"\frac{1}{2}",
+        "f(x)",
+        "a + b",
+    ] {
+        assert_eq!(
+            bare_math_candidate(formula),
+            Some(formula),
+            "Formula nuda non riconosciuta: {formula}"
+        );
+    }
+
+    for prose in [
+        "Ciao mondo",
+        "Oggi ho 2 esami",
+        "Il valore è x^2",
+        "Ciao",
+        "",
+        "$x^2$",
+        "x^2\ny",
+    ] {
+        assert_eq!(
+            bare_math_candidate(prose),
+            None,
+            "Testo di prosa interpretato come formula: {prose:?}"
+        );
+    }
+}
+
+#[test]
+fn test_underlay_bare_formula_uses_math_metrics() {
+    let formula = r"\frac{1}{2}";
+    let math = render_latex_styled(formula, 16.0, [0.0, 0.0, 0.0, 1.0], true)
+        .expect("bare formula render");
+    let expected_height = (math.height_pt + 16.0).max(28.0);
+    let measured = measure_text_item_height_for_layer(formula, 16.0, 400.0, TextLayer::Underlay);
+    assert!(
+        (measured - expected_height).abs() < 0.01,
+        "Il layer Underlay deve misurare la formula con le metriche STIX: misurato={measured}, atteso={expected_height}"
+    );
 }

@@ -313,7 +313,8 @@ fn default_font_size() -> f64 {
 }
 
 fn default_text_color() -> [f64; 4] {
-    [0.0, 0.0, 0.0, 1.0]
+    // Alpha 0 = colore automatico: il renderer usa il colore del tema chiaro/scuro.
+    [0.0, 0.0, 0.0, 0.0]
 }
 
 /// Rappresentazione di una casella di testo o formula matematica.

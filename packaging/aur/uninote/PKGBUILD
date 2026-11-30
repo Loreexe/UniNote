@@ -1,6 +1,6 @@
 # Maintainer: UniNote Developers <uninote@uninote.org>
 pkgname=uninote
-pkgver=0.6.0
+pkgver=0.6.1
 pkgrel=1
 pkgdesc="Suite accademica Linux nativa per prendere appunti a mano libera con stilo (MPP, Wacom)"
 arch=('x86_64')
@@ -13,6 +13,7 @@ depends=(
     'cairo'
     'hicolor-icon-theme'
     'shared-mime-info'
+    'librsvg'
 )
 makedepends=(
     'cargo'

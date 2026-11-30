@@ -38,6 +38,7 @@ jobs:
             libcairo2-dev \
             libpoppler-glib-dev \
             libsqlite3-dev \
+            librsvg2-common \
             xvfb
 
       - name: Setup Rust toolchain (stable)

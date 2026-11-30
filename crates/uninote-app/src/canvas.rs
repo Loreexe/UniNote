@@ -4876,9 +4876,16 @@ impl NoteCanvas {
             )
         };
 
+        let text_layer = if is_underlay {
+            TextLayer::Underlay
+        } else {
+            TextLayer::Normal
+        };
         let Some(mut new_bbox) =
             compute_text_reflow_bbox(handle, &old_bbox, doc_pt, MIN_TEXT_BOX_WIDTH_PT, |width| {
-                crate::markdown_renderer::measure_text_item_height(&raw_text, font_size, width)
+                crate::markdown_renderer::measure_text_item_height_for_layer(
+                    &raw_text, font_size, width, text_layer,
+                )
             })
         else {
             return false;

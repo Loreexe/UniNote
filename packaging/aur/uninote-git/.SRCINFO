@@ -13,6 +13,7 @@ pkgbase = uninote-git
 	depends = cairo
 	depends = hicolor-icon-theme
 	depends = shared-mime-info
+	depends = librsvg
 	provides = uninote
 	conflicts = uninote
 	options = !lto
