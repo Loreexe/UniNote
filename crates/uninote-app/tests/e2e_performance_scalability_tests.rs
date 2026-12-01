@@ -764,7 +764,7 @@ mod tier1_feature_coverage {
 
         // Verify surface buffer has painted pixels (non-zero alpha)
         let data = surface.data().expect("Failed to read surface data");
-        let non_zero_pixels = data.chunks_exact(4).filter(|p| p[3] > 0).count();
+        let non_zero_pixels = data.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).count();
         assert!(non_zero_pixels > 50, "Stroke did not paint visible pixels");
     }
 

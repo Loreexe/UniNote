@@ -561,7 +561,7 @@ fn surface_luminance_bounds(surface: &ImageSurface) -> (f64, f64) {
     let mut max_lum = f64::NEG_INFINITY;
     for y in 0..height {
         let row = &data[y * stride..y * stride + width * 4];
-        for pixel in row.chunks_exact(4) {
+        for pixel in row.as_chunks::<4>().0 {
             // ARgb32 nativo: il canale alpha è l'ultimo byte.
             let alpha = pixel[3] as f64 / 255.0;
             if alpha <= 0.0 {
