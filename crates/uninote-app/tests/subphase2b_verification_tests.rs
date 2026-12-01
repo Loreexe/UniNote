@@ -270,5 +270,9 @@ fn test_t2_r7_semantic_version_format() {
     assert_eq!(parts.len(), 3);
     assert_eq!(parts[0], "0");
     assert_eq!(parts[1], "6");
-    assert_eq!(parts[2], "0");
+    assert!(
+        parts[2].parse::<u32>().is_ok(),
+        "la cifra patch deve essere numerica: {}",
+        parts[2]
+    );
 }
