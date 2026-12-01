@@ -592,7 +592,7 @@ fn paint_background(surface: &ImageSurface, is_dark: bool) {
 /// Copia i pixel in una superficie esclusiva: Cairo rifiuta `data()` se la
 /// superficie è ancora referenziata da un `Context` o dalla cache LaTeX.
 fn copy_surface(source: &ImageSurface) -> ImageSurface {
-    let mut copy = ImageSurface::create(Format::ARgb32, source.width(), source.height())
+    let copy = ImageSurface::create(Format::ARgb32, source.width(), source.height())
         .expect("copy ImageSurface create");
     {
         let cr = Context::new(&copy).expect("copy Context create");
