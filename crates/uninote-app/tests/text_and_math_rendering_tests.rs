@@ -551,12 +551,12 @@ fn test_render_latex_styled_clamped_font_size_dos_defense() {
 // --- Theme-aware text and math colors (v0.6.1 / BUG-005, BUG-006) ---
 
 /// Restituisce (luminanza minima, luminanza massima) dei pixel opachi della superficie.
-fn surface_luminance_bounds(surface: &ImageSurface) -> (f64, f64) {
+fn surface_luminance_bounds(surface: &mut ImageSurface) -> (f64, f64) {
     surface.flush();
-    let data = surface.data().expect("surface data");
     let stride = surface.stride() as usize;
     let width = surface.width() as usize;
     let height = surface.height() as usize;
+    let data = surface.data().expect("surface data");
     let mut min_lum = f64::INFINITY;
     let mut max_lum = f64::NEG_INFINITY;
     for y in 0..height {
@@ -618,7 +618,7 @@ fn test_resolve_text_color_automatic_and_explicit() {
 fn test_text_color_follows_theme_in_both_layers() {
     for layer in [TextLayer::Underlay, TextLayer::Normal] {
         for is_dark in [true, false] {
-            let surface =
+            let mut surface =
                 ImageSurface::create(Format::ARgb32, 260, 80).expect("ImageSurface create");
             paint_background(&surface, is_dark);
             let cr = Context::new(&surface).expect("Context create");
@@ -629,7 +629,7 @@ fn test_text_color_follows_theme_in_both_layers() {
                 layer,
             );
             draw_text_item(&cr, &item, is_dark);
-            let (min_lum, max_lum) = surface_luminance_bounds(&surface);
+            let (min_lum, max_lum) = surface_luminance_bounds(&mut surface);
             if is_dark {
                 assert!(
                     max_lum > 0.6,
@@ -647,7 +647,7 @@ fn test_text_color_follows_theme_in_both_layers() {
 
 #[test]
 fn test_legacy_black_text_becomes_light_on_dark_theme() {
-    let surface = ImageSurface::create(Format::ARgb32, 260, 80).expect("ImageSurface create");
+    let mut surface = ImageSurface::create(Format::ARgb32, 260, 80).expect("ImageSurface create");
     paint_background(&surface, true);
     let cr = Context::new(&surface).expect("Context create");
     let mut item = TextItem::new(
@@ -658,7 +658,7 @@ fn test_legacy_black_text_becomes_light_on_dark_theme() {
     );
     item.text_color = [0.0, 0.0, 0.0, 1.0];
     draw_text_item(&cr, &item, true);
-    let (_, max_lum) = surface_luminance_bounds(&surface);
+    let (_, max_lum) = surface_luminance_bounds(&mut surface);
     assert!(
         max_lum > 0.6,
         "Il nero legacy deve essere reinterpretato come colore automatico sul tema scuro (max={max_lum})"
@@ -667,17 +667,17 @@ fn test_legacy_black_text_becomes_light_on_dark_theme() {
 
 #[test]
 fn test_latex_surface_uses_requested_theme_color() {
-    let light_math = render_latex_styled("x^2 + 1", 16.0, theme_text_color(true), false)
+    let mut light_math = render_latex_styled("x^2 + 1", 16.0, theme_text_color(true), false)
         .expect("LaTeX theme-light render");
-    let (_, light_max) = surface_luminance_bounds(&light_math.surface);
+    let (_, light_max) = surface_luminance_bounds(&mut light_math.surface);
     assert!(
         light_max > 0.6,
         "LaTeX sul tema scuro deve usare glifi chiari (max={light_max})"
     );
 
-    let dark_math = render_latex_styled("x^2 + 1", 16.0, theme_text_color(false), false)
+    let mut dark_math = render_latex_styled("x^2 + 1", 16.0, theme_text_color(false), false)
         .expect("LaTeX theme-dark render");
-    let (dark_min, _) = surface_luminance_bounds(&dark_math.surface);
+    let (dark_min, _) = surface_luminance_bounds(&mut dark_math.surface);
     assert!(
         dark_min < 0.4,
         "LaTeX sul tema chiaro deve usare glifi scuri (min={dark_min})"
