@@ -589,6 +589,20 @@ fn paint_background(surface: &ImageSurface, is_dark: bool) {
     cr.paint().expect("background paint");
 }
 
+/// Copia i pixel in una superficie esclusiva: Cairo rifiuta `data()` se la
+/// superficie è ancora referenziata da un `Context` o dalla cache LaTeX.
+fn copy_surface(source: &ImageSurface) -> ImageSurface {
+    let mut copy = ImageSurface::create(Format::ARgb32, source.width(), source.height())
+        .expect("copy ImageSurface create");
+    {
+        let cr = Context::new(&copy).expect("copy Context create");
+        cr.set_source_surface(source, 0.0, 0.0)
+            .expect("copy set_source_surface");
+        cr.paint().expect("copy paint");
+    }
+    copy
+}
+
 #[test]
 fn test_resolve_text_color_automatic_and_explicit() {
     assert_eq!(
@@ -618,7 +632,7 @@ fn test_resolve_text_color_automatic_and_explicit() {
 fn test_text_color_follows_theme_in_both_layers() {
     for layer in [TextLayer::Underlay, TextLayer::Normal] {
         for is_dark in [true, false] {
-            let mut surface =
+            let surface =
                 ImageSurface::create(Format::ARgb32, 260, 80).expect("ImageSurface create");
             paint_background(&surface, is_dark);
             let cr = Context::new(&surface).expect("Context create");
@@ -629,7 +643,8 @@ fn test_text_color_follows_theme_in_both_layers() {
                 layer,
             );
             draw_text_item(&cr, &item, is_dark);
-            let (min_lum, max_lum) = surface_luminance_bounds(&mut surface);
+            let mut snapshot = copy_surface(&surface);
+            let (min_lum, max_lum) = surface_luminance_bounds(&mut snapshot);
             if is_dark {
                 assert!(
                     max_lum > 0.6,
@@ -647,7 +662,7 @@ fn test_text_color_follows_theme_in_both_layers() {
 
 #[test]
 fn test_legacy_black_text_becomes_light_on_dark_theme() {
-    let mut surface = ImageSurface::create(Format::ARgb32, 260, 80).expect("ImageSurface create");
+    let surface = ImageSurface::create(Format::ARgb32, 260, 80).expect("ImageSurface create");
     paint_background(&surface, true);
     let cr = Context::new(&surface).expect("Context create");
     let mut item = TextItem::new(
@@ -658,7 +673,8 @@ fn test_legacy_black_text_becomes_light_on_dark_theme() {
     );
     item.text_color = [0.0, 0.0, 0.0, 1.0];
     draw_text_item(&cr, &item, true);
-    let (_, max_lum) = surface_luminance_bounds(&mut surface);
+    let mut snapshot = copy_surface(&surface);
+    let (_, max_lum) = surface_luminance_bounds(&mut snapshot);
     assert!(
         max_lum > 0.6,
         "Il nero legacy deve essere reinterpretato come colore automatico sul tema scuro (max={max_lum})"
@@ -667,17 +683,19 @@ fn test_legacy_black_text_becomes_light_on_dark_theme() {
 
 #[test]
 fn test_latex_surface_uses_requested_theme_color() {
-    let mut light_math = render_latex_styled("x^2 + 1", 16.0, theme_text_color(true), false)
+    let light_math = render_latex_styled("x^2 + 1", 16.0, theme_text_color(true), false)
         .expect("LaTeX theme-light render");
-    let (_, light_max) = surface_luminance_bounds(&mut light_math.surface);
+    let mut light_snapshot = copy_surface(&light_math.surface);
+    let (_, light_max) = surface_luminance_bounds(&mut light_snapshot);
     assert!(
         light_max > 0.6,
         "LaTeX sul tema scuro deve usare glifi chiari (max={light_max})"
     );
 
-    let mut dark_math = render_latex_styled("x^2 + 1", 16.0, theme_text_color(false), false)
+    let dark_math = render_latex_styled("x^2 + 1", 16.0, theme_text_color(false), false)
         .expect("LaTeX theme-dark render");
-    let (dark_min, _) = surface_luminance_bounds(&mut dark_math.surface);
+    let mut dark_snapshot = copy_surface(&dark_math.surface);
+    let (dark_min, _) = surface_luminance_bounds(&mut dark_snapshot);
     assert!(
         dark_min < 0.4,
         "LaTeX sul tema chiaro deve usare glifi scuri (min={dark_min})"
