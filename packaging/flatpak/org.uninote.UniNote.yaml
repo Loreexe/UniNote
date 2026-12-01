@@ -51,6 +51,9 @@ modules:
   - name: rust-toolchain
     buildsystem: simple
     build-options:
+      # Non strippare né comprimere la toolchain: libLLVM.so verrebbe corrotto.
+      strip: false
+      no-debuginfo: true
       build-args:
         - --share=network
     build-commands:
