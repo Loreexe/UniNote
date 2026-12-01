@@ -44,8 +44,7 @@ jobs:
 
       - name: Assemble standalone distribution tarball
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          [[ -z "$VERSION" || "$VERSION" == *"/"* ]] && VERSION="${{ github.event.inputs.tag_name || '0.3.0' }}"
+          VERSION="${{ github.event.inputs.tag_name || github.ref_name }}"
           VERSION="${VERSION#v}"
           DIST_NAME="uninote-v${VERSION}-linux-x86_64"
           mkdir -p "staging/${DIST_NAME}/bin" "staging/${DIST_NAME}/share"

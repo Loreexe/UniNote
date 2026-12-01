@@ -4,11 +4,7 @@ runtime-version: '49'
 sdk: org.gnome.Sdk
 command: uninote
 
-sdk-extensions:
-  - org.freedesktop.Sdk.Extension.rust-stable
-
 build-options:
-  append-path: /usr/lib/sdk/rust-stable/bin
   env:
     CARGO_HOME: /run/build/uninote/cargo
     PKG_CONFIG_PATH: /app/lib/pkgconfig:/usr/lib/pkgconfig
@@ -49,15 +45,29 @@ modules:
         url: https://poppler.freedesktop.org/poppler-24.08.0.tar.xz
         sha256: 97453fbddf0c9a9eafa0ea45ac710d3d49bcf23a62e864585385d3c0b4403174
 
+  # Il runtime GNOME 49 include Rust 1.98.1, ma latex-rust 3.0.3 richiede
+  # rustc >= 1.99. Installiamo una toolchain Rust corrente in /app solo per la
+  # compilazione e la rimuoviamo dal bundle alla fine del modulo uninote.
+  - name: rust-toolchain
+    buildsystem: simple
+    build-options:
+      build-args:
+        - --share=network
+    build-commands:
+      - mkdir -p /app/rust-toolchain
+      - curl -sSfL https://static.rust-lang.org/dist/rust-1.100.1-x86_64-unknown-linux-gnu.tar.xz -o rust-toolchain.tar.xz
+      - tar -xf rust-toolchain.tar.xz
+      - ./rust-1.100.1-x86_64-unknown-linux-gnu/install.sh --prefix=/app/rust-toolchain --components=rustc,cargo,rust-std --disable-ldconfig
+
   - name: uninote
     buildsystem: simple
     build-options:
+      prepend-path: /app/rust-toolchain/bin
       build-args:
         - --share=network
       env:
         CARGO_HOME: /run/build/uninote/cargo
         CARGO_TARGET_DIR: /run/build/uninote/target
-        RUSTUP_TOOLCHAIN: stable
     build-commands:
       - cargo build --release --manifest-path Cargo.toml -p uninote-app
       - install -Dm755 /run/build/uninote/target/release/uninote /app/bin/uninote
@@ -80,6 +90,7 @@ modules:
           fi
         done
       - install -Dm644 LICENSE /app/share/licenses/org.uninote.UniNote/LICENSE
+      - rm -rf /app/rust-toolchain
     sources:
       - type: dir
         path: ../../
