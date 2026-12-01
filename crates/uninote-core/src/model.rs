@@ -684,8 +684,8 @@ impl Document {
             return None;
         }
         let mut top = crate::coordinates::PAGE_TOP_MARGIN_PT;
-        for i in 0..page_index {
-            top += self.pages[i].height + crate::coordinates::PAGE_GAP_PT;
+        for page in self.pages.iter().take(page_index) {
+            top += page.height + crate::coordinates::PAGE_GAP_PT;
         }
         let page = &self.pages[page_index];
         Some(Rect2D::new(0.0, top, page.width, page.height))
