@@ -7,12 +7,14 @@
 
 use std::path::{Path, PathBuf};
 
+#[cfg(not(windows))]
 use cairo::{Context, Format, ImageSurface};
 use gtk4::pango;
+#[cfg(not(windows))]
 use poppler::{PopplerDocument, PopplerPage};
-use uninote_core::platform::{
-    PathsProvider, PdfEngine, PdfError, RasterImage, TextMeasurement, TextMeasurer,
-};
+use uninote_core::platform::{PathsProvider, TextMeasurement, TextMeasurer};
+#[cfg(not(windows))]
+use uninote_core::platform::{PdfEngine, PdfError, RasterImage};
 
 /// Implementazione di [`PathsProvider`] basata su glib/XDG.
 #[derive(Debug, Clone, Copy, Default)]
@@ -107,10 +109,12 @@ impl TextMeasurer for PangoTextMeasurer {
     }
 }
 
-/// Implementazione di [`PdfEngine`] basata su Poppler GLib.
+/// Implementazione di [`PdfEngine`] basata su Poppler GLib (piattaforme non Windows).
+#[cfg(not(windows))]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PopplerPdfEngine;
 
+#[cfg(not(windows))]
 impl PdfEngine for PopplerPdfEngine {
     fn page_count(&self, source: &Path) -> Result<usize, PdfError> {
         let document = open_document(source)?;
@@ -181,6 +185,7 @@ impl PdfEngine for PopplerPdfEngine {
     }
 }
 
+#[cfg(not(windows))]
 fn open_document(source: &Path) -> Result<PopplerDocument, PdfError> {
     if !source.exists() {
         return Err(PdfError::Io(format!(
@@ -192,6 +197,7 @@ fn open_document(source: &Path) -> Result<PopplerDocument, PdfError> {
         .map_err(|err| PdfError::InvalidDocument(format!("{err:?}")))
 }
 
+#[cfg(not(windows))]
 fn open_page(document: &PopplerDocument, page_index: usize) -> Result<PopplerPage, PdfError> {
     document
         .get_page(page_index)

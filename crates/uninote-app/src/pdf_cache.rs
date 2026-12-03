@@ -60,22 +60,6 @@ pub struct RasterCacheEntry {
     pub access_seq: u64,
 }
 
-/// Voce della cache raster di Livello 1 (`ImageSurface`).
-pub struct RasterCacheEntry {
-    /// Superficie Cairo raster pre-renderizzata in memoria.
-    pub surface: ImageSurface,
-    /// Larghezza originaria in punti tipografici (pt).
-    pub width_pt: f64,
-    /// Altezza originaria in punti tipografici (pt).
-    pub height_pt: f64,
-    /// Fattore di sovracampionamento con cui è stata generata la superficie (es. 2.0 per 2x HiDPI).
-    pub scale: f64,
-    /// Timestamp dell'ultimo accesso per ordinamento LRU.
-    pub last_accessed: Instant,
-    /// Contatore sequenziale di accessi per ordinamento LRU deterministico.
-    pub access_seq: u64,
-}
-
 /// Errori restituibili dalle operazioni di caching e rendering PDF.
 #[derive(Debug, Clone)]
 pub enum PdfCacheError {

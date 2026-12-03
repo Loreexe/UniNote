@@ -5,7 +5,9 @@
 //! Il resto dell'applicazione (cache, export) dipende solo da questo trait.
 
 use cairo::{Context, Format, ImageSurface};
+#[cfg(not(windows))]
 use std::cell::RefCell;
+#[cfg(not(windows))]
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
