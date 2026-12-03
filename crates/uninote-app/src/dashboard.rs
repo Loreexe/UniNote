@@ -17,6 +17,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use uninote_core::model::{DocumentFormat, PageBackground};
+use uninote_core::platform::PathsProvider;
 
 /// Cartella predefinita per la cache delle miniature Cairo.
 pub fn thumbnail_cache_dir() -> PathBuf {

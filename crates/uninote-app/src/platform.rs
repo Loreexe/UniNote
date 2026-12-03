@@ -8,6 +8,7 @@
 use std::path::{Path, PathBuf};
 
 use cairo::{Context, Format, ImageSurface};
+use gtk4::pango;
 use poppler::{PopplerDocument, PopplerPage};
 use uninote_core::platform::{
     PathsProvider, PdfEngine, PdfError, RasterImage, TextMeasurement, TextMeasurer,

@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use uninote_core::model::DocumentFormat;
+use uninote_core::platform::PathsProvider;
 
 /// Modalità operativa dello strumento gomma (Tratto Intero o Per Segmento analitico).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
