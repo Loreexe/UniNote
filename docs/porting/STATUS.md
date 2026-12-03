@@ -1,0 +1,44 @@
+# Stato Porting — Windows e Android
+
+Aggiornato: 2026-12-03. Fonte di verità del piano: [PLAN.md](PLAN.md).
+
+Legenda stato: `Da avviare` · `In corso` · `In review` · `Bloccato` · `Fatto`.
+
+## Riepilogo ondate
+
+| Ondata | Obiettivo | Stato | Note |
+|---|---|---|---|
+| W0 | Fondamenta (display list, trait, CI matrice) | Da avviare | bloccante per tutto |
+| W1 | Windows MVP (build, path, shell, input, packaging) | Da avviare | dipende da W0 |
+| W2 | Windows parità (PDF, testo, prestazioni) | Da avviare | dipende da W1 |
+| A3 | Android fondamenta (FFI, NDK, storage, input, PDF/testo) | Da avviare | dipende da W0 |
+| A4 | Android skeleton (Compose, canvas, SAF) | Da avviare | dipende da A3 |
+| H | Hardening e chiusura | Da avviare | dipende da W2 + A4 |
+
+## Task
+
+| ID | Ondata | Owner | Stato | Branch | PR | Note |
+|---|---|---|---|---|---|---|
+| PLAT-01 | W0 | PLAT | Da avviare | — | — | crate `uninote-scene` |
+| PLAT-02 | W0 | PLAT | Da avviare | — | — | `PathsProvider` |
+| PLAT-03 | W0 | PLAT | Da avviare | — | — | `TextMeasurer` |
+| PLAT-04 | W0 | PLAT | Da avviare | — | — | `PdfEngine` |
+| PLAT-05 | W0 | PLAT | Da avviare | — | — | selezione pura |
+| QA-01 | W0 | QA | Da avviare | — | — | CI Windows/Android |
+| DOCS-01 | W0 | DOCS | Da avviare | — | — | ADR |
+| WIN-01 | W1 | WIN-BUILD | Da avviare | — | — | toolchain |
+| WIN-02 | W1 | WIN-BUILD | Da avviare | — | — | spike Poppler |
+| WIN-03 | W1 | WIN-RUNTIME | Da avviare | — | — | path Windows |
+| WIN-04 | W1 | WIN-RUNTIME | Da avviare | — | — | shell |
+| WIN-05 | W1 | INPUT | Da avviare | — | — | profili input |
+| WIN-06 | W1 | WIN-BUILD | Da avviare | — | — | installer |
+| INPUT-01 | W1 | INPUT | Da avviare | — | — | astrazione input |
+| AND-01..06 | A3 | AND-FFI/PDF-TEXT | Da avviare | — | — | fondamenta Android |
+| AND-10..13 | A4 | AND-SHELL | Da avviare | — | — | skeleton Android |
+
+## Blocchi e decisioni aperte
+
+- Backend PDF Windows: Poppler-glib vs Pdfium (WIN-02, ADR atteso).
+- Backend PDF Android: PdfRenderer vs Pdfium (AND-06, ADR atteso).
+- Firma del codice Windows: richiede certificato dell'utente (non disponibile).
+- Collaudo hardware: Surface/2-in-1 e tablet S-Pen forniti dall'utente.

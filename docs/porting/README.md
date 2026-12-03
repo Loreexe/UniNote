@@ -1,0 +1,21 @@
+# Porting UniNote — Windows e Android
+
+Questa cartella contiene il piano operativo e il materiale di coordinamento per il porting desktop Windows (Fase 7) e la predisposizione Android (Fase 8).
+
+| Documento | Contenuto |
+|---|---|
+| [PLAN.md](PLAN.md) | Goal, team di agenti, ondate, backlog, criteri di accettazione, rischi, protocolli git/wiki |
+| [AGENT-BRIEFS.md](AGENT-BRIEFS.md) | Brief pronti da usare per ogni agente (preambolo comune + missione) |
+| [STATUS.md](STATUS.md) | Stato corrente di task, branch, PR e blocchi |
+
+## Regole in una riga
+
+- **Nessuna release**: niente tag, `gh release`, store, AUR/Flathub, bump major.
+- **Sempre su GitHub**: ogni deliverable committato e pushato su `origin` (branch + PR verso `main`).
+- **Wiki locale**: `.uninote-wiki/` resta fuori da Git (RULES §2.3); viene aggiornata e registrata a ogni ondata.
+- **Qualità**: `fmt` + `clippy -D warnings` + `test --workspace` verdi prima di ogni merge.
+- **Hardware**: i test con penna/tablet sono solo dell'utente, mai dichiarati dagli agenti.
+
+## Avvio
+
+L'ordine di esecuzione è definito in [PLAN.md §10](PLAN.md#10-ordine-di-esecuzione-e-avvio). Serve l'approvazione esplicita per l'Ondata 0 (creazione crate `uninote-scene` e `uninote-ffi`, 3 agenti in parallelo).
