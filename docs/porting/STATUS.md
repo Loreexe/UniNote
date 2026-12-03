@@ -26,7 +26,7 @@ Legenda stato: `Da avviare` · `In corso` · `In review` · `Bloccato` · `Fatto
 | PLAT-05 | W0 | PLAT | Fatto | main | — | selezione pura spostata in `uninote-scene`, 14 test |
 | QA-01 | W0 | QA | Fatto | main | — | CI Windows x64 test + ARM64 check; job Android in A3 |
 | DOCS-01 | W0 | DOCS | Fatto | main | — | ADR-044..047 |
-| WIR-01 | W1 | PLAT/WIN-RUNTIME | In corso | main | — | `GlibPaths` + wiring directory; adapter Pango/Poppler pronti, migrazione call-site in W2 |
+| WIR-01 | W1 | PLAT/WIN-RUNTIME | Fatto | main | — | `GlibPaths` + wiring directory; adapter Pango/Poppler con 5 test; migrazione call-site testo/PDF in W2 |
 | WIN-01 | W1 | WIN-BUILD | Da avviare | — | — | toolchain |
 | WIN-02 | W1 | WIN-BUILD | Da avviare | — | — | spike Poppler |
 | WIN-03 | W1 | WIN-RUNTIME | Da avviare | — | — | path Windows |
