@@ -27,8 +27,8 @@ Legenda stato: `Da avviare` · `In corso` · `In review` · `Bloccato` · `Fatto
 | QA-01 | W0 | QA | Fatto | main | — | CI Windows x64 test + ARM64 check; job Android in A3 |
 | DOCS-01 | W0 | DOCS | Fatto | main | — | ADR-044..047 |
 | WIR-01 | W1 | PLAT/WIN-RUNTIME | Fatto | main | — | `GlibPaths` + wiring directory; adapter Pango/Poppler con 5 test; migrazione call-site testo/PDF in W2 |
-| WIN-01 | W1 | WIN-BUILD | Da avviare | — | — | toolchain |
-| WIN-02 | W1 | WIN-BUILD | Da avviare | — | — | spike Poppler |
+| WIN-01 | W1 | WIN-BUILD | Bloccato | — | — | gvsbuild x64 disponibile; build app dipende da scelta PDF e ARM64 |
+| WIN-02 | W1 | WIN-BUILD | Fatto | main | — | spike: gvsbuild senza poppler, Pdfium precompilato x64/ARM64; vedi [WINDOWS-SPIKE.md](WINDOWS-SPIKE.md) |
 | WIN-03 | W1 | WIN-RUNTIME | Da avviare | — | — | path Windows |
 | WIN-04 | W1 | WIN-RUNTIME | Da avviare | — | — | shell |
 | WIN-05 | W1 | INPUT | Da avviare | — | — | profili input |
@@ -43,7 +43,8 @@ Windows prima, poi Android · MSVC + gvsbuild · Win10/11 x64+ARM64 · NSIS + ZI
 
 ## Aperti
 
-- **PDF Windows**: Poppler-glib vs Pdfium (WIN-02, ADR dedicato).
+- **Backend PDF Windows**: Pdfium vs Poppler custom vs PDF disabilitato (WIN-02, decisione richiesta; vedi [WINDOWS-SPIKE.md](WINDOWS-SPIKE.md)).
+- **Windows ARM64**: gvsbuild precompilato è solo x64; decidere rinvio o build GTK ARM64 (WIN-01).
 - **PDF Android**: PdfRenderer vs Pdfium (AND-06, ADR dedicato).
 - **Hardware Android**: nessun tablet con penna disponibile → collaudo stilo Android rinviato; la fase resta predisposizione.
 - **Firma Windows**: nessun certificato; passo opzionale non attivo.

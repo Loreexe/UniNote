@@ -7,6 +7,7 @@ Questa cartella contiene il piano operativo e il materiale di coordinamento per 
 | [PLAN.md](PLAN.md) | Goal, team di agenti, ondate, backlog, criteri di accettazione, rischi, protocolli git/wiki |
 | [AGENT-BRIEFS.md](AGENT-BRIEFS.md) | Brief pronti da usare per ogni agente (preambolo comune + missione) |
 | [STATUS.md](STATUS.md) | Stato corrente di task, branch, PR e blocchi |
+| [WINDOWS-SPIKE.md](WINDOWS-SPIKE.md) | Esito dello spike WIN-02: toolchain gvsbuild, assenza di Poppler, Pdfium e impatto ARM64 |
 
 ## Regole in una riga
 
