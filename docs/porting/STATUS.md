@@ -27,8 +27,9 @@ Legenda stato: `Da avviare` · `In corso` · `In review` · `Bloccato` · `Fatto
 | QA-01 | W0 | QA | Fatto | main | — | CI Windows x64 test + ARM64 check; job Android in A3 |
 | DOCS-01 | W0 | DOCS | Fatto | main | — | ADR-044..047 |
 | WIR-01 | W1 | PLAT/WIN-RUNTIME | Fatto | main | — | `GlibPaths` + wiring directory; adapter Pango/Poppler con 5 test; migrazione call-site testo/PDF in W2 |
-| WIN-01 | W1 | WIN-BUILD | Bloccato | — | — | gvsbuild x64 disponibile; build app dipende da scelta PDF e ARM64 |
-| WIN-02 | W1 | WIN-BUILD | Fatto | main | — | spike: gvsbuild senza poppler, Pdfium precompilato x64/ARM64; vedi [WINDOWS-SPIKE.md](WINDOWS-SPIKE.md) |
+| WIN-01 | W1 | WIN-BUILD | In corso | main | — | job CI `windows-app` con gvsbuild x64; build da validare |
+| WIN-01a | W1 | WIN-BUILD | Bloccato | — | — | ARM64: gvsbuild non supporta ARM64, serve toolchain dedicata |
+| WIN-02 | W1 | WIN-BUILD | Fatto | main | — | decisione: Pdfium su Windows, Poppler su Linux (ADR-048) |
 | WIN-03 | W1 | WIN-RUNTIME | Da avviare | — | — | path Windows |
 | WIN-04 | W1 | WIN-RUNTIME | Da avviare | — | — | shell |
 | WIN-05 | W1 | INPUT | Da avviare | — | — | profili input |

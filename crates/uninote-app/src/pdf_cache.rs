@@ -12,16 +12,16 @@
 //!   - Gestione memoria: le superfici raster sono soggette a sfratto LRU (Least Recently Used)
 //!     con un limite predefinito (default: 8 pagine, ~64 MB RAM).
 //!
-//! - **Livello 2 (Vector Handles - Sharpness at Rest & Export)**:
-//!   - Mantiene aperti gli handle vettoriali nativi `poppler::PopplerDocument` e `PopplerPage`.
+//! - **Livello 2 (Metadati e backend PDF)**:
+//!   - Mantiene una cache dei documenti aperti nel backend di piattaforma
+//!     (`poppler::PopplerDocument` su Unix, Pdfium su Windows).
 //!   - Al termine delle gesture (at rest), se il fattore di zoom è elevato (> 2x), il gestore
 //!     rigenera la superficie raster alla risoluzione nativa per la massima nitidezza.
-//!   - Durante l'esportazione PDF (`cairo::PdfSurface`), il gestore fornisce la pagina Poppler
-//!     vettoriale per invocare `page.render_for_printing(&cr)`, garantendo la riscrittura
-//!     dei flussi vettoriali nativi senza alcuna rasterizzazione né perdita di qualità.
+//!   - Durante l'esportazione PDF (`cairo::PdfSurface`), il backend disegna la pagina originale
+//!     nel contesto (`render_for_printing` su Poppler, bitmap su Pdfium).
 
-use cairo::{Context, Format, ImageSurface};
-use poppler::{PopplerDocument, PopplerPage};
+use crate::pdf_source::{default_pdf_source, PdfSource};
+use cairo::ImageSurface;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -60,14 +60,20 @@ pub struct RasterCacheEntry {
     pub access_seq: u64,
 }
 
-/// Voce della cache vettoriale di Livello 2 (`PopplerDocument`).
-pub struct VectorDocEntry {
-    /// Documento Poppler nativo aperto.
-    pub doc: PopplerDocument,
-    /// Conteggio totale delle pagine del PDF.
-    pub num_pages: usize,
-    /// Timestamp dell'ultimo accesso.
+/// Voce della cache raster di Livello 1 (`ImageSurface`).
+pub struct RasterCacheEntry {
+    /// Superficie Cairo raster pre-renderizzata in memoria.
+    pub surface: ImageSurface,
+    /// Larghezza originaria in punti tipografici (pt).
+    pub width_pt: f64,
+    /// Altezza originaria in punti tipografici (pt).
+    pub height_pt: f64,
+    /// Fattore di sovracampionamento con cui è stata generata la superficie (es. 2.0 per 2x HiDPI).
+    pub scale: f64,
+    /// Timestamp dell'ultimo accesso per ordinamento LRU.
     pub last_accessed: Instant,
+    /// Contatore sequenziale di accessi per ordinamento LRU deterministico.
+    pub access_seq: u64,
 }
 
 /// Errori restituibili dalle operazioni di caching e rendering PDF.
@@ -75,8 +81,8 @@ pub struct VectorDocEntry {
 pub enum PdfCacheError {
     /// File PDF non trovato o inaccessibile.
     FileNotFound(PathBuf),
-    /// Errore emesso dalla libreria Poppler durante l'apertura o il rendering.
-    PopplerError(String),
+    /// Errore emesso dal backend PDF (Poppler su Unix, Pdfium su Windows).
+    BackendError(String),
     /// Indice di pagina richiesto non valido.
     PageNotFound {
         page_index: usize,
@@ -92,7 +98,7 @@ impl std::fmt::Display for PdfCacheError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::FileNotFound(p) => write!(f, "File PDF non trovato: {}", p.display()),
-            Self::PopplerError(e) => write!(f, "Errore Poppler: {}", e),
+            Self::BackendError(e) => write!(f, "Errore backend PDF: {}", e),
             Self::PageNotFound {
                 page_index,
                 total_pages,
@@ -126,7 +132,7 @@ pub struct PdfCacheConfig {
     pub default_hidpi_scale: f64,
     /// Numero massimo di superfici raster mantenute contemporaneamente in cache LRU (default: 8).
     pub max_raster_surfaces: usize,
-    /// Numero massimo di documenti Poppler mantenuti aperti contemporaneamente (default: 4).
+    /// Numero massimo di documenti PDF mantenuti aperti dal backend (default: 4).
     pub max_vector_docs: usize,
 }
 
@@ -145,8 +151,8 @@ pub struct PdfCacheManager {
     config: PdfCacheConfig,
     /// Livello 1: Cache raster in memoria (chiave: percorso + indice pagina).
     raster_cache: HashMap<PdfPageKey, RasterCacheEntry>,
-    /// Livello 2: Cache documenti vettoriali aperti (chiave: percorso).
-    vector_docs: HashMap<PathBuf, VectorDocEntry>,
+    /// Livello 2: backend PDF (Poppler su Unix, Pdfium su Windows).
+    source: Box<dyn PdfSource>,
     /// Contatore sequenziale di accessi per LRU deterministico.
     access_counter: u64,
 }
@@ -154,10 +160,11 @@ pub struct PdfCacheManager {
 impl PdfCacheManager {
     /// Crea un nuovo `PdfCacheManager` con configurazione personalizzata.
     pub fn new(config: PdfCacheConfig) -> Self {
+        let source = default_pdf_source(config.max_vector_docs);
         Self {
             config,
             raster_cache: HashMap::new(),
-            vector_docs: HashMap::new(),
+            source,
             access_counter: 0,
         }
     }
@@ -236,8 +243,10 @@ impl PdfCacheManager {
         page_index: usize,
         scale: f64,
     ) -> Result<ImageSurface, PdfCacheError> {
-        let page = self.get_vector_page_internal(source_path, page_index)?;
-        let (w_pt, h_pt) = page.get_size();
+        let (surface, w_pt, h_pt) = self
+            .source
+            .render_page_surface(source_path, page_index, scale)
+            .map_err(PdfCacheError::BackendError)?;
 
         if w_pt <= 0.0 || h_pt <= 0.0 {
             return Err(PdfCacheError::InvalidDimensions {
@@ -245,22 +254,6 @@ impl PdfCacheManager {
                 height: h_pt,
             });
         }
-
-        let px_w = (w_pt * scale).ceil() as i32;
-        let px_h = (h_pt * scale).ceil() as i32;
-
-        let surface = ImageSurface::create(Format::ARgb32, px_w, px_h)?;
-        let ctx = Context::new(&surface)?;
-
-        // Sfondo bianco opaco per garantire leggibilità ottimale
-        ctx.set_source_rgb(1.0, 1.0, 1.0);
-        let _ = ctx.paint();
-
-        // Scala il contesto affinché 1 unità pt = `scale` pixel
-        ctx.scale(scale, scale);
-
-        // Rendering Poppler nativo nel contesto Cairo
-        page.render(&ctx);
 
         // Evizione LRU se la dimensione eccede la capacità
         self.evict_lru_raster_if_needed();
@@ -298,86 +291,8 @@ impl PdfCacheManager {
     }
 
     // =========================================================================
-    // LIVELLO 2: Vector Handles (PopplerDocument & PopplerPage)
+    // LIVELLO 2: Metadati e backend PDF
     // =========================================================================
-
-    /// [Vector Handle]: Restituisce la `PopplerPage` nativa, utilizzata per
-    /// l'esportazione tipografica (`page.render_for_printing(&cr)`) o per query su metadati.
-    pub fn get_vector_page(
-        &mut self,
-        source_path: &Path,
-        page_index: usize,
-    ) -> Result<PopplerPage, PdfCacheError> {
-        self.get_vector_page_internal(source_path, page_index)
-    }
-
-    fn get_vector_page_internal(
-        &mut self,
-        source_path: &Path,
-        page_index: usize,
-    ) -> Result<PopplerPage, PdfCacheError> {
-        let doc_entry = self.get_or_load_vector_doc(source_path)?;
-        let total = doc_entry.num_pages;
-
-        if page_index >= total {
-            return Err(PdfCacheError::PageNotFound {
-                page_index,
-                total_pages: total,
-            });
-        }
-
-        doc_entry
-            .doc
-            .get_page(page_index)
-            .ok_or(PdfCacheError::PageNotFound {
-                page_index,
-                total_pages: total,
-            })
-    }
-
-    /// Ottiene o apre un `PopplerDocument` memorizzato nella cache vettoriale.
-    fn get_or_load_vector_doc(
-        &mut self,
-        source_path: &Path,
-    ) -> Result<&mut VectorDocEntry, PdfCacheError> {
-        if !self.vector_docs.contains_key(source_path) {
-            if !source_path.exists() {
-                return Err(PdfCacheError::FileNotFound(source_path.to_path_buf()));
-            }
-
-            let doc = PopplerDocument::new_from_file(source_path, None).map_err(|err| {
-                PdfCacheError::PopplerError(format!("Impossibile aprire il file PDF: {:?}", err))
-            })?;
-
-            let num_pages = doc.get_n_pages();
-
-            // Evizione documenti Poppler se superato il limite
-            if self.vector_docs.len() >= self.config.max_vector_docs {
-                let oldest_path = self
-                    .vector_docs
-                    .iter()
-                    .min_by_key(|(_, entry)| entry.last_accessed)
-                    .map(|(p, _)| p.clone());
-                if let Some(p) = oldest_path {
-                    self.vector_docs.remove(&p);
-                }
-            }
-
-            let entry = VectorDocEntry {
-                doc,
-                num_pages,
-                last_accessed: Instant::now(),
-            };
-            self.vector_docs.insert(source_path.to_path_buf(), entry);
-        }
-
-        let entry = self
-            .vector_docs
-            .get_mut(source_path)
-            .expect("documento inserito");
-        entry.last_accessed = Instant::now();
-        Ok(entry)
-    }
 
     /// Restituisce le dimensioni native (pt) di una pagina PDF.
     pub fn get_page_size(
@@ -385,14 +300,16 @@ impl PdfCacheManager {
         source_path: &Path,
         page_index: usize,
     ) -> Result<(f64, f64), PdfCacheError> {
-        let page = self.get_vector_page_internal(source_path, page_index)?;
-        Ok(page.get_size())
+        self.source
+            .page_size_pt(source_path, page_index)
+            .map_err(PdfCacheError::BackendError)
     }
 
     /// Restituisce il conteggio totale delle pagine del documento PDF.
     pub fn get_page_count(&mut self, source_path: &Path) -> Result<usize, PdfCacheError> {
-        let doc_entry = self.get_or_load_vector_doc(source_path)?;
-        Ok(doc_entry.num_pages)
+        self.source
+            .page_count(source_path)
+            .map_err(PdfCacheError::BackendError)
     }
 
     /// Pre-carica in cache (warm-up) una lista di pagine (es. pagina corrente ± 2 adiacenti).
@@ -410,10 +327,10 @@ impl PdfCacheManager {
         self.raster_cache.clear();
     }
 
-    /// Rilascia tutte le risorse in cache (superfici raster e documenti vettoriali).
+    /// Rilascia tutte le risorse in cache (superfici raster e documenti del backend).
     pub fn clear_all(&mut self) {
         self.raster_cache.clear();
-        self.vector_docs.clear();
+        self.source.clear();
     }
 
     /// Restituisce la memoria stimata occupata dalle superfici raster in byte.

@@ -6,8 +6,8 @@
 //! - Re-iniezione non distruttiva degli sfondi PDF originali tramite `poppler::PopplerPage::render_for_printing`.
 //! - Sfondi accademici vettoriali (Bianco caldo naturale, Righe universitarie 8mm, Quadretti matematici 5mm).
 
+use crate::pdf_source::{default_pdf_source, PdfSource};
 use cairo::{Context, LineCap, LineJoin, PdfMetadata, PdfSurface, PdfVersion};
-use std::collections::HashMap;
 use std::f64::consts::PI;
 use std::path::Path;
 use uninote_core::coordinates::Rect2D;
@@ -71,8 +71,8 @@ pub fn export_to_pdf_with_store(
         )
         .map_err(|e| format!("Errore metadati creator: {:?}", e))?;
 
-    // Cache locale per i documenti Poppler aperti durante l'esportazione
-    let mut poppler_cache: HashMap<String, poppler::PopplerDocument> = HashMap::new();
+    // Backend PDF locale per l'esportazione (Poppler su Unix, Pdfium su Windows)
+    let pdf_source = default_pdf_source(4);
 
     // 2. Rendering sequenziale di ciascuna pagina
     for page in &document.pages {
@@ -91,7 +91,7 @@ pub fn export_to_pdf_with_store(
             page_w,
             page_h,
             options.is_dark,
-            &mut poppler_cache,
+            pdf_source.as_ref(),
         )?;
 
         // 2.2. Rendering vettoriale dei tratti e delle immagini dello studente
@@ -126,10 +126,10 @@ pub fn import_from_pdf(pdf_path: &Path) -> Result<Document, Box<dyn std::error::
         .to_str()
         .ok_or_else(|| "Percorso PDF non valido (UTF-8 non conforme)".to_string())?;
 
-    let doc = poppler::PopplerDocument::new_from_file(path_str, None)
-        .map_err(|e| format!("Impossibile aprire il file PDF tramite Poppler: {:?}", e))?;
-
-    let n_pages = doc.get_n_pages();
+    let pdf_source = default_pdf_source(4);
+    let n_pages = pdf_source
+        .page_count(pdf_path)
+        .map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
     if n_pages == 0 {
         return Err("Il file PDF contiene 0 pagine".into());
     }
@@ -142,10 +142,12 @@ pub fn import_from_pdf(pdf_path: &Path) -> Result<Document, Box<dyn std::error::
 
     let mut pages = Vec::with_capacity(n_pages);
     for i in 0..n_pages {
-        let page = doc
-            .get_page(i)
-            .ok_or_else(|| format!("Impossibile leggere la pagina {} del PDF", i))?;
-        let (w, h) = page.get_size();
+        let (w, h) =
+            pdf_source
+                .page_size_pt(pdf_path, i)
+                .map_err(|err| -> Box<dyn std::error::Error> {
+                    format!("Impossibile leggere la pagina {i} del PDF: {err}").into()
+                })?;
         let width = if w > 0.0 { w } else { A4_WIDTH_PT };
         let height = if h > 0.0 { h } else { A4_HEIGHT_PT };
 
@@ -170,20 +172,22 @@ pub fn append_pdf_pages(
         .to_str()
         .ok_or_else(|| "Percorso PDF non valido (UTF-8 non conforme)".to_string())?;
 
-    let doc = poppler::PopplerDocument::new_from_file(path_str, None)
-        .map_err(|e| format!("Impossibile aprire il file PDF tramite Poppler: {:?}", e))?;
-
-    let n_pages = doc.get_n_pages();
+    let pdf_source = default_pdf_source(4);
+    let n_pages = pdf_source
+        .page_count(pdf_path)
+        .map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
     if n_pages == 0 {
         return Ok(0);
     }
 
     let start_idx = document.pages.len();
     for i in 0..n_pages {
-        let page = doc
-            .get_page(i)
-            .ok_or_else(|| format!("Impossibile leggere la pagina {} del PDF", i))?;
-        let (w, h) = page.get_size();
+        let (w, h) =
+            pdf_source
+                .page_size_pt(pdf_path, i)
+                .map_err(|err| -> Box<dyn std::error::Error> {
+                    format!("Impossibile leggere la pagina {i} del PDF: {err}").into()
+                })?;
         let width = if w > 0.0 { w } else { A4_WIDTH_PT };
         let height = if h > 0.0 { h } else { A4_HEIGHT_PT };
 
@@ -262,7 +266,7 @@ fn render_background(
     w: f64,
     h: f64,
     is_dark: bool,
-    poppler_cache: &mut HashMap<String, poppler::PopplerDocument>,
+    pdf_source: &dyn PdfSource,
 ) -> Result<(), Box<dyn std::error::Error>> {
     cr.save()?;
 
@@ -277,29 +281,22 @@ fn render_background(
             cr.rectangle(0.0, 0.0, w, h);
             cr.fill()?;
 
-            let doc = match poppler_cache.entry(source_path.clone()) {
-                std::collections::hash_map::Entry::Occupied(e) => Some(e.into_mut()),
-                std::collections::hash_map::Entry::Vacant(e) => {
-                    poppler::PopplerDocument::new_from_file(source_path, None)
-                        .ok()
-                        .map(|d| e.insert(d))
-                }
-            };
-
-            if let Some(doc) = doc {
-                if let Some(pdf_page) = doc.get_page(*page_index) {
-                    let (pw, ph) = pdf_page.get_size();
+            let pdf_path = Path::new(source_path.as_str());
+            match pdf_source.page_size_pt(pdf_path, *page_index) {
+                Ok((pw, ph)) => {
                     if pw > 0.0 && ph > 0.0 && ((pw - w).abs() > 0.1 || (ph - h).abs() > 0.1) {
                         cr.scale(w / pw, h / ph);
                     }
-                    pdf_page.render_for_printing(cr);
+                    // Se il disegno fallisce resta lo sfondo bianco già dipinto.
+                    let _ = pdf_source.draw_page_for_printing(pdf_path, *page_index, cr);
                 }
-            } else {
-                // Segnaposto se il file PDF originale non è reperibile su disco
-                cr.set_line_width(1.0);
-                cr.set_source_rgba(0.90, 0.40, 0.40, 0.5);
-                cr.rectangle(10.0, 10.0, w - 20.0, h - 20.0);
-                cr.stroke()?;
+                Err(_) => {
+                    // Segnaposto se il file PDF originale non è reperibile su disco
+                    cr.set_line_width(1.0);
+                    cr.set_source_rgba(0.90, 0.40, 0.40, 0.5);
+                    cr.rectangle(10.0, 10.0, w - 20.0, h - 20.0);
+                    cr.stroke()?;
+                }
             }
         }
         _ => {

@@ -79,8 +79,7 @@ jobs:
 
   windows-core:
     # Validazione multipiattaforma dei crate logici (nessuna dipendenza GTK/Poppler).
-    # La build completa dell'app Windows arriverà con la toolchain gvsbuild in W1.
-    name: Windows core crates (x64 + ARM64 check)
+    # La build completa dell'app è nel job `windows-app` (gvsbuild).    name: Windows core crates (x64 + ARM64 check)
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -112,3 +111,66 @@ jobs:
           cargo check
           --target aarch64-pc-windows-msvc
           -p uninote-core -p uninote-stroke -p uninote-scene
+
+  windows-app:
+    # Build completa dell'app con GTK4/Libadwaita precompilati da gvsbuild (MSVC x64).
+    # Il PDF usa Pdfium (caricato a runtime), quindi qui non serve poppler-glib.
+    name: Windows app build (x64, gvsbuild)
+    runs-on: windows-latest
+    env:
+      GVSBUILD_VERSION: "2026.10.0"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache GTK4 runtime
+        id: gtk-cache
+        uses: actions/cache@v4
+        with:
+          path: C:\gtk4
+          key: gvsbuild-${{ env.GVSBUILD_VERSION }}-x64-v1
+
+      - name: Download and extract GTK4 (gvsbuild)
+        if: steps.gtk-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $zip = Join-Path $env:RUNNER_TEMP "gtk4.zip"
+          $url = "https://github.com/wingtk/gvsbuild/releases/download/$env:GVSBUILD_VERSION/GTK4_Gvsbuild_$($env:GVSBUILD_VERSION)_x64.zip"
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          New-Item -ItemType Directory -Force -Path "C:\gtk4" | Out-Null
+          Expand-Archive -Path $zip -DestinationPath "C:\gtk4" -Force
+
+      - name: Configure GTK environment
+        shell: pwsh
+        run: |
+          $bin = Get-ChildItem -Path "C:\gtk4" -Recurse -Filter "gtk-4*.dll" | Select-Object -First 1
+          if (-not $bin) { throw "gtk-4 non trovata nel bundle gvsbuild" }
+          $gtk = $bin.Directory.Parent.FullName
+          "GTK_PREFIX=$gtk" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "$gtk\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+          "PKG_CONFIG_PATH=$gtk\lib\pkgconfig;$gtk\share\pkgconfig" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "LIB=$gtk\lib;$env:LIB" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "INCLUDE=$gtk\include;$gtk\include\cairo;$gtk\include\glib-2.0;$gtk\include\gobject-introspection-1.0;$gtk\lib\glib-2.0\include;$env:INCLUDE" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Install pkg-config
+        shell: pwsh
+        run: choco install pkgconfiglite -y --no-progress
+
+      - name: Setup Rust toolchain (stable)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Clippy app library (Pdfium backend)
+        shell: pwsh
+        run: |
+          pkg-config --version
+          cargo clippy -p uninote-app --lib -- -D warnings
+
+      - name: Build app binary
+        shell: pwsh
+        run: cargo build -p uninote-app --release

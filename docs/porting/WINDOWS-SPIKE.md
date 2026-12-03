@@ -48,3 +48,9 @@ Il bundle gvsbuild precompilato è **solo x64**. Per Windows ARM64 servirebbe:
 
 1. Backend PDF Windows: **A (Pdfium)**, B (Poppler custom), C (Pdfium ovunque) o D (PDF disabilitato).
 2. Windows ARM64: **rinvio** a dopo il MVP x64, oppure impegno immediato alla build GTK ARM64.
+
+## 6. Esito (2026-12-03)
+
+- PDF Windows: **A — Pdfium**, Poppler invariato su Linux (ADR-048).
+- Windows ARM64: build nativa confermata dall'utente, ma **gvsbuild non supporta ARM64**: serve una toolchain dedicata (WIN-01a) prima di dichiarare la piattaforma. Il job CI `windows-app` copre x64.
+

@@ -851,9 +851,8 @@ fn test_m5_pdf_cache_vector_doc_handles_and_prefetch() {
     cache.prefetch_pages(&temp_pdf, &[0, 1, 2]);
     assert_eq!(cache.cached_surface_count(), 3);
 
-    // Get vector page directly (Level 2)
-    let v_page = cache.get_vector_page(&temp_pdf, 1).unwrap();
-    let (vw, vh) = v_page.get_size();
+    // Dimensioni della pagina dal livello metadati (Level 2)
+    let (vw, vh) = cache.get_page_size(&temp_pdf, 1).unwrap();
     assert!((vw - A4_WIDTH_PT).abs() < 1.0);
     assert!((vh - A4_HEIGHT_PT).abs() < 1.0);
 
