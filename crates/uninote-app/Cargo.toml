@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 uninote-stroke = { path = "../uninote-stroke" }
 uninote-core = { path = "../uninote-core" }
+uninote-scene = { path = "../uninote-scene" }
 uninote-storage = { path = "../uninote-storage" }
 gtk4 = { version = "0.9", features = ["v4_10"] }
 libadwaita = { version = "0.7", features = ["v1_4"] }

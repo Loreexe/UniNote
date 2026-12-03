@@ -23,7 +23,7 @@ Legenda stato: `Da avviare` · `In corso` · `In review` · `Bloccato` · `Fatto
 | PLAT-02 | W0 | PLAT | In corso | main | — | `PathsProvider` + `StaticPaths` (trait pronto, wiring app in CI) |
 | PLAT-03 | W0 | PLAT | In corso | main | — | `TextMeasurer` + `TextMeasurement` (impl Pango in W1) |
 | PLAT-04 | W0 | PLAT | In corso | main | — | `PdfEngine` + `PdfError` + `RasterImage` (impl Poppler in W1) |
-| PLAT-05 | W0 | PLAT | Da avviare | — | — | selezione pura |
+| PLAT-05 | W0 | PLAT | Fatto | main | — | selezione pura spostata in `uninote-scene`, re-export app, 14 test |
 | QA-01 | W0 | QA | Da avviare | — | — | CI Windows/Android |
 | DOCS-01 | W0 | DOCS | Da avviare | — | — | ADR |
 | WIN-01 | W1 | WIN-BUILD | Da avviare | — | — | toolchain |

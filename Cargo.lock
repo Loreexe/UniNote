@@ -1050,6 +1050,7 @@ dependencies = [
  "serde",
  "serde_json",
  "uninote-core",
+ "uninote-scene",
  "uninote-storage",
  "uninote-stroke",
  "uuid",

@@ -12,6 +12,13 @@
 
 pub mod display_list;
 pub mod hit;
+pub mod selection;
 
 pub use display_list::{build_scene, SceneItem, SceneItemKind, SceneMeta};
 pub use hit::pick_topmost_at;
+pub use selection::{
+    compute_scale_factors, compute_text_reflow_bbox, handle_resizes_text_width,
+    is_image_selected_by_lasso, is_image_selected_by_rect, is_rect_selected_by_lasso,
+    is_rect_selected_by_rect, AppSelectionEngine, HandleId, SelectionDragKind,
+    SelectionHitTestResult,
+};
