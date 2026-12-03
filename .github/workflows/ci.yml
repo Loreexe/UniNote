@@ -174,3 +174,11 @@ jobs:
       - name: Build app binary
         shell: pwsh
         run: cargo build -p uninote-app --release
+
+      - name: Smoke test executable (--version)
+        shell: pwsh
+        run: |
+          $exe = "target\release\uninote.exe"
+          if (-not (Test-Path $exe)) { throw "uninote.exe non trovato" }
+          & $exe --version
+          if ($LASTEXITCODE -ne 0) { throw "uninote.exe --version è terminato con $LASTEXITCODE" }
