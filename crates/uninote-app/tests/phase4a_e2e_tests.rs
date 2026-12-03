@@ -2553,10 +2553,14 @@ fn test_t2_f12_05_github_tab_special_characters_escaping() {
 fn test_t2_f13_01_semver_parse_exactness() {
     let ver = env!("CARGO_PKG_VERSION");
     let parts: Vec<&str> = ver.split('.').collect();
-    assert_eq!(parts.len(), 3);
-    assert_eq!(parts[0], "0");
-    assert_eq!(parts[1], "6");
-    assert!(parts[2].parse::<u32>().is_ok());
+    assert_eq!(parts.len(), 3, "versione non SemVer: {ver}");
+    assert!(
+        parts.iter().all(|p| p.parse::<u32>().is_ok()),
+        "componenti SemVer non numeriche: {ver}"
+    );
+    // La costante esposta dall'app deve restare allineata al manifest.
+    assert_eq!(ver, uninote_app::APP_VERSION);
+    assert_eq!(uninote_app::APP_VERSION_LABEL, format!("v{ver}"));
 }
 
 #[test]
