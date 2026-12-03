@@ -267,12 +267,9 @@ fn test_t2_r6_f3_dock_drag_on_tiny_window_height() {
 fn test_t2_r7_semantic_version_format() {
     let ver = env!("CARGO_PKG_VERSION");
     let parts: Vec<&str> = ver.split('.').collect();
-    assert_eq!(parts.len(), 3);
-    assert_eq!(parts[0], "0");
-    assert_eq!(parts[1], "6");
+    assert_eq!(parts.len(), 3, "versione non SemVer: {ver}");
     assert!(
-        parts[2].parse::<u32>().is_ok(),
-        "la cifra patch deve essere numerica: {}",
-        parts[2]
+        parts.iter().all(|p| p.parse::<u32>().is_ok()),
+        "componenti SemVer non numeriche: {ver}"
     );
 }
