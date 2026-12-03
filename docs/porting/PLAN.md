@@ -17,6 +17,36 @@ Documento operativo per l'esecuzione con un team di agenti. Riferimenti: [ROADMA
 - iOS/iPadOS (Fase 9).
 - Modifiche allo stack desktop Linux (RULES §2.1).
 
+## 0.1 Decisioni approvate (2026-12-03)
+
+Fissate con l'utente e registrate in ADR-044:
+
+| Tema | Decisione |
+|---|---|
+| Hardware | 2-in-1 Windows con penna disponibile; **nessun tablet Android con penna** |
+| Sequenza | Windows completo (W0→W2), poi Android (A3→A4) |
+| Toolchain Windows | MSVC + gvsbuild (`x86_64-pc-windows-msvc`) |
+| Target Windows | Windows 10/11 **x64 + ARM64** |
+| Distribuzione Windows | NSIS + ZIP portable, associazione `.uninote`, Start Menu |
+| Firma | Nessuna ora; predisposizione opzionale futura |
+| PDF Windows | Spike Poppler-glib vs Pdfium → ADR prima della chiusura W2 |
+| Tema Windows | Segue il sistema; scheda DMS/Niri nascosta |
+| Aggiornamenti | Updater Windows predisposto ma dormiente (niente release) |
+| Distribuzione Android | APK GitHub + AAB pronto, nessuno store ora |
+| Android minSdk | 29 (Android 10) |
+| UI Android | Compose Material 3 + token DMS |
+| Scope Android | Editor minimo completo (quaderno + lavagna, penna, gomma, pan/zoom, save) |
+| Renderer Android | Front-buffered da subito (`SurfaceView` + `GLFrontBufferedRenderer`) con fallback |
+| FFI | UniFFI |
+| Testo/math Android | Compose/StaticLayout + LaTeX rasterizzato (`latex-rust`) |
+| Storage Android | App-private + SAF import/export; cloud in Fase 6 |
+| Identità | `io.github.loreexe.uninote` (Android e Windows); Linux invariato |
+| Digitizer Windows | Auto-rilevamento, supporto MPP/AES/EMR + calibrazione guidata |
+| Merge | Review utente solo su cambi strutturali |
+| Parallelismo | Adattivo, default 3 agenti |
+| Lingua | Italiano + struttura i18n |
+| Privacy | Zero telemetria, zero crash report automatici |
+
 ## 1. Stato di partenza (verificato sul codice)
 
 | Componente | Stato | Implicazione |
@@ -78,12 +108,12 @@ flowchart LR
 **Gate W0**: `cargo fmt --check`, `clippy -D warnings`, `cargo test --workspace` verdi su Linux; nessuna regressione visiva; suite esistente invariata (nessun test riscritto per far passare il refactor).
 
 ### W1 — Windows MVP
-1. **WIN-01** Toolchain: `x86_64-pc-windows-msvc`, GTK4/Libadwaita via gvsbuild (fallback MSYS2/mingw-w64), `pkg-config`, script `scripts/windows/build.ps1`, versioni pinnate.
+1. **WIN-01** Toolchain: `x86_64-pc-windows-msvc` (+ `aarch64-pc-windows-msvc`), GTK4/Libadwaita via gvsbuild, `pkg-config`, script `scripts/windows/build.ps1`, versioni pinnate. MSYS2 solo fallback documentato.
 2. **WIN-02** Spike Poppler: build `poppler-glib` per Windows vs adapter `pdfium-render`; decisione documentata (ADR) entro la fine dell'ondata.
 3. **WIN-03** Path: `%APPDATA%`, `%LOCALAPPDATA%`, `%USERPROFILE%\Documents`; correzione del fallback letterale `~/Documents/UniNote`; rename cross-volume già coperto.
 4. **WIN-04** Shell: dialoghi file, clipboard, drag & drop, istanza singola, associazione `.uninote` (ProgID), `--new-notebook`/`--new-whiteboard` via collegamenti.
-5. **WIN-05** Input: profilo `InputProfile` (soglie, anti-blip, 1€) selezionabile per backend; HUD che mostra gli assi grezzi; mapping pressione/tilt.
-6. **WIN-06** Packaging: bundle DLL, loader gdk-pixbuf (SVG), schemi, icone, `.ico`, installer NSIS/MSIX; firma codice da valutare con l'utente (certificato non disponibile).
+5. **WIN-05** Input: profilo `InputProfile` (soglie, anti-blip, 1€) selezionabile per backend; auto-rilevamento del digitizer (MPP/AES/EMR); HUD che mostra gli assi grezzi.
+6. **WIN-06** Packaging: bundle DLL, loader gdk-pixbuf (SVG), schemi, icone, `.ico`, installer NSIS + ZIP portable; nessuna firma in questa fase (passo opzionale predisposto).
 7. **INPUT-01** Astrazione eventi stilo (`TabletSample`) comune a GDK e MotionEvent Android.
 
 **Gate W1**: build Windows verde in CI; smoke test su VM Windows; apertura/salvataggio `.uninote`; disegno con pressione su hardware reale **collaudato dall'utente** (mai dichiarato dall'agente).
@@ -105,9 +135,9 @@ flowchart LR
 **Gate A3**: `uninote-ffi` compila per `aarch64-linux-android` e `x86_64-linux-android`; test host verdi; smoke su emulatore; nessuna API Android-specifica nel core.
 
 ### A4 — Android skeleton
-1. **AND-10** App Compose: dashboard minima, crea/apre `.uninote`, canvas che consuma la display list.
-2. **AND-11** Renderer Skia/Compose con front-buffered rendering per la latenza; culling e zoom/pan.
-3. **AND-12** Persistenza/autosave/lifecycle, clipboard, impostazioni minime.
+1. **AND-10** App Compose (Material 3 + token DMS, minSdk 29): dashboard minima, crea/apre `.uninote`, canvas che consuma la display list.
+2. **AND-11** Renderer front-buffered (`SurfaceView` + `GLFrontBufferedRenderer`) con culling e zoom/pan; fallback Compose Canvas per emulatori.
+3. **AND-12** Persistenza app-private + SAF, autosave/lifecycle, clipboard, impostazioni minime.
 4. **AND-13** CI: APK debug come artifact (nessuna release), test emulatore dove possibile.
 
 **Gate A4**: su tablet reale con S-Pen (collaudo utente) scrittura fluida e roundtrip documento; nessuna perdita dati su kill dell'app.
@@ -147,18 +177,19 @@ flowchart LR
 ## 7. Criteri di accettazione
 
 ### Windows (MVP)
-- [ ] Build release su `windows-latest` verde.
+- [ ] Build release x64 (e ARM64) su `windows-latest` verde.
 - [ ] App avviabile su Windows 10/11 senza installare GTK a mano.
 - [ ] Dashboard, editor, apertura/salvataggio `.uninote`, import/export PDF funzionanti.
-- [ ] Scrittura con pressione su hardware Windows reale, collaudata dall'utente.
-- [ ] Installer con associazione `.uninote` e voce Start Menu.
+- [ ] Scrittura con pressione su hardware Windows reale (MPP/AES/EMR auto-rilevato), collaudata dall'utente.
+- [ ] Installer NSIS + ZIP portable, associazione `.uninote` e voce Start Menu.
+- [ ] Tema di sistema chiaro/scuro, nessuna scheda DMS/Niri.
 - [ ] Suite Linux invariata (fmt/clippy/test verdi).
 
 ### Android (predisposizione)
-- [ ] `uninote-ffi` compila per `arm64-v8a` e `x86_64`.
-- [ ] Core/stroke/storage esposti e testati su host.
-- [ ] App Compose minima: crea/apre/salva, disegna, gomma, zoom/pan.
-- [ ] Input S-Pen con pressione su tablet reale (collaudo utente).
+- [ ] `uninote-ffi` compila per `arm64-v8a` e `x86_64` (minSdk 29).
+- [ ] Core/stroke/storage esposti via UniFFI e testati su host.
+- [ ] App Compose M3 + token DMS: crea/apre/salva, disegna, gomma, zoom/pan.
+- [ ] Renderer front-buffered con fallback; input S-Pen con pressione su tablet reale (collaudo utente, oggi non disponibile).
 - [ ] Import/export PDF e testo/math con decisione tecnica documentata.
 - [ ] APK debug prodotto da CI come artifact (nessuna release).
 
@@ -168,9 +199,12 @@ flowchart LR
 |---|---|---|
 | `poppler-glib` difficile su Windows | alto | spike W1, fallback `pdfium-render` dietro `PdfEngine` |
 | Libadwaita non ufficiale su Windows | medio | smoke test precoci, fallback a widget GTK puri per i punti critici |
-| Cairo/Pango non portabili su Android | alto | non portare; renderer Skia/Compose che consuma la display list |
+| Build ARM64 di GTK/Poppler | medio | matrice separata, verificare gvsbuild ARM64 in W1; ARM64 non blocca x64 |
+| Cairo/Pango non portabili su Android | alto | non portare; renderer front-buffered (Skia) che consuma la display list |
+| Front-buffered: integrazione con UI Compose | medio | SurfaceView dedicato + fallback a Compose Canvas per emulatori |
 | UniFFI e tipi non esposti | medio | DTO semplici, niente serde opaco nell'API pubblica |
-| Variabilità stilo (MPP vs WinPointer vs S-Pen) | alto | profili di calibrazione + protocollo di test hardware utente |
+| Variabilità stilo (MPP/AES/EMR/S-Pen) | alto | auto-rilevamento, profilo generico, calibrazione guidata, protocollo di test utente |
+| Nessun tablet Android con penna | alto | Android resta predisposizione: nessuna dichiarazione di collaudo stilo/hardware |
 | Nessun hardware Windows/Android in CI | alto | gate manuale utente esplicito, mai dichiarato dall'agente |
 | Licenze dipendenze | medio | audit in QA (GTK LGPL, Poppler GPL, Pdfium BSD, Compose Apache) |
 | Dimensione bundle Windows | medio | bundle minimale, esclusione asset non usati, misura in CI |
@@ -181,6 +215,7 @@ flowchart LR
 Gli agenti non possono dichiarare verificati test con penna, touch o tablet. Per ogni ondata serve una prova utente:
 1. **Windows**: Surface o 2-in-1, scrittura veloce di `E`, `T`, formule, 30 minuti con palmo appoggiato, sospensione/ripresa.
 2. **Android**: tablet con S-Pen, latenza percepita, palmo, rotazione schermo, kill/ripresa dell'app.
+   *Nota 2026-12-03*: l'utente non dispone attualmente di un tablet Android con penna. La fase A3–A4 resta **predisposizione tecnica**: nessun criterio Android può essere dichiarato "verificato" finché non c'è hardware disponibile.
 3. Esito registrato in `BUGS.md` se anomalo, senza fix immediati fuori sessione.
 
 ## 10. Ordine di esecuzione e avvio
@@ -196,7 +231,9 @@ Stime indicative (non vincolanti): W0 1–2 settimane; Windows MVP 2–4 settima
 
 ## 11. Prossimo passo
 
-Il piano è pronto per l'esecuzione. Per partire serve l'approvazione esplicita dell'utente su:
+Il piano e le decisioni (ADR-044) sono fissati. Per partire serve l'approvazione esplicita dell'utente su:
 - creazione del crate `uninote-scene` e del crate `uninote-ffi` (modifica al workspace);
-- ondata 0 con 3 agenti in parallelo;
-- conferma che la wiki resta locale e che su GitHub vanno solo i documenti in `docs/porting/`.
+- ondata 0 con agenti in parallelo (adattivo, default 3);
+- conferma che la wiki resta locale e che su GitHub vanno solo i documenti in `docs/porting/` e il codice.
+
+Le scelte chiuse non vanno riaperte senza un nuovo ADR. Restano aperti solo i due spike tecnici (Poppler vs Pdfium su Windows; PdfRenderer vs Pdfium su Android) e la disponibilità futura di un tablet Android con penna.

@@ -36,9 +36,14 @@ Legenda stato: `Da avviare` · `In corso` · `In review` · `Bloccato` · `Fatto
 | AND-01..06 | A3 | AND-FFI/PDF-TEXT | Da avviare | — | — | fondamenta Android |
 | AND-10..13 | A4 | AND-SHELL | Da avviare | — | — | skeleton Android |
 
-## Blocchi e decisioni aperte
+## Decisioni chiuse (ADR-044, 2026-12-03)
 
-- Backend PDF Windows: Poppler-glib vs Pdfium (WIN-02, ADR atteso).
-- Backend PDF Android: PdfRenderer vs Pdfium (AND-06, ADR atteso).
-- Firma del codice Windows: richiede certificato dell'utente (non disponibile).
-- Collaudo hardware: Surface/2-in-1 e tablet S-Pen forniti dall'utente.
+Windows prima, poi Android · MSVC + gvsbuild · Win10/11 x64+ARM64 · NSIS + ZIP · nessuna firma · tema di sistema · updater dormiente · PDF Windows da spike · Android: APK GitHub + AAB, minSdk 29, M3 + token DMS, editor minimo, front-buffered, UniFFI, Compose/StaticLayout + LaTeX raster, app-private + SAF, `io.github.loreexe.uninote`, digitizer auto-rilevato · merge autonomo salvo cambi strutturali · parallelismo adattivo · italiano + i18n · zero telemetria.
+
+## Aperti
+
+- **PDF Windows**: Poppler-glib vs Pdfium (WIN-02, ADR dedicato).
+- **PDF Android**: PdfRenderer vs Pdfium (AND-06, ADR dedicato).
+- **Hardware Android**: nessun tablet con penna disponibile → collaudo stilo Android rinviato; la fase resta predisposizione.
+- **Firma Windows**: nessun certificato; passo opzionale non attivo.
+

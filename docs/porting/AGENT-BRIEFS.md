@@ -63,12 +63,13 @@ DoD: suite Linux verde, nuovi test per scene/paths/measurer, nessuna dipendenza 
 
 ```
 Missione: rendere UniNote compilabile, pacchettizzabile e installabile su Windows senza prerequisiti manuali.
+Decisioni (ADR-044): MSVC + gvsbuild, Windows 10/11 x64 e ARM64, NSIS + ZIP portable, nessuna firma.
 Deliverable:
-1. scripts/windows/build.ps1: target x86_64-pc-windows-msvc, GTK4/Libadwaita via gvsbuild (fallback MSYS2/mingw-w64),
-   PKG_CONFIG_PATH, versioni pinnate, build release.
-2. Job CI windows-latest: cache, build, test dei soli crate logici (i test GTK headless non hanno xvfb).
+1. scripts/windows/build.ps1: target x86_64-pc-windows-msvc (e aarch64-pc-windows-msvc), GTK4/Libadwaita via gvsbuild,
+   PKG_CONFIG_PATH, versioni pinnate, build release. MSYS2 solo come fallback documentato.
+2. Job CI windows-latest: cache, build x64 (ARM64 se il runner/build lo consente), test dei soli crate logici.
 3. Bundle runtime: DLL GTK/Adwaita/Cairo/Pango/gdk-pixbuf, loader cache (incluso SVG), schemi GSettings, icone, font.
-4. Installer NSIS o WiX/MSIX: associazione .uninote (ProgID), voce Start Menu, icona .ico multi-size.
+4. Installer NSIS + ZIP portable: associazione .uninote (ProgID), voce Start Menu, icona .ico multi-size.
 5. Spike Poppler: build poppler-glib per Windows vs adapter pdfium-render; ADR con decisione e motivazione.
 Vincolo: nessun tag/release; artefatti solo come artifact CI.
 DoD: build release verde su Windows, installer generato, smoke test (avvio, dashboard, canvas) su VM; documento limiti noti.
@@ -95,7 +96,8 @@ Missione: astrarre l'input stilo e garantire la stessa qualità di tratto su GDK
 Deliverable:
 1. TabletSample/InputProfile comuni (pressione, tilt, pulsanti, timestamp monotono ns, kind).
 2. Adapter GDK: mantiene il comportamento attuale; HUD mostra assi grezzi e profilo attivo.
-3. Calibrazione: profili separati per MPP/ELAN, WinPointer, S-Pen; soglie anti-blip/anti-hover/1€ configurabili.
+3. Calibrazione: auto-rilevamento del digitizer (MPP, Wacom AES, EMR), profili separati e calibrazione guidata;
+   soglie anti-blip/anti-hover/1€ configurabili.
 4. Adapter Android (con AND-FFI): MotionEvent -> InputSample (historical, pressure, tilt, TOOL_TYPE_*), palm rejection.
 5. Test con sessioni registrate (uninote-stroke::recorder) e replay deterministico.
 Vincolo: non reintrodurre buffering in aria; non alterare la semantica di pending_down.
@@ -132,11 +134,13 @@ DoD: compilazione per le due ABI, test verdi, esempio minimo di chiamata da Kotl
 
 ```
 Missione: scheletro Android nativo che dimostri il flusso completo.
+Decisioni (ADR-044): minSdk 29, Compose Material 3 + token DMS, front-buffered da subito, app-private + SAF, editor minimo completo.
 Deliverable:
 1. App Kotlin/Jetpack Compose in android/: dashboard minima, crea/apre/salva .uninote.
-2. Canvas che consuma render_snapshot (Skia/Compose), zoom/pan, penna/gomma, culling.
-3. Front-buffered rendering / requestUnbufferedDispatch per la latenza; misura FPS.
-4. SAF per import/export e PDF; clipboard; lifecycle e autosave.
+2. Canvas front-buffered (SurfaceView + GLFrontBufferedRenderer) che consuma render_snapshot, zoom/pan, penna/gomma, culling;
+   fallback Compose Canvas per emulatori/dispositivi senza supporto.
+3. requestUnbufferedDispatch per la latenza; misura FPS.
+4. Storage app-private + SAF per import/export e PDF; clipboard; lifecycle e autosave.
 5. CI: APK debug come artifact (nessuna release), test emulatore dove possibile.
 DoD: su emulatore e tablet reale (collaudo utente) scrittura fluida, roundtrip documento, nessuna perdita su kill.
 ```

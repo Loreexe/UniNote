@@ -15,6 +15,7 @@ Questa cartella contiene il piano operativo e il materiale di coordinamento per 
 - **Wiki locale**: `.uninote-wiki/` resta fuori da Git (RULES §2.3); viene aggiornata e registrata a ogni ondata.
 - **Qualità**: `fmt` + `clippy -D warnings` + `test --workspace` verdi prima di ogni merge.
 - **Hardware**: i test con penna/tablet sono solo dell'utente, mai dichiarati dagli agenti.
+- **Decisioni chiuse**: vedi ADR-044 in `.uninote-wiki/DECISIONS.md` e la tabella in [PLAN.md §0.1](PLAN.md#01-decisioni-approvate-2026-12-03).
 
 ## Avvio
 
