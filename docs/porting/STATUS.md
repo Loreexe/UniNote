@@ -1,6 +1,6 @@
 # Stato Porting — Windows e Android
 
-Aggiornato: 2026-12-03. Fonte di verità del piano: [PLAN.md](PLAN.md).
+Aggiornato: 2026-12-03. Fonte di verità del piano: [PLAN.md](PLAN.md). Versione corrente: **0.6.2**.
 
 Legenda stato: `Da avviare` · `In corso` · `In review` · `Bloccato` · `Fatto`.
 
@@ -8,7 +8,7 @@ Legenda stato: `Da avviare` · `In corso` · `In review` · `Bloccato` · `Fatto
 
 | Ondata | Obiettivo | Stato | Note |
 |---|---|---|---|
-| W0 | Fondamenta (display list, trait, CI matrice) | Da avviare | bloccante per tutto |
+| W0 | Fondamenta (display list, trait, CI matrice) | In corso | PLAT-01 completato |
 | W1 | Windows MVP (build, path, shell, input, packaging) | Da avviare | dipende da W0 |
 | W2 | Windows parità (PDF, testo, prestazioni) | Da avviare | dipende da W1 |
 | A3 | Android fondamenta (FFI, NDK, storage, input, PDF/testo) | Da avviare | dipende da W0 |
@@ -19,7 +19,7 @@ Legenda stato: `Da avviare` · `In corso` · `In review` · `Bloccato` · `Fatto
 
 | ID | Ondata | Owner | Stato | Branch | PR | Note |
 |---|---|---|---|---|---|---|
-| PLAT-01 | W0 | PLAT | Da avviare | — | — | crate `uninote-scene` |
+| PLAT-01 | W0 | PLAT | Fatto | main | — | crate `uninote-scene`, 12 test, ADR-045 |
 | PLAT-02 | W0 | PLAT | Da avviare | — | — | `PathsProvider` |
 | PLAT-03 | W0 | PLAT | Da avviare | — | — | `TextMeasurer` |
 | PLAT-04 | W0 | PLAT | Da avviare | — | — | `PdfEngine` |

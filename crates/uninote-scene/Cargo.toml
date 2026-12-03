@@ -1,0 +1,10 @@
+[package]
+name = "uninote-scene"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+uninote-core = { path = "../uninote-core" }
+uninote-stroke = { path = "../uninote-stroke" }
