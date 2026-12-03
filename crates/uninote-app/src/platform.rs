@@ -171,7 +171,7 @@ impl PdfEngine for PopplerPdfEngine {
         let mut rgba = Vec::with_capacity(width * height * 4);
         for row_start in (0..height).map(|row| row * stride) {
             let row = &data[row_start..row_start + stride];
-            for pixel in row.chunks_exact(4).take(width) {
+            for pixel in row.as_chunks::<4>().0.iter().take(width) {
                 // Cairo ARgb32 su target little-endian: B, G, R, A.
                 rgba.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
             }
