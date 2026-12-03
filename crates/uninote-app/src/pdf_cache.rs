@@ -220,6 +220,21 @@ impl PdfCacheManager {
         self.render_page_raster(source_path, page_index, clamped_scale)
     }
 
+    /// Verifica che l'indice di pagina sia valido per il documento.
+    fn ensure_page(&self, source_path: &Path, page_index: usize) -> Result<(), PdfCacheError> {
+        let total_pages = self
+            .source
+            .page_count(source_path)
+            .map_err(PdfCacheError::BackendError)?;
+        if page_index >= total_pages {
+            return Err(PdfCacheError::PageNotFound {
+                page_index,
+                total_pages,
+            });
+        }
+        Ok(())
+    }
+
     /// Renderizza internamente la pagina PDF alla scala specificata e la inserisce in cache.
     fn render_page_raster(
         &mut self,
@@ -227,6 +242,7 @@ impl PdfCacheManager {
         page_index: usize,
         scale: f64,
     ) -> Result<ImageSurface, PdfCacheError> {
+        self.ensure_page(source_path, page_index)?;
         let (surface, w_pt, h_pt) = self
             .source
             .render_page_surface(source_path, page_index, scale)
@@ -284,6 +300,7 @@ impl PdfCacheManager {
         source_path: &Path,
         page_index: usize,
     ) -> Result<(f64, f64), PdfCacheError> {
+        self.ensure_page(source_path, page_index)?;
         self.source
             .page_size_pt(source_path, page_index)
             .map_err(PdfCacheError::BackendError)
