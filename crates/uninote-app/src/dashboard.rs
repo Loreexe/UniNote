@@ -20,7 +20,9 @@ use uninote_core::model::{DocumentFormat, PageBackground};
 
 /// Cartella predefinita per la cache delle miniature Cairo.
 pub fn thumbnail_cache_dir() -> PathBuf {
-    glib::user_cache_dir().join("uninote").join("thumbnails")
+    crate::platform::default_paths()
+        .app_cache_dir()
+        .join("thumbnails")
 }
 
 /// Genera o restituisce il percorso della miniatura PNG associata al documento.

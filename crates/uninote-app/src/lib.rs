@@ -11,6 +11,7 @@ pub mod markdown_renderer;
 pub mod math_renderer;
 pub mod pdf_cache;
 pub mod pdf_export;
+pub mod platform;
 pub mod preferences;
 pub mod selection;
 pub mod settings;

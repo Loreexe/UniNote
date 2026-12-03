@@ -1,3 +1,4 @@
+use crate::platform::default_paths;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -89,9 +90,7 @@ static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 impl AppPreferences {
     /// Restituisce il percorso standard del file di configurazione `$XDG_CONFIG_HOME/uninote/preferences.json`.
     pub fn config_path() -> PathBuf {
-        glib::user_config_dir()
-            .join("uninote")
-            .join("preferences.json")
+        default_paths().app_config_file("preferences.json")
     }
 
     /// Carica le preferenze dal file standard; se non trovato o in caso di errore, restituisce `Default`.
@@ -195,9 +194,8 @@ pub struct DashboardRecentStore {
 
 impl Default for DashboardRecentStore {
     fn default() -> Self {
-        let default_dir = glib::user_special_dir(glib::UserDirectory::Documents)
-            .map(|p| p.join("UniNote"))
-            .unwrap_or_else(|| PathBuf::from("~/Documents/UniNote"))
+        let default_dir = default_paths()
+            .default_notes_dir()
             .to_string_lossy()
             .to_string();
 
@@ -217,9 +215,7 @@ impl DashboardRecentStore {
 
     /// Restituisce il percorso standard del file di configurazione `$XDG_CONFIG_HOME/uninote/recent_documents.json`.
     pub fn config_path() -> PathBuf {
-        glib::user_config_dir()
-            .join("uninote")
-            .join("recent_documents.json")
+        default_paths().app_config_file("recent_documents.json")
     }
 
     /// Carica o crea l'archivio con graceful fallback ai valori predefiniti.
@@ -735,9 +731,7 @@ impl FullAppSettingsModel {
 
     /// Restituisce il percorso standard del file di configurazione `$XDG_CONFIG_HOME/uninote/settings.json`.
     pub fn config_path() -> PathBuf {
-        glib::user_config_dir()
-            .join("uninote")
-            .join("settings.json")
+        default_paths().app_config_file("settings.json")
     }
 
     /// Sanitizza tutti i campi numerici e garantisce la presenza di tutte le scorciatoie standard.
