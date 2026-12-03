@@ -107,7 +107,10 @@ flowchart LR
 
 **Gate W0**: `cargo fmt --check`, `clippy -D warnings`, `cargo test --workspace` verdi su Linux; nessuna regressione visiva; suite esistente invariata (nessun test riscritto per far passare il refactor).
 
+**Esito W0 (2026-12-03, v0.7.0)**: completati PLAT-01 (crate `uninote-scene`), PLAT-02/03/04 (trait `PathsProvider`, `TextMeasurer`, `PdfEngine` nel core con test), PLAT-05 (motore di selezione spostato in `uninote-scene`) e QA-01 (job CI Windows x64 con test dei crate logici + check ARM64). Il wiring delle implementazioni desktop (glib/Pango/Poppler) è spostato a **WIR-01** in W1: richiede modifiche a `uninote-app`, non compilabili nell'ambiente locale privo di GTK, e va validato dalla CI Linux.
+
 ### W1 — Windows MVP
+0. **WIR-01** Wiring delle implementazioni desktop ai trait di W0: `GlibPaths` (config/cache/documents/temp), `PangoTextMeasurer` (metriche/caret) e `PopplerPdfEngine` (page_count/size/raster); `preferences.rs` e `dashboard.rs` passano da `glib::user_*` diretti al provider.
 1. **WIN-01** Toolchain: `x86_64-pc-windows-msvc` (+ `aarch64-pc-windows-msvc`), GTK4/Libadwaita via gvsbuild, `pkg-config`, script `scripts/windows/build.ps1`, versioni pinnate. MSYS2 solo fallback documentato.
 2. **WIN-02** Spike Poppler: build `poppler-glib` per Windows vs adapter `pdfium-render`; decisione documentata (ADR) entro la fine dell'ondata.
 3. **WIN-03** Path: `%APPDATA%`, `%LOCALAPPDATA%`, `%USERPROFILE%\Documents`; correzione del fallback letterale `~/Documents/UniNote`; rename cross-volume già coperto.

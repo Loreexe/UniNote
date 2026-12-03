@@ -1,6 +1,6 @@
 # Stato Porting — Windows e Android
 
-Aggiornato: 2026-12-03. Fonte di verità del piano: [PLAN.md](PLAN.md). Versione corrente: **0.6.2**.
+Aggiornato: 2026-12-03. Fonte di verità del piano: [PLAN.md](PLAN.md). Versione corrente: **0.7.0**.
 
 Legenda stato: `Da avviare` · `In corso` · `In review` · `Bloccato` · `Fatto`.
 
@@ -8,8 +8,8 @@ Legenda stato: `Da avviare` · `In corso` · `In review` · `Bloccato` · `Fatto
 
 | Ondata | Obiettivo | Stato | Note |
 |---|---|---|---|
-| W0 | Fondamenta (display list, trait, CI matrice) | In corso | PLAT-01 completato |
-| W1 | Windows MVP (build, path, shell, input, packaging) | Da avviare | dipende da W0 |
+| W0 | Fondamenta (display list, trait, CI matrice) | Fatto | parte condivisa; wiring impl desktop in W1 |
+| W1 | Windows MVP (build, path, shell, input, packaging) | Da avviare | dipende da W0; include WIR-01 |
 | W2 | Windows parità (PDF, testo, prestazioni) | Da avviare | dipende da W1 |
 | A3 | Android fondamenta (FFI, NDK, storage, input, PDF/testo) | Da avviare | dipende da W0 |
 | A4 | Android skeleton (Compose, canvas, SAF) | Da avviare | dipende da A3 |
@@ -20,12 +20,13 @@ Legenda stato: `Da avviare` · `In corso` · `In review` · `Bloccato` · `Fatto
 | ID | Ondata | Owner | Stato | Branch | PR | Note |
 |---|---|---|---|---|---|---|
 | PLAT-01 | W0 | PLAT | Fatto | main | — | crate `uninote-scene`, 12 test, ADR-045 |
-| PLAT-02 | W0 | PLAT | In corso | main | — | `PathsProvider` + `StaticPaths` (trait pronto, wiring app in CI) |
-| PLAT-03 | W0 | PLAT | In corso | main | — | `TextMeasurer` + `TextMeasurement` (impl Pango in W1) |
-| PLAT-04 | W0 | PLAT | In corso | main | — | `PdfEngine` + `PdfError` + `RasterImage` (impl Poppler in W1) |
-| PLAT-05 | W0 | PLAT | Fatto | main | — | selezione pura spostata in `uninote-scene`, re-export app, 14 test |
-| QA-01 | W0 | QA | In corso | main | — | job CI Windows core (x64 test + ARM64 check), Android da aggiungere |
-| DOCS-01 | W0 | DOCS | Da avviare | — | — | ADR |
+| PLAT-02 | W0 | PLAT | Fatto | main | — | `PathsProvider` + `StaticPaths`; wiring in WIR-01 |
+| PLAT-03 | W0 | PLAT | Fatto | main | — | `TextMeasurer` + `TextMeasurement`; impl Pango in WIR-01 |
+| PLAT-04 | W0 | PLAT | Fatto | main | — | `PdfEngine` + `PdfError` + `RasterImage`; impl Poppler in WIR-01 |
+| PLAT-05 | W0 | PLAT | Fatto | main | — | selezione pura spostata in `uninote-scene`, 14 test |
+| QA-01 | W0 | QA | Fatto | main | — | CI Windows x64 test + ARM64 check; job Android in A3 |
+| DOCS-01 | W0 | DOCS | Fatto | main | — | ADR-044..047 |
+| WIR-01 | W1 | PLAT/WIN-RUNTIME | Da avviare | — | — | wiring `GlibPaths`/`PangoTextMeasurer`/`PopplerPdfEngine` |
 | WIN-01 | W1 | WIN-BUILD | Da avviare | — | — | toolchain |
 | WIN-02 | W1 | WIN-BUILD | Da avviare | — | — | spike Poppler |
 | WIN-03 | W1 | WIN-RUNTIME | Da avviare | — | — | path Windows |
