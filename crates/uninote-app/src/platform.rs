@@ -5,7 +5,9 @@
 //! - [`PangoTextMeasurer`]: metriche tipografiche Pango coerenti col rendering.
 //! - [`PopplerPdfEngine`]: conteggio, dimensioni e rasterizzazione pagine PDF.
 
-use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
+use std::path::Path;
+use std::path::PathBuf;
 
 #[cfg(not(windows))]
 use cairo::{Context, Format, ImageSurface};

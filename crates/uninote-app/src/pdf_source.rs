@@ -61,7 +61,6 @@ mod poppler_backend {
 
     struct DocEntry {
         doc: PopplerDocument,
-        num_pages: usize,
         access_seq: u64,
     }
 
@@ -103,16 +102,8 @@ mod poppler_backend {
                 }
                 let doc = PopplerDocument::new_from_file(source, None)
                     .map_err(|err| format!("Impossibile aprire il PDF: {err:?}"))?;
-                let num_pages = doc.get_n_pages();
                 let access_seq = self.next_access_seq();
-                docs.insert(
-                    source.to_path_buf(),
-                    DocEntry {
-                        doc,
-                        num_pages,
-                        access_seq,
-                    },
-                );
+                docs.insert(source.to_path_buf(), DocEntry { doc, access_seq });
             } else {
                 let access_seq = self.next_access_seq();
                 if let Some(entry) = docs.get_mut(source) {
@@ -324,8 +315,8 @@ mod pdfium_backend {
                     .render_with_config(&config)
                     .map_err(|err| format!("Pdfium render: {err:?}"))?;
 
-                let bitmap_width = bitmap.width().max(1) as i32;
-                let bitmap_height = bitmap.height().max(1) as i32;
+                let bitmap_width = bitmap.width().max(1);
+                let bitmap_height = bitmap.height().max(1);
                 let rgba = bitmap.as_rgba_bytes();
 
                 let mut surface = ImageSurface::create(Format::ARgb32, bitmap_width, bitmap_height)
