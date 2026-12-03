@@ -76,3 +76,39 @@ jobs:
           else
             echo "::notice::.uninote-wiki/check_freshness.py is local/excluded. Skipping wiki check."
           fi
+
+  windows-core:
+    # Validazione multipiattaforma dei crate logici (nessuna dipendenza GTK/Poppler).
+    # La build completa dell'app Windows arriverà con la toolchain gvsbuild in W1.
+    name: Windows core crates (x64 + ARM64 check)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain (stable)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: aarch64-pc-windows-msvc
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run strict linter on core crates
+        run: >
+          cargo clippy
+          -p uninote-core -p uninote-stroke -p uninote-storage -p uninote-scene
+          --all-targets -- -D warnings
+
+      - name: Run core crate test suites
+        run: >
+          cargo test
+          -p uninote-core -p uninote-stroke -p uninote-storage -p uninote-scene
+          -- --test-threads=1
+
+      - name: Cross-check pure crates for Windows ARM64
+        run: >
+          cargo check
+          --target aarch64-pc-windows-msvc
+          -p uninote-core -p uninote-stroke -p uninote-scene

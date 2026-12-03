@@ -24,7 +24,7 @@ Legenda stato: `Da avviare` · `In corso` · `In review` · `Bloccato` · `Fatto
 | PLAT-03 | W0 | PLAT | In corso | main | — | `TextMeasurer` + `TextMeasurement` (impl Pango in W1) |
 | PLAT-04 | W0 | PLAT | In corso | main | — | `PdfEngine` + `PdfError` + `RasterImage` (impl Poppler in W1) |
 | PLAT-05 | W0 | PLAT | Fatto | main | — | selezione pura spostata in `uninote-scene`, re-export app, 14 test |
-| QA-01 | W0 | QA | Da avviare | — | — | CI Windows/Android |
+| QA-01 | W0 | QA | In corso | main | — | job CI Windows core (x64 test + ARM64 check), Android da aggiungere |
 | DOCS-01 | W0 | DOCS | Da avviare | — | — | ADR |
 | WIN-01 | W1 | WIN-BUILD | Da avviare | — | — | toolchain |
 | WIN-02 | W1 | WIN-BUILD | Da avviare | — | — | spike Poppler |
