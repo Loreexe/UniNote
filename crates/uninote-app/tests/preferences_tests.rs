@@ -3,6 +3,8 @@
 
 #![allow(dead_code, unused_variables)]
 
+#[path = "../src/platform.rs"]
+pub mod platform;
 #[path = "../src/preferences.rs"]
 pub mod preferences;
 
