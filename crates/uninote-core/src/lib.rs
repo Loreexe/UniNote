@@ -5,6 +5,7 @@ pub mod coordinates;
 #[cfg(feature = "academic-dataset")]
 pub mod dataset;
 pub mod model;
+pub mod platform;
 pub mod spatial;
 
 pub use command::{CommandHistory, DocCommand};
@@ -16,5 +17,8 @@ pub use dataset::{
 pub use model::{
     Document, DocumentFormat, ImageItem, Item, ItemId, ItemKind, Page, PageBackground, TextItem,
     TextLayer, A4_HEIGHT_PT, A4_WIDTH_PT,
+};
+pub use platform::{
+    PathsProvider, PdfEngine, PdfError, RasterImage, StaticPaths, TextMeasurement, TextMeasurer,
 };
 pub use spatial::{PageSpatialIndex, SpatialItem};

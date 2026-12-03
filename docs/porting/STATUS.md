@@ -20,9 +20,9 @@ Legenda stato: `Da avviare` · `In corso` · `In review` · `Bloccato` · `Fatto
 | ID | Ondata | Owner | Stato | Branch | PR | Note |
 |---|---|---|---|---|---|---|
 | PLAT-01 | W0 | PLAT | Fatto | main | — | crate `uninote-scene`, 12 test, ADR-045 |
-| PLAT-02 | W0 | PLAT | Da avviare | — | — | `PathsProvider` |
-| PLAT-03 | W0 | PLAT | Da avviare | — | — | `TextMeasurer` |
-| PLAT-04 | W0 | PLAT | Da avviare | — | — | `PdfEngine` |
+| PLAT-02 | W0 | PLAT | In corso | main | — | `PathsProvider` + `StaticPaths` (trait pronto, wiring app in CI) |
+| PLAT-03 | W0 | PLAT | In corso | main | — | `TextMeasurer` + `TextMeasurement` (impl Pango in W1) |
+| PLAT-04 | W0 | PLAT | In corso | main | — | `PdfEngine` + `PdfError` + `RasterImage` (impl Poppler in W1) |
 | PLAT-05 | W0 | PLAT | Da avviare | — | — | selezione pura |
 | QA-01 | W0 | QA | Da avviare | — | — | CI Windows/Android |
 | DOCS-01 | W0 | DOCS | Da avviare | — | — | ADR |
