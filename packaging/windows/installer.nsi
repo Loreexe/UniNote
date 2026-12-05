@@ -14,7 +14,7 @@ Unicode true
 !define REG_UNINSTALL "Software\Microsoft\Windows\CurrentVersion\Uninstall\UniNote"
 
 Name "${APP_NAME}"
-OutFile "dist\windows\UniNote-Setup-${APP_VERSION}-x64.exe"
+OutFile "..\..\dist\windows\UniNote-Setup-${APP_VERSION}-x64.exe"
 InstallDir "$LOCALAPPDATA\UniNote"
 InstallDirRegKey HKCU "Software\UniNote" "InstallDir"
 RequestExecutionLevel user
@@ -22,8 +22,8 @@ SetCompressor /SOLID lzma
 BrandingText "UniNote ${APP_VERSION} — Windows x64"
 
 !define MUI_ABORTWARNING
-!define MUI_ICON "data\icons\windows\uninote.ico"
-!define MUI_UNICON "data\icons\windows\uninote.ico"
+!define MUI_ICON "..\..\data\icons\windows\uninote.ico"
+!define MUI_UNICON "..\..\data\icons\windows\uninote.ico"
 
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
@@ -36,7 +36,7 @@ BrandingText "UniNote ${APP_VERSION} — Windows x64"
 Section "UniNote" SecUniNote
   SetOutPath "$INSTDIR"
   ; Eseguibile, DLL del runtime GTK, carichi gdk-pixbuf e dati condivisi.
-  File /r "package\UniNote\*.*"
+  File /r "..\..\package\UniNote\*.*"
 
   ; Rigenera loaders.cache con i percorsi assoluti dell'installazione,
   ; così PNG/SVG (formule LaTeX) funzionano anche dopo la copia.
