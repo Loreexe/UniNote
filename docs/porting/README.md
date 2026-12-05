@@ -8,6 +8,7 @@ Questa cartella contiene il piano operativo e il materiale di coordinamento per 
 | [AGENT-BRIEFS.md](AGENT-BRIEFS.md) | Brief pronti da usare per ogni agente (preambolo comune + missione) |
 | [STATUS.md](STATUS.md) | Stato corrente di task, branch, PR e blocchi |
 | [WINDOWS-SPIKE.md](WINDOWS-SPIKE.md) | Esito dello spike WIN-02: toolchain gvsbuild, assenza di Poppler, Pdfium e impatto ARM64 |
+| [WINDOWS-INSTALLER.md](WINDOWS-INSTALLER.md) | Come ottenere e provare l'installer Windows generato dalla CI (artifact, non release) |
 
 ## Regole in una riga
 
