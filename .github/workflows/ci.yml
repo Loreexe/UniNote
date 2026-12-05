@@ -182,3 +182,65 @@ jobs:
           if (-not (Test-Path $exe)) { throw "uninote.exe non trovato" }
           & $exe --version
           if ($LASTEXITCODE -ne 0) { throw "uninote.exe --version è terminato con $LASTEXITCODE" }
+
+      - name: Download Pdfium runtime
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tgz = Join-Path $env:RUNNER_TEMP "pdfium-win-x64.tgz"
+          Invoke-WebRequest -Uri "https://github.com/bblanchon/pdfium-binaries/releases/latest/download/pdfium-win-x64.tgz" -OutFile $tgz
+          $dir = Join-Path $env:RUNNER_TEMP "pdfium"
+          Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          tar -xzf $tgz -C $dir
+          $dll = Get-ChildItem $dir -Recurse -Filter "pdfium.dll" | Select-Object -First 1
+          if (-not $dll) { throw "pdfium.dll non trovata" }
+          Copy-Item $dll.FullName "target\release\pdfium.dll" -Force
+          Copy-Item (Join-Path $dir "LICENSE") "target\release\pdfium-LICENSE.txt" -Force
+
+      - name: Stage portable runtime
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $pkg = "package\UniNote"
+          Remove-Item -Recurse -Force "package" -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force $pkg | Out-Null
+          Copy-Item "target\release\uninote.exe" $pkg
+          Copy-Item "target\release\pdfium.dll" $pkg
+          Copy-Item "target\release\pdfium-LICENSE.txt" $pkg
+          Copy-Item "$env:GTK_PREFIX\bin\*.dll" $pkg
+          Copy-Item "$env:GTK_PREFIX\bin\gdk-pixbuf-query-loaders.exe" $pkg
+          $dirs = @("share\glib-2.0", "share\icons", "share\gtk-4.0", "share\locale", "etc\fonts", "lib\gdk-pixbuf-2.0")
+          foreach ($d in $dirs) {
+            $src = Join-Path $env:GTK_PREFIX $d
+            if (Test-Path $src) {
+              $dst = Join-Path $pkg $d
+              New-Item -ItemType Directory -Force $dst | Out-Null
+              Copy-Item "$src\*" $dst -Recurse -Force
+            }
+          }
+          $total = (Get-ChildItem $pkg -Recurse -File | Measure-Object -Property Length -Sum).Sum
+          Write-Host ("Staging runtime: {0:N1} MB" -f ($total / 1MB))
+
+      - name: Install NSIS
+        shell: pwsh
+        run: choco install nsis -y --no-progress
+
+      - name: Build NSIS installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = (Select-String -Path "Cargo.toml" -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
+          if (-not (Test-Path $makensis)) { $makensis = (Get-Command makensis).Source }
+          New-Item -ItemType Directory -Force "dist\windows" | Out-Null
+          & $makensis "/DAPP_VERSION=$version" "packaging\windows\installer.nsi"
+          if ($LASTEXITCODE -ne 0) { throw "makensis è terminato con $LASTEXITCODE" }
+          Get-ChildItem "dist\windows" | Format-Table Name, Length
+
+      - name: Upload Windows installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: uninote-windows-x64-installer
+          path: dist/windows/UniNote-Setup-*-x64.exe
+          if-no-files-found: error

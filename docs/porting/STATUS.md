@@ -33,7 +33,7 @@ Legenda stato: `Da avviare` · `In corso` · `In review` · `Bloccato` · `Fatto
 | WIN-03 | W1 | WIN-RUNTIME | Da avviare | — | — | path Windows |
 | WIN-04 | W1 | WIN-RUNTIME | Da avviare | — | — | shell |
 | WIN-05 | W1 | INPUT | Da avviare | — | — | profili input |
-| WIN-06 | W1 | WIN-BUILD | Da avviare | — | — | installer |
+| WIN-06 | W1 | WIN-BUILD | In corso | main | — | installer NSIS con runtime GTK + Pdfium; artifact CI da validare |
 | INPUT-01 | W1 | INPUT | Da avviare | — | — | astrazione input |
 | AND-01..06 | A3 | AND-FFI/PDF-TEXT | Da avviare | — | — | fondamenta Android |
 | AND-10..13 | A4 | AND-SHELL | Da avviare | — | — | skeleton Android |
