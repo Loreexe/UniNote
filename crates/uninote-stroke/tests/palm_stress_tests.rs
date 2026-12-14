@@ -266,7 +266,11 @@ fn test_stress_10_plus_touch_contacts_random_order() {
         engine.active_touch_slots_count(),
         (num_contacts + palm_slots.len() as u64) as usize
     );
-    assert_eq!(engine.suppressed_touch_slots_count(), palm_slots.len());
+    // Tutti i contatti attivi (anche i 16 preesistenti alla penna) sono ora soppressi (SC-02).
+    assert_eq!(
+        engine.suppressed_touch_slots_count(),
+        (num_contacts + palm_slots.len() as u64) as usize
+    );
 
     // Phase C: Pen finishes drawing and lifts
     let pen_lift_time = pen_time + 50_000_000;
@@ -901,4 +905,66 @@ fn test_end_stylus_contact_leaves_drawing_and_hover_motion_does_not_lock() {
         "dopo il sollevamento e hover continuo il touch deve tornare accettato"
     );
     engine.on_touch_release(touch.source_id);
+}
+
+// =========================================================================
+// TEST 13: Touch preesistente alla penna resta soppresso via raw capture (SC-02)
+// =========================================================================
+#[test]
+fn test_touch_preactive_before_pen_stays_suppressed_via_raw_capture() {
+    let mut engine = PalmRejectionEngine::new(TouchMode::GesturesOnly);
+    let t0 = 1_000_000_000;
+
+    // Dito già a contatto prima della penna.
+    assert!(!engine.should_suppress_raw_touch(true, 31, t0));
+    assert_eq!(engine.active_touch_slots_count(), 1);
+    assert_eq!(engine.suppressed_touch_slots_count(), 0);
+
+    // Penna a contatto: lo slot preesistente viene marcato soppresso.
+    let pen_down = InputSample::new(
+        (50.0, 50.0),
+        Some(0.8),
+        t0 + 1_000_000,
+        DeviceKind::Stylus,
+        InputPhase::Down,
+    );
+    assert_eq!(
+        engine.evaluate_sample(&pen_down),
+        InputDisposition::AcceptDraw
+    );
+    assert_eq!(engine.suppressed_touch_slots_count(), 1);
+
+    // Move durante la penna: soppresso e resta nello stesso slot.
+    assert!(engine.should_suppress_raw_touch(false, 31, t0 + 2_000_000));
+    assert_eq!(engine.suppressed_touch_slots_count(), 1);
+
+    // Penna sollevata e cooldown scaduto.
+    let pen_up = InputSample::new(
+        (60.0, 60.0),
+        Some(0.0),
+        t0 + 3_000_000,
+        DeviceKind::Stylus,
+        InputPhase::Up,
+    );
+    engine.evaluate_sample(&pen_up);
+    let after_cooldown = t0 + 3_000_000 + 250_000_000;
+
+    // Il dito ancora a contatto resta soppresso su Move e Up.
+    assert!(
+        engine.should_suppress_raw_touch(false, 31, after_cooldown),
+        "Move dello slot preesistente deve restare soppresso dopo il cooldown"
+    );
+    assert!(
+        engine.should_suppress_raw_touch(false, 31, after_cooldown + 1_000_000),
+        "Up dello slot preesistente deve restare soppresso"
+    );
+
+    // Rilascio fisico completo: lo slot torna disponibile per un nuovo contatto.
+    engine.on_touch_release(31);
+    assert_eq!(engine.active_touch_slots_count(), 0);
+    assert_eq!(engine.suppressed_touch_slots_count(), 0);
+    assert!(
+        !engine.should_suppress_raw_touch(true, 31, after_cooldown + 2_000_000),
+        "Dopo il rilascio completo lo stesso slot deve essere riammesso"
+    );
 }

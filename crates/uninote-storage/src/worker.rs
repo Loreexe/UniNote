@@ -1,7 +1,8 @@
 use crate::backup;
 use crate::database::DocumentStore;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, Receiver, SendError, Sender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use uninote_core::Document;
@@ -17,6 +18,15 @@ pub enum SaveStatus {
     Unsaved,
     /// Errore durante l'operazione di persistenza.
     Error(String),
+}
+
+type StatusCallback = Arc<dyn Fn(SaveStatus) + Send + Sync>;
+
+fn call_status(callback: &StatusCallback, status: SaveStatus) {
+    // Un panic del callback utente non deve terminare il thread di persistenza.
+    if catch_unwind(AssertUnwindSafe(|| callback(status))).is_err() {
+        eprintln!("[UniNote StorageWorker] callback di stato andato in panic");
+    }
 }
 
 /// Richieste inviate al worker di persistenza su thread dedicato.
@@ -48,6 +58,7 @@ pub enum StorageRequest {
 pub struct StorageWorker {
     sender: Sender<StorageRequest>,
     worker_thread: Option<JoinHandle<()>>,
+    status_cb: StatusCallback,
 }
 
 impl StorageWorker {
@@ -55,30 +66,27 @@ impl StorageWorker {
     where
         F: Fn(SaveStatus) + Send + Sync + 'static,
     {
+        // Apre il database prima di avviare il thread: un errore di apertura viene
+        // restituito davvero al chiamante invece di lasciare un worker morto in silenzio.
+        let mut store = DocumentStore::open_or_create(&file_path)?;
+        let status_cb: StatusCallback = Arc::new(on_status_change);
+        let thread_cb = Arc::clone(&status_cb);
         let (tx, rx) = channel::<StorageRequest>();
-        let status_cb = Arc::new(on_status_change);
 
         let thread_handle = thread::spawn(move || {
-            let mut store = match DocumentStore::open_or_create(&file_path) {
-                Ok(s) => s,
-                Err(e) => {
-                    status_cb(SaveStatus::Error(format!(
-                        "Impossibile aprire il file: {e}"
-                    )));
-                    return;
-                }
-            };
-
             while let Ok(req) = rx.recv() {
                 match req {
                     StorageRequest::SaveRevision { doc, revision } => {
-                        status_cb(SaveStatus::Saving(revision));
+                        call_status(&thread_cb, SaveStatus::Saving(revision));
                         match store.save_document(&doc) {
                             Ok(()) => {
-                                status_cb(SaveStatus::Saved(revision));
+                                call_status(&thread_cb, SaveStatus::Saved(revision));
                             }
                             Err(e) => {
-                                status_cb(SaveStatus::Error(format!("Errore salvataggio: {e}")));
+                                call_status(
+                                    &thread_cb,
+                                    SaveStatus::Error(format!("Errore salvataggio: {e}")),
+                                );
                             }
                         }
                     }
@@ -117,21 +125,41 @@ impl StorageWorker {
         Ok(Self {
             sender: tx,
             worker_thread: Some(thread_handle),
+            status_cb,
         })
     }
 
+    fn notify_unavailable(&self) {
+        call_status(
+            &self.status_cb,
+            SaveStatus::Error("Worker di persistenza non più disponibile".to_string()),
+        );
+    }
+
     pub fn save_revision(&self, doc: Document, revision: u64) {
-        let _ = self
+        if self
             .sender
-            .send(StorageRequest::SaveRevision { doc, revision });
+            .send(StorageRequest::SaveRevision { doc, revision })
+            .is_err()
+        {
+            self.notify_unavailable();
+        }
     }
 
     pub fn export_backup(&self, target_path: PathBuf) -> Receiver<Result<(), String>> {
         let (tx, rx) = channel();
-        let _ = self.sender.send(StorageRequest::ExportBackup {
+        match self.sender.send(StorageRequest::ExportBackup {
             target_path,
             responder: tx,
-        });
+        }) {
+            Ok(()) => {}
+            Err(SendError(StorageRequest::ExportBackup { responder, .. })) => {
+                let _ =
+                    responder.send(Err("Worker di persistenza non più disponibile".to_string()));
+                self.notify_unavailable();
+            }
+            Err(_) => self.notify_unavailable(),
+        }
         rx
     }
 
@@ -142,20 +170,37 @@ impl StorageWorker {
         data: Vec<u8>,
         responder: Option<Sender<Result<(), String>>>,
     ) {
-        let _ = self.sender.send(StorageRequest::SaveAsset {
+        match self.sender.send(StorageRequest::SaveAsset {
             hash: hash.into(),
             mime_type: mime_type.into(),
             data,
             responder,
-        });
+        }) {
+            Ok(()) => {}
+            Err(SendError(StorageRequest::SaveAsset { responder, .. })) => {
+                if let Some(resp) = responder {
+                    let _ = resp.send(Err("Worker di persistenza non più disponibile".to_string()));
+                }
+                self.notify_unavailable();
+            }
+            Err(_) => self.notify_unavailable(),
+        }
     }
 
     pub fn load_asset(&self, hash: impl Into<String>) -> Receiver<Result<Option<Vec<u8>>, String>> {
         let (tx, rx) = channel();
-        let _ = self.sender.send(StorageRequest::LoadAsset {
+        match self.sender.send(StorageRequest::LoadAsset {
             hash: hash.into(),
             responder: tx,
-        });
+        }) {
+            Ok(()) => {}
+            Err(SendError(StorageRequest::LoadAsset { responder, .. })) => {
+                let _ =
+                    responder.send(Err("Worker di persistenza non più disponibile".to_string()));
+                self.notify_unavailable();
+            }
+            Err(_) => self.notify_unavailable(),
+        }
         rx
     }
 }

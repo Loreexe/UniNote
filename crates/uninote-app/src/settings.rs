@@ -43,6 +43,9 @@ pub struct UniNoteSettingsWindow {
     window: PreferencesWindow,
     settings: Rc<RefCell<FullAppSettingsModel>>,
     on_changed: SettingsChangedCallback,
+    /// Mantiene vivo lo stato condiviso finché la finestra esiste, evitando cicli
+    /// Rc tra switch e stato tramite l'uso di riferimenti deboli nelle closure.
+    _advanced: AdvancedState,
 }
 
 impl Default for UniNoteSettingsWindow {
@@ -70,6 +73,27 @@ struct AdvancedState {
     hooks: Rc<RefCell<Vec<AdvancedVisibilityHook>>>,
 }
 
+/// Riferimento debole allo stato avanzato condiviso, usato dalle closure dei widget
+/// per non creare cicli `Rc` con gli switch registrati.
+#[derive(Clone)]
+struct WeakAdvancedState {
+    enabled: std::rc::Weak<Cell<bool>>,
+    syncing: std::rc::Weak<Cell<bool>>,
+    switches: std::rc::Weak<RefCell<Vec<SwitchRow>>>,
+    hooks: std::rc::Weak<RefCell<Vec<AdvancedVisibilityHook>>>,
+}
+
+impl WeakAdvancedState {
+    fn upgrade(&self) -> Option<AdvancedState> {
+        Some(AdvancedState {
+            enabled: self.enabled.upgrade()?,
+            syncing: self.syncing.upgrade()?,
+            switches: self.switches.upgrade()?,
+            hooks: self.hooks.upgrade()?,
+        })
+    }
+}
+
 impl AdvancedState {
     /// Crea lo stato inizializzandolo dal valore persistito nel modello.
     fn new(initial: bool) -> Self {
@@ -89,6 +113,16 @@ impl AdvancedState {
     /// Restituisce `true` se lo stato è in fase di propagazione (per evitare cicli).
     fn is_syncing(&self) -> bool {
         self.syncing.get()
+    }
+
+    /// Crea un riferimento debole allo stato condiviso.
+    fn downgrade(&self) -> WeakAdvancedState {
+        WeakAdvancedState {
+            enabled: Rc::downgrade(&self.enabled),
+            syncing: Rc::downgrade(&self.syncing),
+            switches: Rc::downgrade(&self.switches),
+            hooks: Rc::downgrade(&self.hooks),
+        }
     }
 
     /// Registra uno switch "Opzioni Avanzate" da tenere allineato allo stato.
@@ -186,10 +220,13 @@ fn build_advanced_switch(
         .can_focus(false)
         .build();
 
-    let adv_state = advanced.clone();
+    let adv_state = advanced.downgrade();
     let s_adv = settings.clone();
     let cb_adv = on_changed.clone();
     row.connect_active_notify(move |switch_row| {
+        let Some(adv_state) = adv_state.upgrade() else {
+            return;
+        };
         if adv_state.is_syncing() {
             return;
         }
@@ -241,12 +278,16 @@ impl UniNoteSettingsWindow {
             window.add_css_class("light-theme");
         }
 
-        let win_theme_sync = window.clone();
+        // Riferimento debole: il segnale appartiene al singleton globale StyleManager
+        // e non deve mantenere viva la finestra dopo la chiusura.
+        let win_theme_sync = window.downgrade();
         libadwaita::StyleManager::default().connect_dark_notify(move |sm| {
-            if sm.is_dark() {
-                win_theme_sync.remove_css_class("light-theme");
-            } else {
-                win_theme_sync.add_css_class("light-theme");
+            if let Some(window) = win_theme_sync.upgrade() {
+                if sm.is_dark() {
+                    window.remove_css_class("light-theme");
+                } else {
+                    window.add_css_class("light-theme");
+                }
             }
         });
 
@@ -254,6 +295,7 @@ impl UniNoteSettingsWindow {
             window,
             settings,
             on_changed,
+            _advanced: advanced,
         }
     }
 
@@ -308,7 +350,7 @@ impl UniNoteSettingsWindow {
         // Sincronizzazione bidirezionale tra preset base e curva tecnica
         let sync_guard = Rc::new(Cell::new(false));
 
-        let curve_row = row_curve.clone();
+        let curve_row = row_curve.downgrade();
         let s_sens = settings.clone();
         let cb_sens = on_changed.clone();
         let guard_sens = sync_guard.clone();
@@ -320,7 +362,9 @@ impl UniNoteSettingsWindow {
 
             let sensitivity = StylusSensitivity::from_index(combo.selected());
             s_sens.borrow_mut().set_stylus_sensitivity(sensitivity);
-            curve_row.set_selected(curve_index(sensitivity.curve()));
+            if let Some(curve_row) = curve_row.upgrade() {
+                curve_row.set_selected(curve_index(sensitivity.curve()));
+            }
 
             let _ = s_sens.borrow().save();
             if let Some(ref cb) = *cb_sens.borrow() {
@@ -330,7 +374,7 @@ impl UniNoteSettingsWindow {
             guard_sens.set(false);
         });
 
-        let sens_row = row_sensitivity.clone();
+        let sens_row = row_sensitivity.downgrade();
         let s_curve = settings.clone();
         let cb_curve = on_changed.clone();
         let guard_curve = sync_guard.clone();
@@ -342,7 +386,9 @@ impl UniNoteSettingsWindow {
 
             let curve = curve_from_index(combo.selected());
             s_curve.borrow_mut().set_pressure_curve(curve);
-            sens_row.set_selected(StylusSensitivity::from_curve(curve).index());
+            if let Some(sens_row) = sens_row.upgrade() {
+                sens_row.set_selected(StylusSensitivity::from_curve(curve).index());
+            }
 
             let _ = s_curve.borrow().save();
             if let Some(ref cb) = *cb_curve.borrow() {
@@ -471,7 +517,7 @@ impl UniNoteSettingsWindow {
         let p_bar_down = progress_live.clone();
         let s_sens_down = settings.clone();
         let live_p_down = live_pressure.clone();
-        let live_area_down = live_area.clone();
+        let live_area_down = live_area.downgrade();
         stylus_ctrl.connect_down(move |gesture, _x, _y| {
             let raw_p = gesture
                 .axis(gdk::AxisUse::Pressure)
@@ -482,13 +528,15 @@ impl UniNoteSettingsWindow {
             p_bar_down.set_fraction(calibrated);
             p_bar_down.set_text(Some(&format!("{:.3}", calibrated)));
             live_p_down.set(calibrated);
-            live_area_down.queue_draw();
+            if let Some(area) = live_area_down.upgrade() {
+                area.queue_draw();
+            }
         });
 
         let p_bar_motion = progress_live.clone();
         let s_sens_motion = settings.clone();
         let live_p_motion = live_pressure.clone();
-        let live_area_motion = live_area.clone();
+        let live_area_motion = live_area.downgrade();
         stylus_ctrl.connect_motion(move |gesture, _x, _y| {
             let raw_p = gesture
                 .axis(gdk::AxisUse::Pressure)
@@ -499,17 +547,21 @@ impl UniNoteSettingsWindow {
             p_bar_motion.set_fraction(calibrated);
             p_bar_motion.set_text(Some(&format!("{:.3}", calibrated)));
             live_p_motion.set(calibrated);
-            live_area_motion.queue_draw();
+            if let Some(area) = live_area_motion.upgrade() {
+                area.queue_draw();
+            }
         });
 
         let p_bar_up = progress_live.clone();
         let live_p_up = live_pressure.clone();
-        let live_area_up = live_area.clone();
+        let live_area_up = live_area.downgrade();
         stylus_ctrl.connect_up(move |_gesture, _x, _y| {
             p_bar_up.set_fraction(0.0);
             p_bar_up.set_text(Some("0.000"));
             live_p_up.set(0.0);
-            live_area_up.queue_draw();
+            if let Some(area) = live_area_up.upgrade() {
+                area.queue_draw();
+            }
         });
 
         live_area.add_controller(stylus_ctrl);
@@ -949,10 +1001,16 @@ impl UniNoteSettingsWindow {
             .build();
 
         let update_pill_classes = {
-            let b_sys = btn_system.clone();
-            let b_light = btn_light.clone();
-            let b_dark = btn_dark.clone();
+            // Riferimenti deboli per evitare il ciclo pulsante -> closure -> pulsante.
+            let b_sys = btn_system.downgrade();
+            let b_light = btn_light.downgrade();
+            let b_dark = btn_dark.downgrade();
             move |mode: ThemeMode| {
+                let (Some(b_sys), Some(b_light), Some(b_dark)) =
+                    (b_sys.upgrade(), b_light.upgrade(), b_dark.upgrade())
+                else {
+                    return;
+                };
                 b_sys.remove_css_class("active");
                 b_light.remove_css_class("active");
                 b_dark.remove_css_class("active");
@@ -1246,9 +1304,11 @@ impl UniNoteSettingsWindow {
             };
             s_em.borrow_mut().eraser_mode = mode;
             let _ = s_em.borrow().save();
-            let mut prefs = crate::preferences::AppPreferences::load();
-            prefs.eraser_mode = mode;
-            let _ = prefs.save();
+            // Aggiorna solo se preferences.json è valido (o assente): un file corrotto
+            // non deve essere sovrascritto con i default.
+            let _ = crate::preferences::AppPreferences::update(|prefs| {
+                prefs.eraser_mode = mode;
+            });
             if let Some(ref cb) = *cb_em.borrow() {
                 cb(&s_em.borrow());
             }
@@ -1275,9 +1335,9 @@ impl UniNoteSettingsWindow {
             let val = scale.value();
             s_er.borrow_mut().eraser_radius = val;
             let _ = s_er.borrow().save();
-            let mut prefs = crate::preferences::AppPreferences::load();
-            prefs.eraser_radius = val;
-            let _ = prefs.save();
+            let _ = crate::preferences::AppPreferences::update(|prefs| {
+                prefs.eraser_radius = val;
+            });
             if let Some(ref cb) = *cb_er.borrow() {
                 cb(&s_er.borrow());
             }
@@ -1311,9 +1371,9 @@ impl UniNoteSettingsWindow {
             let val = scale.value();
             s_lw.borrow_mut().laser_width = val;
             let _ = s_lw.borrow().save();
-            let mut prefs = crate::preferences::AppPreferences::load();
-            prefs.laser_width = val;
-            let _ = prefs.save();
+            let _ = crate::preferences::AppPreferences::update(|prefs| {
+                prefs.laser_width = val;
+            });
             if let Some(ref cb) = *cb_lw.borrow() {
                 cb(&s_lw.borrow());
             }
@@ -1344,11 +1404,12 @@ impl UniNoteSettingsWindow {
         let s_colors = settings.clone();
         let cb_colors = on_changed.clone();
         btn_reset_colors.connect_clicked(move |_| {
-            // Ripristina genuinamente i 5 slot di default in AppPreferences e persiste su preferences.json
-            let mut prefs = crate::preferences::AppPreferences::load();
-            prefs.slots = crate::preferences::AppPreferences::default().slots;
-            prefs.active_slot_index = 0;
-            let _ = prefs.save();
+            // Ripristina i 5 slot di default in AppPreferences solo se preferences.json
+            // è valido o assente, evitando di sovrascrivere un file corrotto.
+            let _ = crate::preferences::AppPreferences::update(|prefs| {
+                prefs.slots = crate::preferences::AppPreferences::default().slots;
+                prefs.active_slot_index = 0;
+            });
 
             // Salva contestualmente le impostazioni generali e notifica i callback
             let _ = s_colors.borrow().save();

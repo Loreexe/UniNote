@@ -108,6 +108,78 @@ fn test_corrupted_file_error_and_fallback() {
 }
 
 #[test]
+fn test_update_at_path_does_not_overwrite_corrupted_file() {
+    let temp_dir = make_temp_dir("update_corrupt");
+    let file_path = temp_dir.join("preferences.json");
+    let corrupt = "{ broken json !!!";
+    fs::write(&file_path, corrupt).expect("write broken");
+
+    let result = AppPreferences::update_at_path(&file_path, |prefs| {
+        prefs.eraser_mode = preferences::EraserMode::Segment;
+        prefs.eraser_radius = 30.0;
+    });
+    assert!(result.is_err(), "update su file corrotto deve fallire");
+    assert_eq!(
+        fs::read_to_string(&file_path).unwrap(),
+        corrupt,
+        "Il file corrotto non deve essere sovrascritto con i default"
+    );
+
+    let _ = fs::remove_dir_all(temp_dir);
+}
+
+#[test]
+fn test_update_at_path_preserves_existing_preferences() {
+    let temp_dir = make_temp_dir("update_valid");
+    let file_path = temp_dir.join("preferences.json");
+
+    let mut custom = AppPreferences {
+        dock_y: 312.5,
+        stroke_width: 4.0,
+        active_slot_index: 1,
+        ..Default::default()
+    };
+    custom.slots = vec![
+        PenSlotConfig::new("#112233", (0.1, 0.2, 0.3, 1.0), "Custom A"),
+        PenSlotConfig::new("#445566", (0.4, 0.5, 0.6, 1.0), "Custom B"),
+    ];
+    custom.save_to_path(&file_path).unwrap();
+
+    AppPreferences::update_at_path(&file_path, |prefs| {
+        prefs.eraser_radius = 30.0;
+    })
+    .expect("update su file valido");
+
+    let loaded = AppPreferences::load_from_path(&file_path).unwrap();
+    assert_eq!(loaded.eraser_radius, 30.0);
+    assert_eq!(loaded.dock_y, 312.5);
+    assert_eq!(loaded.stroke_width, 4.0);
+    assert_eq!(loaded.active_slot_index, 1);
+    assert_eq!(loaded.slots, custom.slots);
+
+    let _ = fs::remove_dir_all(temp_dir);
+}
+
+#[test]
+fn test_update_at_path_creates_missing_file_from_defaults() {
+    let temp_dir = make_temp_dir("update_missing");
+    let file_path = temp_dir.join("new_preferences.json");
+    assert!(!file_path.exists());
+
+    AppPreferences::update_at_path(&file_path, |prefs| {
+        prefs.laser_width = 9.0;
+    })
+    .expect("update su file mancante deve crearlo");
+
+    let loaded = AppPreferences::load_from_path(&file_path).unwrap();
+    assert_eq!(loaded.laser_width, 9.0);
+    assert_eq!(loaded.dock_y, AppPreferences::default().dock_y);
+    assert_eq!(loaded.slots.len(), 5);
+
+    let _ = fs::remove_dir_all(temp_dir);
+}
+
+#[test]
 fn test_sanitization_on_empty_slots_and_out_of_bounds_index() {
     let temp_dir = make_temp_dir("sanitize");
     let file_path = temp_dir.join("sanitize.json");

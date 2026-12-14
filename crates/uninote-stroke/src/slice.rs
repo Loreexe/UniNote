@@ -612,6 +612,33 @@ pub fn reconstruct_sub_stroke(
     Some(sub_stroke)
 }
 
+/// Converte una polilinea in segmenti cubici rettilinei equivalenti ai singoli lati.
+///
+/// Usato per `PipelineMode::Baseline`, la cui geometria renderizzata è la polilinea dei punti
+/// e non la spline Catmull-Rom.
+fn polyline_to_bezier(points: &[StrokePoint]) -> Vec<CubicBezierSegment> {
+    if points.len() < 2 {
+        return Vec::new();
+    }
+
+    let mut segments = Vec::with_capacity(points.len() - 1);
+    for w in points.windows(2) {
+        let p0 = (w[0].x, w[0].y);
+        let p1 = (w[1].x, w[1].y);
+        let dx = p1.0 - p0.0;
+        let dy = p1.1 - p0.1;
+        segments.push(CubicBezierSegment {
+            p0,
+            cp1: (p0.0 + dx / 3.0, p0.1 + dy / 3.0),
+            cp2: (p0.0 + 2.0 * dx / 3.0, p0.1 + 2.0 * dy / 3.0),
+            p1,
+            width0: w[0].width,
+            width1: w[1].width,
+        });
+    }
+    segments
+}
+
 /// Esegue il taglio geometrico analitico del tratto vettoriale con un cerchio gomma.
 ///
 /// Restituisce:
@@ -659,8 +686,12 @@ pub fn slice_stroke_with_circle(stroke: &Stroke, center: (f64, f64), radius: f64
         }
     }
 
-    // Recupero segmenti Bézier (dalla cache a zero allocazioni se allineata ai punti e finita, o ricalcolati)
-    let segments = if !stroke.cached_bezier.is_empty()
+    // Recupero segmenti geometrici:
+    // - Baseline usa la polilinea renderizzata (segmenti rettilinei, mai Catmull-Rom);
+    // - le altre modalità usano la cache Bézier se allineata e finita, altrimenti ricalcolano.
+    let segments = if stroke.mode == PipelineMode::Baseline {
+        polyline_to_bezier(&stroke.points)
+    } else if !stroke.cached_bezier.is_empty()
         && stroke.cached_bezier.len() == stroke.points.len().saturating_sub(1)
         && stroke.cached_bezier.iter().all(|s| s.is_finite())
     {

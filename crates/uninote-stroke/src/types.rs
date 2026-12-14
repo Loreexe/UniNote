@@ -1,6 +1,35 @@
 use crate::geometry::CubicBezierSegment;
 use serde::{Deserialize, Serialize};
 
+/// Confronta due rettangoli con tolleranza relativa, richiedendo valori finiti in entrambi.
+fn rect_matches(a: Rect, b: Rect) -> bool {
+    let finite = a.min_x.is_finite()
+        && a.min_y.is_finite()
+        && a.max_x.is_finite()
+        && a.max_y.is_finite()
+        && b.min_x.is_finite()
+        && b.min_y.is_finite()
+        && b.max_x.is_finite()
+        && b.max_y.is_finite();
+    if !finite {
+        return false;
+    }
+    let scale = 1.0_f64
+        .max(a.min_x.abs())
+        .max(a.min_y.abs())
+        .max(a.max_x.abs())
+        .max(a.max_y.abs())
+        .max(b.min_x.abs())
+        .max(b.min_y.abs())
+        .max(b.max_x.abs())
+        .max(b.max_y.abs());
+    let tol = 1e-9 * scale;
+    (a.min_x - b.min_x).abs() <= tol
+        && (a.min_y - b.min_y).abs() <= tol
+        && (a.max_x - b.max_x).abs() <= tol
+        && (a.max_y - b.max_y).abs() <= tol
+}
+
 /// Identifica la tipologia di dispositivo che ha generato il campione di input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DeviceKind {
@@ -298,21 +327,58 @@ impl Stroke {
         };
     }
 
-    /// Garantisce la presenza e la coerenza dei dati in cache ricalcolandoli se assenti o disallineati.
-    pub fn ensure_cache(&mut self) {
-        let is_spline = matches!(
+    /// Verifica che i segmenti Bézier in cache siano coerenti con i punti, la modalità e lo stato dot.
+    fn cached_bezier_is_valid(&self) -> bool {
+        let expects_bezier = matches!(
             self.mode,
             PipelineMode::CatmullRomSpline | PipelineMode::OneEuroFiltered
-        );
-        let bezier_invalid = is_spline
-            && !self.is_dot
-            && self.points.len() >= 2
-            && (self.cached_bezier.is_empty()
-                || self.cached_bezier.len() != self.points.len().saturating_sub(1)
-                || self.cached_bezier.iter().any(|s| !s.is_finite()));
+        ) && !self.is_dot
+            && self.points.len() >= 2;
 
-        if self.cached_bbox.is_none() || bezier_invalid {
-            self.recompute_cache();
+        if !expects_bezier {
+            return self.cached_bezier.is_empty();
+        }
+        if self.cached_bezier.len() != self.points.len() - 1 {
+            return false;
+        }
+        self.cached_bezier.iter().enumerate().all(|(i, seg)| {
+            let p0 = &self.points[i];
+            let p1 = &self.points[i + 1];
+            seg.is_finite()
+                && seg.p0.0 == p0.x
+                && seg.p0.1 == p0.y
+                && seg.p1.0 == p1.x
+                && seg.p1.1 == p1.y
+                && seg.width0 == p0.width
+                && seg.width1 == p1.width
+        })
+    }
+
+    /// Garantisce la presenza e la coerenza dei dati in cache ricalcolandoli se assenti o disallineati.
+    /// Rileva anche mutazioni dirette di punti, modalità, `is_dot` e valori non finiti in cache (SC-03).
+    pub fn ensure_cache(&mut self) {
+        let expected_bbox = self.compute_bounding_box();
+        let bbox_invalid = match (self.cached_bbox, expected_bbox) {
+            (None, None) => false,
+            (Some(cached), Some(expected)) => !rect_matches(cached, expected),
+            _ => true,
+        };
+        if bbox_invalid {
+            self.cached_bbox = expected_bbox;
+        }
+
+        if !self.cached_bezier_is_valid() {
+            let expects_bezier = matches!(
+                self.mode,
+                PipelineMode::CatmullRomSpline | PipelineMode::OneEuroFiltered
+            ) && !self.is_dot
+                && self.points.len() >= 2;
+            if expects_bezier {
+                self.cached_bezier = crate::geometry::catmull_rom_to_bezier(&self.points);
+            } else {
+                // Modalità Baseline, dot o meno di 2 punti: nessun segmento esposto.
+                self.cached_bezier.clear();
+            }
         }
     }
 
@@ -333,14 +399,20 @@ impl Stroke {
         Some(r)
     }
 
-    /// Restituisce il bounding box precalcolato O(1). Se assente, esegue il fallback on-demand.
+    /// Restituisce il bounding box precalcolato O(1). Se assente o non finito, esegue il fallback on-demand.
     #[inline]
     pub fn bounding_box(&self) -> Option<Rect> {
         if let Some(bbox) = self.cached_bbox {
-            Some(bbox)
-        } else {
-            self.compute_bounding_box()
+            if bbox.min_x.is_finite()
+                && bbox.min_y.is_finite()
+                && bbox.max_x.is_finite()
+                && bbox.max_y.is_finite()
+            {
+                return Some(bbox);
+            }
+            return self.compute_bounding_box();
         }
+        self.compute_bounding_box()
     }
 
     /// Restituisce il riferimento ai segmenti di Bézier memorizzati nella cache.
@@ -480,12 +552,15 @@ impl Stroke {
         }
     }
 
-    /// Scala tutti i punti, campioni grezzi, spessori e segmenti di Bézier rispetto a un punto di origine.
+    /// Scala tutti i punti e i campioni grezzi rispetto a un punto di origine, aggiornando
+    /// gli spessori con un fattore invertibile e ricostruendo la cache Bézier canonica.
     pub fn scale(&mut self, sx: f64, sy: f64, origin_x: f64, origin_y: f64) {
         if !sx.is_finite() || !sy.is_finite() || !origin_x.is_finite() || !origin_y.is_finite() {
             return;
         }
-        let sw = ((sx * sx + sy * sy) / 2.0).sqrt();
+        // Media geometrica dei moduli: invertibile anche per scale anisotrope (SC-04)
+        // e stabile per riflessioni (segno assoluto). Con un fattore nullo lo spessore si annulla.
+        let sw = (sx * sy).abs().sqrt();
         self.style.base_width *= sw;
 
         for p in &mut self.points {
@@ -497,10 +572,9 @@ impl Stroke {
             s.position.0 = origin_x + (s.position.0 - origin_x) * sx;
             s.position.1 = origin_y + (s.position.1 - origin_y) * sy;
         }
-        for seg in &mut self.cached_bezier {
-            seg.scale(sx, sy, origin_x, origin_y);
-        }
-        self.cached_bbox = self.compute_bounding_box();
+        // Il clamp overshoot di Catmull-Rom non è equivariante per scale anisotrope:
+        // ricalcoliamo la cache canonica dai punti trasformati così cache e geometria coincidono.
+        self.recompute_cache();
     }
 
     /// Ruota tutti i punti, campioni grezzi e segmenti di Bézier di un angolo (in radianti) attorno a un centro.

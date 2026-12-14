@@ -76,7 +76,8 @@ impl CubicBezierSegment {
     }
 
     /// Scala il segmento di Bézier rispetto a un'origine (origin_x, origin_y) con fattori (sx, sy).
-    /// Lo spessore del tratto viene scalato isotropicamente con la media quadratica dei fattori.
+    /// Lo spessore del tratto viene scalato isotropicamente con la media geometrica dei moduli
+    /// dei fattori (invertibile anche per scale anisotrope).
     #[inline]
     pub fn scale(&mut self, sx: f64, sy: f64, origin_x: f64, origin_y: f64) {
         let scale_pt = |p: (f64, f64)| {
@@ -90,7 +91,7 @@ impl CubicBezierSegment {
         self.cp2 = scale_pt(self.cp2);
         self.p1 = scale_pt(self.p1);
 
-        let sw = ((sx * sx + sy * sy) / 2.0).sqrt();
+        let sw = (sx * sy).abs().sqrt();
         self.width0 *= sw;
         self.width1 *= sw;
     }

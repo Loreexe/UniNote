@@ -563,8 +563,20 @@ fn create_stroke_from_points(
     new_stroke
 }
 
+/// Costruisce i 5 punti chiusi del rettangolo allineato agli assi (AABB).
+fn synthesize_aabb_rectangle(min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Vec<Point2D> {
+    vec![
+        Point2D::new(min_x, min_y),
+        Point2D::new(max_x, min_y),
+        Point2D::new(max_x, max_y),
+        Point2D::new(min_x, max_y),
+        Point2D::new(min_x, min_y),
+    ]
+}
+
 /// Sintetizza un rettangolo matematicamente perfetto al 100% (4 angoli a 90° esatti, lati opposti paralleli e identici).
-/// Se quasi allineato agli assi, snappa all'AABB ortogonale; se ruotato, sintetizza un OBB perfetto.
+/// L'OBB preserva orientamento e lunghezze reali dei lati; lo snap all'AABB viene applicato solo se
+/// l'allineamento agli assi è reale e l'AABB non deforma il rettangolo (errore di area/vertici contenuto).
 fn synthesize_perfect_rectangle(
     verts: &[Point2D],
     min_x: f64,
@@ -573,14 +585,8 @@ fn synthesize_perfect_rectangle(
     max_y: f64,
     is_axis_aligned: bool,
 ) -> Vec<Point2D> {
-    if is_axis_aligned || verts.len() < 4 {
-        return vec![
-            Point2D::new(min_x, min_y),
-            Point2D::new(max_x, min_y),
-            Point2D::new(max_x, max_y),
-            Point2D::new(min_x, max_y),
-            Point2D::new(min_x, min_y),
-        ];
+    if verts.len() < 4 {
+        return synthesize_aabb_rectangle(min_x, min_y, max_x, max_y);
     }
 
     // Centroide dei 4 vertici
@@ -599,13 +605,7 @@ fn synthesize_perfect_rectangle(
     let len_v = (v1x * v1x + v1y * v1y).sqrt();
 
     if len_u < 1e-4 || len_v < 1e-4 {
-        return vec![
-            Point2D::new(min_x, min_y),
-            Point2D::new(max_x, min_y),
-            Point2D::new(max_x, max_y),
-            Point2D::new(min_x, max_y),
-            Point2D::new(min_x, min_y),
-        ];
+        return synthesize_aabb_rectangle(min_x, min_y, max_x, max_y);
     }
 
     // Direzione unitaria per u
@@ -642,6 +642,38 @@ fn synthesize_perfect_rectangle(
         center.x - half_w * ux + half_h * vx,
         center.y - half_w * uy + half_h * vy,
     );
+
+    // Snap all'AABB solo se il rettangolo è davvero assi-allineato e l'AABB non deforma
+    // forma/area: un rettangolo lungo ruotato di pochi gradi ha un AABB molto più alto.
+    if is_axis_aligned {
+        let aabb_corners = [
+            Point2D::new(min_x, min_y),
+            Point2D::new(max_x, min_y),
+            Point2D::new(max_x, max_y),
+            Point2D::new(min_x, max_y),
+        ];
+        let obb_corners = [p0, p1, p2, p3];
+        let max_corner_err = obb_corners
+            .iter()
+            .map(|q| {
+                aabb_corners
+                    .iter()
+                    .map(|a| q.dist(*a))
+                    .fold(f64::MAX, f64::min)
+            })
+            .fold(0.0_f64, f64::max);
+        let area_aabb = (max_x - min_x).abs() * (max_y - min_y).abs();
+        let area_obb = (len_u / 2.0) * (len_v / 2.0);
+        let area_rel_err = if area_obb > 1e-6 {
+            (area_aabb - area_obb).abs() / area_obb
+        } else {
+            f64::MAX
+        };
+
+        if max_corner_err <= 1.5 && area_rel_err <= 0.02 {
+            return synthesize_aabb_rectangle(min_x, min_y, max_x, max_y);
+        }
+    }
 
     vec![p0, p1, p2, p3, p0]
 }

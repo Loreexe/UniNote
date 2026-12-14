@@ -12,11 +12,15 @@
 //! rendering su display reale, IME/dead keys, timer GLib in un loop principale vivo.
 
 use gtk4::cairo::{Context, Format, ImageSurface};
+use gtk4::pango;
 use uninote_app::inline_text_editor::{
     InlineTextEditor, A4_MARGIN_PT, A4_USABLE_WIDTH_PT, CARET_BLINK_INTERVAL_MS,
     CARET_THICKNESS_PT, DEFAULT_TEXT_BOX_WIDTH_PT, MIN_TEXT_BOX_WIDTH_PT, TEXT_ITEM_PADDING_PT,
 };
-use uninote_app::markdown_renderer::{draw_text_item, measure_text_item_height};
+use uninote_app::markdown_renderer::{
+    draw_text_item, measure_plain_text_height, measure_text_item_height,
+    plain_edit_preview_content, text_item_content_width,
+};
 use uninote_app::selection::{compute_text_reflow_bbox, handle_resizes_text_width, HandleId};
 use uninote_core::command::{CommandHistory, DocCommand};
 use uninote_core::coordinates::Viewport;
@@ -353,7 +357,11 @@ fn build_display_item_reflects_buffer_and_reflowed_height() {
         "Riga uno con testo sufficientemente lungo per andare a capo certamente.\nRiga due.",
     );
     let display = editor.build_display_item();
-    assert_eq!(display.raw_text, editor.buffer);
+    assert_eq!(
+        plain_edit_preview_content(&display.raw_text),
+        Some(editor.buffer.as_str()),
+        "l'anteprima di editing deve portare il buffer grezzo in modalità testo semplice"
+    );
     assert_eq!(display.layer, TextLayer::Underlay);
     assert!(approx(
         display.bbox.max_y - display.bbox.min_y,
@@ -613,4 +621,149 @@ fn a4_page_height_and_flow_cover_the_full_sheet() {
         usable_bottom - usable_top,
         A4_HEIGHT_PT - 2.0 * A4_MARGIN_PT
     ));
+}
+
+// ============================================================================
+// 7. Coerenza layout editor / rendering live (F01, F02)
+// ============================================================================
+
+#[test]
+fn editing_preview_is_plain_for_markdown_math_and_underlay_bare_formula() {
+    let cases = [
+        (TextLayer::Normal, "**grassetto**"),
+        (TextLayer::Normal, "$x^2$"),
+        (TextLayer::Normal, "# titolo"),
+        (TextLayer::Underlay, r"\frac{1}{2}"),
+    ];
+
+    let surface = ImageSurface::create(Format::ARgb32, 320, 160).expect("superficie Cairo");
+    let cr = Context::new(&surface).expect("contesto Cairo");
+
+    for (layer, text) in cases {
+        let page_id = Uuid::new_v4();
+        let mut editor = if layer == TextLayer::Underlay {
+            InlineTextEditor::activate_underlay(0, page_id)
+        } else {
+            InlineTextEditor::activate_text_box(0, page_id, (80.0, 80.0))
+        };
+        editor.insert_str(text);
+
+        let display = editor.build_display_item();
+        assert_eq!(
+            plain_edit_preview_content(&display.raw_text),
+            Some(text),
+            "durante l'editing il preview deve mostrare il testo grezzo"
+        );
+        assert_eq!(display.layer, layer);
+        draw_text_item(&cr, &display, false);
+        assert!(cr.status().is_ok(), "disegno preview senza errori Cairo");
+
+        // Il caret segue il layout grezzo del buffer, non i token interpretati.
+        editor.move_home();
+        let start = editor.caret_rect();
+        editor.move_right();
+        editor.move_right();
+        let after_markers = editor.caret_rect();
+        assert!(after_markers.min_x >= start.min_x);
+        assert!(after_markers.min_y >= start.min_y);
+
+        // Clic nel punto del carattere `target` (centro tra glifo e successivo).
+        let target = 2usize.min(editor.buffer.len().saturating_sub(1));
+        let layout = editor.create_layout();
+        let scale = pango::SCALE as f64;
+        let pos_a = layout.index_to_pos(target as i32);
+        let pos_b = layout.index_to_pos((target + 1) as i32);
+        let center_x = (pos_a.x() as f64 + pos_b.x() as f64) * 0.5 / scale;
+        let center_y = pos_a.y() as f64 / scale + (pos_a.height() as f64 / scale) * 0.5;
+        editor.set_caret_from_doc_point((
+            editor.anchor_doc_x + TEXT_ITEM_PADDING_PT + center_x,
+            editor.anchor_doc_y + TEXT_ITEM_PADDING_PT + center_y,
+        ));
+        assert!(editor.cursor_byte_idx <= editor.buffer.len());
+        assert!(editor.buffer.is_char_boundary(editor.cursor_byte_idx));
+
+        // Il caret in fondo resta dentro il bbox calcolato dal reflow.
+        editor.move_end();
+        let caret = editor.caret_rect();
+        let bbox = editor.current_bbox();
+        assert!(caret.min_x >= bbox.min_x - 1.0);
+        assert!(caret.max_x <= bbox.max_x + 1.0);
+        assert!(caret.max_y <= bbox.max_y + 1.0);
+        assert!(approx(
+            bbox.height(),
+            measure_plain_text_height(&editor.buffer, editor.font_size, editor.width)
+        ));
+
+        // Il commit salva il testo reale, senza marcatore di anteprima.
+        match editor.commit_command(77).expect("comando atteso") {
+            DocCommand::AddText { item, .. } => {
+                let saved = item.as_text().expect("item testo");
+                assert_eq!(saved.raw_text, text);
+            }
+            other => panic!("atteso AddText, ottenuto {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn editor_layout_width_matches_renderer_padding_across_critical_widths() {
+    let mut editor = InlineTextEditor::activate_text_box(0, Uuid::new_v4(), (50.0, 50.0));
+    editor.insert_str(
+        "Testo abbastanza lungo da andare a capo piu volte anche con larghezze critiche.",
+    );
+    let surface = ImageSurface::create(Format::ARgb32, 1, 1).expect("superficie Cairo");
+    let cr = Context::new(&surface).expect("contesto Cairo");
+
+    let mut saw_padding_difference = false;
+    for width in [
+        60.0,
+        61.0,
+        80.0,
+        100.0,
+        123.0,
+        160.0,
+        200.0,
+        300.0,
+        A4_USABLE_WIDTH_PT,
+    ] {
+        editor.width = width;
+
+        let expected_w = text_item_content_width(width);
+        let scale = pango::SCALE as f64;
+        let make_layout = |layout_w: f64| {
+            let layout = pangocairo::functions::create_layout(&cr);
+            let mut desc = pango::FontDescription::new();
+            desc.set_family("sans-serif");
+            desc.set_size((editor.font_size * scale).round() as i32);
+            layout.set_font_description(Some(&desc));
+            layout.set_text(&editor.buffer);
+            layout.set_width((layout_w * scale).round() as i32);
+            layout.set_wrap(pango::WrapMode::WordChar);
+            layout
+        };
+
+        let editor_layout = editor.create_layout();
+        let render_layout = make_layout(expected_w);
+        let buggy_layout = make_layout(width - TEXT_ITEM_PADDING_PT);
+        assert_eq!(
+            editor_layout.line_count(),
+            render_layout.line_count(),
+            "line_count editor e renderer devono coincidere (width={width})"
+        );
+        if buggy_layout.line_count() != render_layout.line_count() {
+            saw_padding_difference = true;
+        }
+
+        editor.move_end();
+        let caret = editor.caret_rect();
+        let bbox = editor.current_bbox();
+        assert!(
+            caret.max_y <= bbox.max_y + 1.0,
+            "caret dentro il bbox per width={width}: caret={caret:?}, bbox={bbox:?}"
+        );
+    }
+    assert!(
+        saw_padding_difference,
+        "il test deve coprire almeno una larghezza critica in cui il vecchio width-8 differiva"
+    );
 }

@@ -10,6 +10,38 @@ use gtk4::pango;
 use std::borrow::Cow;
 use uninote_core::model::{TextItem, TextLayer};
 
+/// Padding interno orizzontale e verticale del riquadro testo in punti.
+///
+/// È la costante condivisa da editing inline, misura del reflow e rendering:
+/// il testo utile è sempre `larghezza - 2 * TEXT_ITEM_PADDING_PT` (minimo 20 pt).
+pub const TEXT_ITEM_PADDING_PT: f64 = 8.0;
+
+/// Larghezza utile per il testo al netto dei padding sinistro e destro.
+pub fn text_item_content_width(width: f64) -> f64 {
+    (width - 2.0 * TEXT_ITEM_PADDING_PT).max(20.0)
+}
+
+/// Prefisso riservato che marca un `TextItem` temporaneo come anteprima di
+/// editing in testo semplice (buffer grezzo, senza interpretazione Markdown/LaTeX).
+///
+/// Il marcatore vive solo nel `TextItem` temporaneo di `build_display_item` e non
+/// viene mai persistito: gli item committati contengono il testo reale.
+pub const PLAIN_EDIT_PREVIEW_MARKER: &str = "\u{E000}UNINOTE_EDIT_PREVIEW\u{E001}";
+
+/// Codifica il buffer grezzo per l'anteprima di editing in testo semplice.
+pub fn plain_edit_preview_text(raw_text: &str) -> String {
+    let mut out = String::with_capacity(PLAIN_EDIT_PREVIEW_MARKER.len() + raw_text.len());
+    out.push_str(PLAIN_EDIT_PREVIEW_MARKER);
+    out.push_str(raw_text);
+    out
+}
+
+/// Restituisce il contenuto grezzo se il testo porta il marcatore di anteprima
+/// di editing in testo semplice.
+pub fn plain_edit_preview_content(raw_text: &str) -> Option<&str> {
+    raw_text.strip_prefix(PLAIN_EDIT_PREVIEW_MARKER)
+}
+
 /// Frammento inline all'interno di un blocco tipografico (paragrafo, titolo o elenco).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InlineSpan {
@@ -80,45 +112,238 @@ pub fn escape_pango(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// Nodo interno del parser inline Markdown (testo, codice, enfasi annidata).
+#[derive(Debug, Clone)]
+enum MarkdownNode {
+    Text(String),
+    Code(String),
+    Styled {
+        tag: &'static str,
+        children: Vec<MarkdownNode>,
+    },
+}
+
+/// Token lessicale dell'inline Markdown.
+#[derive(Debug, Clone)]
+enum InlineLexToken {
+    Text(String),
+    Code(String),
+    StarRun(usize),
+}
+
+/// Restituisce true se `c` è un carattere ASCII di punteggiatura escapabile con `\`.
+fn is_markdown_escapable(c: char) -> bool {
+    matches!(
+        c,
+        '\\' | '`'
+            | '*'
+            | '_'
+            | '{'
+            | '}'
+            | '['
+            | ']'
+            | '('
+            | ')'
+            | '#'
+            | '+'
+            | '-'
+            | '.'
+            | '!'
+            | '|'
+            | '>'
+            | '$'
+    )
+}
+
+/// Scompone una riga Markdown in token: testo con escape risolti, code span e run di `*`.
+fn lex_inline_markdown(line: &str) -> Vec<InlineLexToken> {
+    let mut tokens = Vec::new();
+    let mut text = String::new();
+    let mut chars = line.char_indices().peekable();
+
+    let flush_text = |tokens: &mut Vec<InlineLexToken>, text: &mut String| {
+        if !text.is_empty() {
+            tokens.push(InlineLexToken::Text(std::mem::take(text)));
+        }
+    };
+
+    while let Some((idx, ch)) = chars.next() {
+        match ch {
+            '\\' => {
+                if let Some(&(_, next)) = chars.peek() {
+                    if is_markdown_escapable(next) {
+                        chars.next();
+                        text.push(next);
+                        continue;
+                    }
+                }
+                text.push('\\');
+            }
+            '`' => {
+                let rest = &line[idx + 1..];
+                if let Some(close_rel) = rest.find('`') {
+                    flush_text(&mut tokens, &mut text);
+                    let content = &rest[..close_rel];
+                    tokens.push(InlineLexToken::Code(content.to_string()));
+                    // Avanza l'iteratore oltre il backtick di chiusura.
+                    let close_idx = idx + 1 + close_rel;
+                    while let Some(&(pos, _)) = chars.peek() {
+                        if pos <= close_idx {
+                            chars.next();
+                        } else {
+                            break;
+                        }
+                    }
+                } else {
+                    text.push('`');
+                }
+            }
+            '*' => {
+                flush_text(&mut tokens, &mut text);
+                let mut run = 1usize;
+                while let Some(&(_, next)) = chars.peek() {
+                    if next == '*' {
+                        chars.next();
+                        run += 1;
+                    } else {
+                        break;
+                    }
+                }
+                tokens.push(InlineLexToken::StarRun(run));
+            }
+            _ => text.push(ch),
+        }
+    }
+    flush_text(&mut tokens, &mut text);
+    tokens
+}
+
+/// Frame aperto di enfasi durante la costruzione dell'albero Markdown.
+struct EmphasisFrame {
+    marker_len: usize,
+    tag: &'static str,
+    parent_nodes: Vec<MarkdownNode>,
+}
+
+/// Apre un frame di enfasi spostando i nodi correnti nel genitore.
+fn open_emphasis(
+    frames: &mut Vec<EmphasisFrame>,
+    current: &mut Vec<MarkdownNode>,
+    marker_len: usize,
+    tag: &'static str,
+) {
+    let parent_nodes = std::mem::take(current);
+    frames.push(EmphasisFrame {
+        marker_len,
+        tag,
+        parent_nodes,
+    });
+}
+
+/// Chiude il frame in cima allo stack e lo annida nel genitore.
+fn close_emphasis_top(frames: &mut Vec<EmphasisFrame>, current: &mut Vec<MarkdownNode>) {
+    if let Some(frame) = frames.pop() {
+        let children = std::mem::replace(current, frame.parent_nodes);
+        current.push(MarkdownNode::Styled {
+            tag: frame.tag,
+            children,
+        });
+    }
+}
+
+/// Trova quanti frame in cima allo stack compongono esattamente `run_len` asterischi.
+fn matching_close_frames(frames: &[EmphasisFrame], run_len: usize) -> Option<usize> {
+    let mut sum = 0usize;
+    for (idx, frame) in frames.iter().rev().enumerate() {
+        sum += frame.marker_len;
+        if sum == run_len {
+            return Some(idx + 1);
+        }
+        if sum > run_len {
+            return None;
+        }
+    }
+    None
+}
+
+/// Converte la lista di token in un albero ben annidato; i marcatori non chiusi
+/// restano testo letterale.
+fn build_markdown_nodes(tokens: Vec<InlineLexToken>) -> Vec<MarkdownNode> {
+    let mut frames: Vec<EmphasisFrame> = Vec::new();
+    let mut current: Vec<MarkdownNode> = Vec::new();
+
+    for token in tokens {
+        match token {
+            InlineLexToken::Text(t) => current.push(MarkdownNode::Text(t)),
+            InlineLexToken::Code(c) => current.push(MarkdownNode::Code(c)),
+            InlineLexToken::StarRun(run_len) => {
+                if let Some(close_count) = matching_close_frames(&frames, run_len) {
+                    for _ in 0..close_count {
+                        close_emphasis_top(&mut frames, &mut current);
+                    }
+                } else {
+                    // Apertura: `***` diventa grassetto+corsivo annidati, poi `**` e `*`.
+                    let mut remaining = run_len;
+                    while remaining > 0 {
+                        if remaining >= 2 {
+                            open_emphasis(&mut frames, &mut current, 2, "b");
+                            remaining -= 2;
+                        } else {
+                            open_emphasis(&mut frames, &mut current, 1, "i");
+                            remaining -= 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // I frame rimasti aperti non hanno chiusura: i loro asterischi tornano letterali.
+    while let Some(frame) = frames.pop() {
+        let inner = std::mem::take(&mut current);
+        let mut merged = frame.parent_nodes;
+        merged.push(MarkdownNode::Text("*".repeat(frame.marker_len)));
+        merged.extend(inner);
+        current = merged;
+    }
+    current
+}
+
+/// Serializza un albero Markdown in Pango Markup con escape XML del testo.
+fn render_markdown_nodes(nodes: &[MarkdownNode], out: &mut String) {
+    for node in nodes {
+        match node {
+            MarkdownNode::Text(t) => out.push_str(&escape_pango(t)),
+            MarkdownNode::Code(c) => {
+                out.push_str("<tt>");
+                out.push_str(&escape_pango(c));
+                out.push_str("</tt>");
+            }
+            MarkdownNode::Styled { tag, children } => {
+                out.push('<');
+                out.push_str(tag);
+                out.push('>');
+                render_markdown_nodes(children, out);
+                out.push_str("</");
+                out.push_str(tag);
+                out.push('>');
+            }
+        }
+    }
+}
+
 /// Converte una riga di testo Markdown semplice in Pango Markup con stili inline.
+///
+/// Il parsing avviene in un unico passaggio con stack di enfasi: il markup
+/// prodotto è sempre ben annidato (`***x***` -> `<b><i>x</i></b>`,
+/// `**a *b***` -> `<b>a <i>b</i></b>`) e gli escape `\*`, `` \` ``, `\$` non
+/// aprono nuovi tag.
 pub fn markdown_line_to_pango(line: &str) -> String {
-    let escaped = escape_pango(line);
-    let mut s = escaped.into_owned();
-
-    // Grassetto: **testo** -> <b>testo</b>
-    while let Some(start) = s.find("**") {
-        if let Some(end) = s[start + 2..].find("**") {
-            let actual_end = start + 2 + end;
-            let inner = &s[start + 2..actual_end];
-            s.replace_range(start..actual_end + 2, &format!("<b>{inner}</b>"));
-        } else {
-            break;
-        }
-    }
-
-    // Corsivo: *testo* -> <i>testo</i>
-    while let Some(start) = s.find('*') {
-        if let Some(end) = s[start + 1..].find('*') {
-            let actual_end = start + 1 + end;
-            let inner = &s[start + 1..actual_end];
-            s.replace_range(start..actual_end + 1, &format!("<i>{inner}</i>"));
-        } else {
-            break;
-        }
-    }
-
-    // Codice inline: `codice` -> <tt>codice</tt>
-    while let Some(start) = s.find('`') {
-        if let Some(end) = s[start + 1..].find('`') {
-            let actual_end = start + 1 + end;
-            let inner = &s[start + 1..actual_end];
-            s.replace_range(start..actual_end + 1, &format!("<tt>{inner}</tt>"));
-        } else {
-            break;
-        }
-    }
-
-    s
+    let tokens = lex_inline_markdown(line);
+    let nodes = build_markdown_nodes(tokens);
+    let mut out = String::with_capacity(line.len() + 16);
+    render_markdown_nodes(&nodes, &mut out);
+    out
 }
 
 /// Verifica se il carattere al byte index `byte_idx` è preceduto da un numero dispari di backslash (escaped).
@@ -186,6 +411,13 @@ pub fn tokenize_inline_spans(line: &str) -> Vec<InlineSpan> {
     let len = bytes.len();
 
     while i < len {
+        // I code span inline proteggono il contenuto dal parsing `$...$`.
+        if bytes[i] == b'`' && !is_char_escaped(line, i) {
+            if let Some(close_rel) = line[i + 1..].find('`') {
+                i += 1 + close_rel + 1;
+                continue;
+            }
+        }
         if bytes[i] == b'$' && !is_char_escaped(line, i) {
             // Se incontra un doppio dollaro $$ inline non vuoto, saltalo per evitare parsing anomalo
             if i + 1 < len && bytes[i + 1] == b'$' && !is_char_escaped(line, i + 1) {
@@ -984,6 +1216,38 @@ pub fn bare_math_candidate(text: &str) -> Option<&str> {
     Some(trimmed)
 }
 
+/// Misura l'altezza del testo semplice (senza interpretazione Markdown/LaTeX),
+/// usando la stessa configurazione Pango e lo stesso padding del rendering live.
+pub fn measure_plain_text_height(raw_text: &str, font_size: f64, width: f64) -> f64 {
+    let base_size = if font_size.is_finite() && font_size > 0.0 {
+        font_size.clamp(4.0, 288.0)
+    } else {
+        14.0
+    };
+    if raw_text.is_empty() {
+        return 28.0;
+    }
+    let max_text_w = text_item_content_width(width);
+    let surface = match cairo::ImageSurface::create(cairo::Format::ARgb32, 1, 1) {
+        Ok(s) => s,
+        Err(_) => return (base_size * 1.4 + 2.0 * TEXT_ITEM_PADDING_PT).max(28.0),
+    };
+    let cr = match cairo::Context::new(&surface) {
+        Ok(c) => c,
+        Err(_) => return (base_size * 1.4 + 2.0 * TEXT_ITEM_PADDING_PT).max(28.0),
+    };
+    let layout = pangocairo::functions::create_layout(&cr);
+    let mut desc = pango::FontDescription::new();
+    desc.set_family("sans-serif");
+    desc.set_size((base_size * pango::SCALE as f64).round() as i32);
+    layout.set_font_description(Some(&desc));
+    layout.set_text(raw_text);
+    layout.set_width((max_text_w * pango::SCALE as f64).round() as i32);
+    layout.set_wrap(pango::WrapMode::WordChar);
+    let (_, h) = layout.pixel_size();
+    (h as f64 + 2.0 * TEXT_ITEM_PADDING_PT).max(28.0)
+}
+
 /// Calcola l'altezza naturale in punti tipografici di un `TextItem` dato il testo grezzo,
 /// la dimensione del font e la larghezza del riquadro, applicando il word-wrapping dinamico
 /// con Pango Cairo e `pango::WrapMode::WordChar`.
@@ -1003,12 +1267,10 @@ pub fn measure_text_item_height_for_layer(
     width: f64,
     layer: TextLayer,
 ) -> f64 {
-    let effective_width = if width.is_finite() && width > 20.0 {
-        width
-    } else {
-        20.0
-    };
-    let max_text_w = (effective_width - 16.0).max(20.0);
+    if let Some(plain_text) = plain_edit_preview_content(raw_text) {
+        return measure_plain_text_height(plain_text, font_size, width);
+    }
+    let max_text_w = text_item_content_width(width);
     let base_size = if font_size.is_finite() && font_size > 0.0 {
         font_size.clamp(4.0, 288.0)
     } else {
@@ -1192,6 +1454,20 @@ pub fn draw_text_item(cr: &cairo::Context, item: &TextItem, is_dark: bool) {
 
     let color = resolve_text_color(item.text_color, is_dark);
 
+    let safe_item_font_size = if item.font_size.is_finite() && item.font_size > 0.0 {
+        item.font_size.clamp(4.0, 288.0)
+    } else {
+        14.0
+    };
+
+    // Anteprima di editing inline: il testo viene reso letteralmente con lo stesso
+    // layout Pango usato da caret/click (nessuna trasformazione Markdown/LaTeX).
+    if let Some(plain_text) = plain_edit_preview_content(&item.raw_text) {
+        draw_plain_text_item(cr, plain_text, &bbox, safe_item_font_size, color);
+        let _ = cr.restore();
+        return;
+    }
+
     let (margin_x, max_text_w, mut cur_y) = match item.layer {
         TextLayer::Normal => {
             // Disegno sfondo e bordo per caselle normali se presenti
@@ -1208,18 +1484,20 @@ pub fn draw_text_item(cr: &cairo::Context, item: &TextItem, is_dark: bool) {
                 draw_rounded_rect(cr, bbox.min_x, bbox.min_y, width, height, r);
                 let _ = cr.stroke();
             }
-            (bbox.min_x + 8.0, (width - 16.0).max(20.0), bbox.min_y + 8.0)
+            (
+                bbox.min_x + TEXT_ITEM_PADDING_PT,
+                text_item_content_width(width),
+                bbox.min_y + TEXT_ITEM_PADDING_PT,
+            )
         }
         TextLayer::Underlay => {
             // Underlay non ha sfondo né bordo
-            (bbox.min_x + 8.0, (width - 16.0).max(20.0), bbox.min_y + 8.0)
+            (
+                bbox.min_x + TEXT_ITEM_PADDING_PT,
+                text_item_content_width(width),
+                bbox.min_y + TEXT_ITEM_PADDING_PT,
+            )
         }
-    };
-
-    let safe_item_font_size = if item.font_size.is_finite() && item.font_size > 0.0 {
-        item.font_size.clamp(4.0, 288.0)
-    } else {
-        14.0
     };
 
     // Formule LaTeX "nude" sul layer di fondo (senza delimitatori `$`), incluse
@@ -1324,6 +1602,35 @@ pub fn draw_text_item(cr: &cairo::Context, item: &TextItem, is_dark: bool) {
     }
 
     let _ = cr.restore();
+}
+
+/// Disegna testo semplice (anteprima di editing) con lo stesso layout Pango
+/// usato da `InlineTextEditor::create_layout`: sans-serif, wrap WordChar,
+/// padding `TEXT_ITEM_PADDING_PT` e larghezza utile condivisa.
+fn draw_plain_text_item(
+    cr: &cairo::Context,
+    raw_text: &str,
+    bbox: &uninote_stroke::types::Rect,
+    font_size: f64,
+    color: [f64; 4],
+) {
+    let layout = pangocairo::functions::create_layout(cr);
+    let mut desc = pango::FontDescription::new();
+    desc.set_family("sans-serif");
+    desc.set_size((font_size * pango::SCALE as f64).round() as i32);
+    layout.set_font_description(Some(&desc));
+    layout.set_text(raw_text);
+    let width = bbox.width();
+    let max_text_w = text_item_content_width(width);
+    layout.set_width((max_text_w * pango::SCALE as f64).round() as i32);
+    layout.set_wrap(pango::WrapMode::WordChar);
+
+    cr.set_source_rgba(color[0], color[1], color[2], color[3]);
+    cr.move_to(
+        bbox.min_x + TEXT_ITEM_PADDING_PT,
+        bbox.min_y + TEXT_ITEM_PADDING_PT,
+    );
+    pangocairo::functions::show_layout(cr, &layout);
 }
 
 /// Helper per tracciare un rettangolo arrotondato su Cairo.

@@ -283,23 +283,22 @@ fn test_scaling_anisotropic_vertices_restore_and_width_drift_documented() {
     assert!((reverted.points[0].y - 100.0).abs() < 1e-10);
     assert!((reverted.points[1].y - 100.0).abs() < 1e-10);
 
-    // 2. Stroke width drift analysis:
-    // Forward RMS = sqrt((2^2 + 1^2)/2) = sqrt(2.5) ≈ 1.5811388
-    // Inverse RMS = sqrt((0.5^2 + 1^2)/2) = sqrt(0.625) ≈ 0.7905694
-    // Product = sqrt(2.5 * 0.625) = sqrt(1.5625) = 1.25.
-    // The width drifts by exactly factor 1.25 on a single non-uniform scale undo cycle.
-    let expected_drift_factor = 1.25;
+    // 2. Stroke width restore analysis:
+    // Forward geometric mean = sqrt(|2 * 1|) = sqrt(2)
+    // Inverse geometric mean = sqrt(|0.5 * 1|) = sqrt(0.5)
+    // Product = 1.0: undo ripristina esattamente spessore e base_width.
+    let expected_ratio = 1.0;
     let measured_width_ratio = reverted.points[0].width / orig_width;
     let measured_base_width_ratio = reverted.style.base_width / orig_base_width;
 
     assert!(
-        (measured_width_ratio - expected_drift_factor).abs() < 1e-6,
-        "Measured width ratio {} must match theoretical RMS product 1.25",
+        (measured_width_ratio - expected_ratio).abs() < 1e-6,
+        "Measured width ratio {} must be 1.0 after undo",
         measured_width_ratio
     );
     assert!(
-        (measured_base_width_ratio - expected_drift_factor).abs() < 1e-6,
-        "Measured base_width ratio {} must match theoretical RMS product 1.25",
+        (measured_base_width_ratio - expected_ratio).abs() < 1e-6,
+        "Measured base_width ratio {} must be 1.0 after undo",
         measured_base_width_ratio
     );
 

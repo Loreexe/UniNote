@@ -15,7 +15,10 @@
 //! live e infine `commit_command` (preceduto da `should_prune_on_commit` per il
 //! caso di svuotamento) per chiudere l'editing applicando un [`DocCommand`].
 
-use crate::markdown_renderer::measure_text_item_height_for_layer;
+use crate::markdown_renderer::{
+    measure_plain_text_height, measure_text_item_height_for_layer, plain_edit_preview_text,
+    text_item_content_width,
+};
 use glib;
 use gtk4::pango;
 use pangocairo;
@@ -40,7 +43,7 @@ pub const CARET_THICKNESS_PT: f64 = 1.5;
 /// Intervallo di lampeggio del cursore in millisecondi.
 pub const CARET_BLINK_INTERVAL_MS: u64 = 500;
 /// Padding interno del riquadro testo, allineato a `markdown_renderer`.
-pub const TEXT_ITEM_PADDING_PT: f64 = 8.0;
+pub use crate::markdown_renderer::TEXT_ITEM_PADDING_PT;
 
 /// Altezza minima (in punti) del rettangolo del cursore.
 const MIN_CARET_HEIGHT_PT: f64 = 4.0;
@@ -488,9 +491,9 @@ impl InlineTextEditor {
         sanitize_font_size(self.font_size)
     }
 
-    /// Larghezza utile per il testo, al netto del padding interno (minimo 20 pt).
+    /// Larghezza utile per il testo, al netto dei due padding interni (minimo 20 pt).
     fn layout_width_pt(&self) -> f64 {
-        (self.safe_width() - TEXT_ITEM_PADDING_PT).max(20.0)
+        text_item_content_width(self.safe_width())
     }
 
     /// Crea un layout Pango configurato come il rendering di `markdown_renderer`:
@@ -618,13 +621,12 @@ impl InlineTextEditor {
     }
 
     /// Altezza naturale del riquadro per la larghezza corrente (reflow tipografico).
+    ///
+    /// Durante l'editing il testo è mostrato letteralmente (nessuna trasformazione
+    /// Markdown/LaTeX), quindi l'altezza segue lo stesso layout Pango del caret.
     pub fn reflow_height(&self) -> f64 {
-        let height = measure_text_item_height_for_layer(
-            &self.buffer,
-            self.safe_font_size(),
-            self.safe_width(),
-            self.layer,
-        );
+        let height =
+            measure_plain_text_height(&self.buffer, self.safe_font_size(), self.safe_width());
         if height.is_finite() && height > 0.0 {
             height
         } else {
@@ -652,7 +654,40 @@ impl InlineTextEditor {
         Rect::new(x, y, x + width, y + height)
     }
 
+    /// Bounding box da persistere al commit, calcolata con la stessa misura del rendering
+    /// finale (Markdown/LaTeX) del layer di appartenenza, non con l'anteprima in testo semplice.
+    fn commit_bbox(&self) -> Rect {
+        let x = if self.anchor_doc_x.is_finite() {
+            self.anchor_doc_x
+        } else {
+            0.0
+        };
+        let y = if self.anchor_doc_y.is_finite() {
+            self.anchor_doc_y
+        } else {
+            0.0
+        };
+        let width = self.safe_width();
+        let measured = measure_text_item_height_for_layer(
+            &self.buffer,
+            self.safe_font_size(),
+            width,
+            self.layer,
+        );
+        let height = if measured.is_finite() && measured > 0.0 {
+            measured
+        } else {
+            EMPTY_BUFFER_HEIGHT_PT
+        };
+        Rect::new(x, y, x + width, y + height)
+    }
+
     /// Item temporaneo usato dal canvas per il rendering live del testo editato.
+    ///
+    /// Durante l'editing il buffer viene anteposto al marcatore di anteprima in testo
+    /// semplice: `draw_text_item` lo disegna letteralmente con lo stesso layout Pango
+    /// di caret e click, evitando disallineamenti con Markdown/LaTeX. Il marcatore
+    /// non viene mai salvato nei comandi di commit.
     pub fn build_display_item(&self) -> TextItem {
         let z_index = match self.target_item_id {
             Some(_) => self.original_z_index,
@@ -661,7 +696,7 @@ impl InlineTextEditor {
         TextItem::with_id(
             Uuid::new_v4(),
             self.page_id,
-            self.buffer.clone(),
+            plain_edit_preview_text(&self.buffer),
             self.current_bbox(),
             z_index,
             self.layer,
@@ -705,11 +740,15 @@ impl InlineTextEditor {
                 old_text: self.original_text.clone(),
                 new_text: self.buffer.clone(),
                 old_bbox: self.original_bbox,
-                new_bbox: self.current_bbox(),
+                new_bbox: self.commit_bbox(),
             });
         }
         let z_index = self.new_item_z_index();
         let mut text_item = self.build_display_item();
+        // Il comando persistito deve contenere il testo reale, senza il marcatore
+        // di anteprima dell'editor.
+        text_item.raw_text = self.buffer.clone();
+        text_item.bbox = self.commit_bbox();
         text_item.z_index = z_index as i64;
         Some(DocCommand::AddText {
             page_id: self.page_id,
@@ -1195,7 +1234,10 @@ mod tests {
         let mut editor = underlay_editor();
         editor.insert_str("display");
         let item = editor.build_display_item();
-        assert_eq!(item.raw_text, "display");
+        assert_eq!(
+            crate::markdown_renderer::plain_edit_preview_content(&item.raw_text),
+            Some("display")
+        );
         assert_eq!(item.page_id, editor.page_id);
         assert_eq!(item.layer, TextLayer::Underlay);
         assert_eq!(item.bbox, editor.current_bbox());

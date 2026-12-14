@@ -1,7 +1,8 @@
 use uninote_stroke::{
     catmull_rom_to_bezier, dot_max_travel, sample_catmull_rom_spline, DeviceKind, InputDisposition,
     InputPhase, InputSample, OneEuroConfig, OneEuroPointFilter, PalmRejectionEngine, PalmState,
-    PipelineMode, RecordedSession, Stroke, StrokeBuilder, StrokePoint, StrokeStyle, TouchMode,
+    PipelineMode, RecordedSession, Stroke, StrokeBuilder, StrokeConfig, StrokePoint, StrokeStyle,
+    TouchMode,
 };
 
 #[test]
@@ -783,10 +784,11 @@ fn test_palm_touch_slot_tracking_and_full_release_clear() {
         InputDisposition::AcceptDraw
     );
 
-    // Appoggio del palmo (slot 3) mentre la penna è attiva: viene soppresso e inserito negli slot soppressi
+    // Appoggio del palmo (slot 3) mentre la penna è attiva: viene soppresso e inserito negli slot soppressi.
+    // Anche i due tocchi preesistenti (slot 1 e 2) sono ora soppressi fino al rilascio fisico.
     assert!(engine.should_suppress_raw_touch(true, 3, 4_000_000));
     assert_eq!(engine.active_touch_slots_count(), 3);
-    assert_eq!(engine.suppressed_touch_slots_count(), 1);
+    assert_eq!(engine.suppressed_touch_slots_count(), 3);
 
     // Penna si solleva (cooldown 200ms)
     let pen_up = InputSample::new(
@@ -807,7 +809,7 @@ fn test_palm_touch_slot_tracking_and_full_release_clear() {
     // Si sollevano le dita: rilascio slot 1
     engine.on_touch_release(1);
     assert_eq!(engine.active_touch_slots_count(), 2);
-    assert_eq!(engine.suppressed_touch_slots_count(), 1);
+    assert_eq!(engine.suppressed_touch_slots_count(), 2);
 
     // Rilascio slot 2
     engine.on_touch_release(2);
@@ -827,4 +829,321 @@ fn test_palm_touch_slot_tracking_and_full_release_clear() {
         "Lo slot 3 deve essere riammesso una volta che tutti i contatti sono stati rilasciati"
     );
     assert_eq!(engine.active_touch_slots_count(), 1);
+}
+
+#[test]
+fn test_touch_active_before_pen_stays_suppressed_after_cooldown_evaluate_sample() {
+    let mut engine = PalmRejectionEngine::new(TouchMode::GesturesOnly);
+    let t0 = 1_000_000;
+
+    // Dito già a contatto in Idle.
+    let touch_down = InputSample {
+        position: (200.0, 200.0),
+        pressure: None,
+        tilt: None,
+        timestamp_ns: t0,
+        device_kind: DeviceKind::Touch,
+        source_id: 7,
+        phase: InputPhase::Down,
+    };
+    assert_eq!(
+        engine.evaluate_sample(&touch_down),
+        InputDisposition::AcceptGesture
+    );
+    assert_eq!(engine.active_touch_slots_count(), 1);
+    assert_eq!(engine.suppressed_touch_slots_count(), 0);
+
+    // La penna inizia e termina il contatto.
+    let pen_down = InputSample::new(
+        (50.0, 50.0),
+        Some(0.8),
+        t0 + 1_000_000,
+        DeviceKind::Stylus,
+        InputPhase::Down,
+    );
+    assert_eq!(
+        engine.evaluate_sample(&pen_down),
+        InputDisposition::AcceptDraw
+    );
+    assert_eq!(engine.suppressed_touch_slots_count(), 1);
+
+    let pen_up = InputSample::new(
+        (60.0, 60.0),
+        Some(0.0),
+        t0 + 2_000_000,
+        DeviceKind::Stylus,
+        InputPhase::Up,
+    );
+    engine.evaluate_sample(&pen_up);
+
+    // Cooldown scaduto: il dito ancora a contatto non deve riemergere.
+    let after_cooldown = t0 + 2_000_000 + 250_000_000;
+    let touch_move = InputSample {
+        position: (205.0, 205.0),
+        pressure: None,
+        tilt: None,
+        timestamp_ns: after_cooldown,
+        device_kind: DeviceKind::Touch,
+        source_id: 7,
+        phase: InputPhase::Move,
+    };
+    assert_eq!(
+        engine.evaluate_sample(&touch_move),
+        InputDisposition::Suppress,
+        "Un Move dello slot preesistente deve restare soppresso dopo il cooldown"
+    );
+
+    let touch_up = InputSample {
+        position: (205.0, 205.0),
+        pressure: None,
+        tilt: None,
+        timestamp_ns: after_cooldown + 1_000_000,
+        device_kind: DeviceKind::Touch,
+        source_id: 7,
+        phase: InputPhase::Up,
+    };
+    assert_eq!(
+        engine.evaluate_sample(&touch_up),
+        InputDisposition::Suppress,
+        "Anche l'Up dello slot soppresso deve restare soppresso"
+    );
+    assert_eq!(engine.active_touch_slots_count(), 0);
+    assert_eq!(engine.suppressed_touch_slots_count(), 0);
+
+    // Dopo il rilascio fisico completo il nuovo contatto è riammesso.
+    let new_down = InputSample {
+        position: (210.0, 210.0),
+        pressure: None,
+        tilt: None,
+        timestamp_ns: after_cooldown + 2_000_000,
+        device_kind: DeviceKind::Touch,
+        source_id: 7,
+        phase: InputPhase::Down,
+    };
+    assert_eq!(
+        engine.evaluate_sample(&new_down),
+        InputDisposition::AcceptGesture
+    );
+}
+
+#[test]
+fn test_stylus_down_below_threshold_creates_no_stroke() {
+    for pressure in [None, Some(0.0), Some(0.04)] {
+        let mut builder =
+            StrokeBuilder::new(20, StrokeStyle::default(), PipelineMode::CatmullRomSpline);
+
+        let pt = builder.process_sample(InputSample::new(
+            (10.0, 10.0),
+            pressure,
+            1_000_000,
+            DeviceKind::Stylus,
+            InputPhase::Down,
+        ));
+        assert!(
+            pt.is_none(),
+            "Down con pressione {pressure:?} non deve creare un punto"
+        );
+        assert!(builder.has_pending_down());
+
+        builder.process_sample(InputSample::new(
+            (10.0, 10.0),
+            pressure,
+            2_000_000,
+            DeviceKind::Stylus,
+            InputPhase::Up,
+        ));
+        let stroke = builder.finish();
+        assert!(
+            stroke.points.is_empty(),
+            "Down con pressione {pressure:?} e Up non deve produrre un tratto"
+        );
+        assert!(!stroke.is_dot);
+        assert_eq!(stroke.cached_bbox, None);
+        assert!(stroke.cached_bezier.is_empty());
+    }
+
+    // Contatto reale: il Down con pressione sufficiente crea il punto.
+    let mut builder = StrokeBuilder::new(21, StrokeStyle::default(), PipelineMode::Baseline);
+    let pt = builder.process_sample(InputSample::new(
+        (10.0, 10.0),
+        Some(0.5),
+        1_000_000,
+        DeviceKind::Stylus,
+        InputPhase::Down,
+    ));
+    assert!(
+        pt.is_some(),
+        "Down con pressione reale deve creare un punto"
+    );
+    builder.process_sample(InputSample::new(
+        (10.0, 10.0),
+        Some(0.5),
+        2_000_000,
+        DeviceKind::Stylus,
+        InputPhase::Up,
+    ));
+    let stroke = builder.finish();
+    assert_eq!(stroke.points.len(), 1);
+    assert!(stroke.is_dot);
+    assert!(stroke.points[0].width > 0.0);
+}
+
+#[test]
+fn test_replay_stylus_down_below_threshold_creates_no_points() {
+    for pressure in [None, Some(0.0), Some(0.04)] {
+        let mut session = RecordedSession::new("down_sotto_soglia");
+        session.record_sample(InputSample::new(
+            (10.0, 10.0),
+            pressure,
+            1_000_000,
+            DeviceKind::Stylus,
+            InputPhase::Down,
+        ));
+        session.record_sample(InputSample::new(
+            (10.0, 10.0),
+            pressure,
+            2_000_000,
+            DeviceKind::Stylus,
+            InputPhase::Up,
+        ));
+        let strokes = session.replay(PipelineMode::Baseline, StrokeStyle::default());
+        assert!(
+            strokes.iter().all(|s| s.points.is_empty() && !s.is_dot),
+            "Replay di Down {pressure:?} sotto soglia non deve produrre punti"
+        );
+    }
+}
+
+#[test]
+fn test_anti_blip_default_threshold_matches_rules() {
+    // Soglia di default RULES §2.2: p = 0.060 scartato, p = 0.066 accettato.
+    let mut builder = StrokeBuilder::new(30, StrokeStyle::default(), PipelineMode::Baseline);
+    assert_eq!(
+        builder.config().anti_hover_blip_threshold,
+        uninote_stroke::DEFAULT_ANTI_HOVER_BLIP_THRESHOLD
+    );
+    assert!((builder.config().anti_hover_blip_threshold - 0.065).abs() < 1e-12);
+    builder.process_sample(InputSample::new(
+        (10.0, 10.0),
+        Some(0.5),
+        1_000_000,
+        DeviceKind::Stylus,
+        InputPhase::Down,
+    ));
+    assert!(builder
+        .process_sample(InputSample::new(
+            (20.0, 10.0),
+            Some(0.060),
+            2_000_000,
+            DeviceKind::Stylus,
+            InputPhase::Move,
+        ))
+        .is_none());
+    assert!(builder
+        .process_sample(InputSample::new(
+            (21.0, 10.0),
+            Some(0.066),
+            3_000_000,
+            DeviceKind::Stylus,
+            InputPhase::Move,
+        ))
+        .is_some());
+}
+
+#[test]
+fn test_stroke_config_custom_threshold_and_anti_hover_flag() {
+    // Soglia personalizzata più alta: 0.075 scartato, 0.085 accettato.
+    let config_high = StrokeConfig {
+        anti_hover_enabled: true,
+        anti_hover_blip_threshold: 0.08,
+    };
+    let mut builder = StrokeBuilder::with_config(
+        40,
+        StrokeStyle::default(),
+        PipelineMode::Baseline,
+        config_high,
+    );
+    builder.process_sample(InputSample::new(
+        (10.0, 10.0),
+        Some(0.5),
+        1_000_000,
+        DeviceKind::Stylus,
+        InputPhase::Down,
+    ));
+    assert!(builder
+        .process_sample(InputSample::new(
+            (20.0, 10.0),
+            Some(0.075),
+            2_000_000,
+            DeviceKind::Stylus,
+            InputPhase::Move,
+        ))
+        .is_none());
+    assert!(builder
+        .process_sample(InputSample::new(
+            (21.0, 10.0),
+            Some(0.085),
+            3_000_000,
+            DeviceKind::Stylus,
+            InputPhase::Move,
+        ))
+        .is_some());
+
+    // Soglia personalizzata più bassa: 0.04 accettato.
+    let config_low = StrokeConfig {
+        anti_hover_enabled: true,
+        anti_hover_blip_threshold: 0.03,
+    };
+    let mut builder = StrokeBuilder::with_config(
+        41,
+        StrokeStyle::default(),
+        PipelineMode::Baseline,
+        config_low,
+    );
+    builder.process_sample(InputSample::new(
+        (10.0, 10.0),
+        Some(0.5),
+        1_000_000,
+        DeviceKind::Stylus,
+        InputPhase::Down,
+    ));
+    assert!(builder
+        .process_sample(InputSample::new(
+            (20.0, 10.0),
+            Some(0.04),
+            2_000_000,
+            DeviceKind::Stylus,
+            InputPhase::Move,
+        ))
+        .is_some());
+
+    // Flag anti_hover disattivato: pressioni basse accettate anche in Down/Move.
+    let config_off = StrokeConfig {
+        anti_hover_enabled: false,
+        anti_hover_blip_threshold: 0.065,
+    };
+    let mut builder = StrokeBuilder::with_config(
+        42,
+        StrokeStyle::default(),
+        PipelineMode::Baseline,
+        config_off,
+    );
+    assert!(builder
+        .process_sample(InputSample::new(
+            (10.0, 10.0),
+            Some(0.04),
+            1_000_000,
+            DeviceKind::Stylus,
+            InputPhase::Down,
+        ))
+        .is_some());
+    assert!(builder
+        .process_sample(InputSample::new(
+            (20.0, 10.0),
+            Some(0.02),
+            2_000_000,
+            DeviceKind::Stylus,
+            InputPhase::Move,
+        ))
+        .is_some());
 }

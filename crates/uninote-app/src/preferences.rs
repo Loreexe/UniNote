@@ -5,12 +5,43 @@ use std::path::{Path, PathBuf};
 use uninote_core::model::DocumentFormat;
 use uninote_core::platform::PathsProvider;
 
+/// Deserializza un enum da stringa applicando `parse`; i variant sconosciuti
+/// (es. file scritti da versioni future) ricadono sul valore predefinito.
+fn deserialize_enum_or_default<'de, D, T>(
+    deserializer: D,
+    parse: impl FnOnce(&str) -> Option<T>,
+    default: T,
+) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    Ok(parse(&raw).unwrap_or(default))
+}
+
 /// Modalità operativa dello strumento gomma (Tratto Intero o Per Segmento analitico).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Default)]
 pub enum EraserMode {
     #[default]
     WholeStroke,
     Segment,
+}
+
+impl<'de> Deserialize<'de> for EraserMode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserialize_enum_or_default(
+            deserializer,
+            |raw| match raw {
+                "WholeStroke" => Some(Self::WholeStroke),
+                "Segment" => Some(Self::Segment),
+                _ => None,
+            },
+            Self::default(),
+        )
+    }
 }
 
 // ============================================================================
@@ -40,7 +71,11 @@ impl PenSlotConfig {
 }
 
 /// Preferenze dell'applicazione UniNote per dock laterale, calibri e palette.
+///
+/// `#[serde(default)]` garantisce retrocompatibilità con file parziali o di
+/// versioni precedenti: i campi assenti vengono integrati con [`Default`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppPreferences {
     pub dock_y: f64,
     pub stroke_width: f64,
@@ -97,6 +132,40 @@ impl AppPreferences {
     /// Carica le preferenze dal file standard; se non trovato o in caso di errore, restituisce `Default`.
     pub fn load() -> Self {
         Self::load_from_path(&Self::config_path()).unwrap_or_default()
+    }
+
+    /// Aggiorna le preferenze sul file standard applicando `update` solo se il file
+    /// esistente è valido oppure se il file non esiste ancora.
+    pub fn update<F>(update: F) -> Result<(), Box<dyn std::error::Error>>
+    where
+        F: FnOnce(&mut Self),
+    {
+        Self::update_at_path(&Self::config_path(), update)
+    }
+
+    /// Aggiorna le preferenze su un percorso specifico senza mai sovrascrivere
+    /// un file corrotto o illeggibile con i valori predefiniti.
+    ///
+    /// - File mancante: viene creato dai default applicando `update`.
+    /// - File valido: viene ricaricato, aggiornato e salvato atomicamente.
+    /// - File corrotto/illeggibile: nessuna scrittura, viene restituito l'errore.
+    pub fn update_at_path<F>(path: &Path, update: F) -> Result<(), Box<dyn std::error::Error>>
+    where
+        F: FnOnce(&mut Self),
+    {
+        match path.try_exists() {
+            Ok(false) => {
+                let mut prefs = Self::default();
+                update(&mut prefs);
+                Ok(prefs.save_to_path(path)?)
+            }
+            Ok(true) => {
+                let mut prefs = Self::load_from_path(path)?;
+                update(&mut prefs);
+                Ok(prefs.save_to_path(path)?)
+            }
+            Err(err) => Err(err.into()),
+        }
     }
 
     /// Carica e deserializza le preferenze da un percorso specifico sanitizzando gli slot.
@@ -187,7 +256,11 @@ pub struct RecentDocumentMeta {
 }
 
 /// Gestore e archivio persistente dei documenti recenti della Dashboard.
+///
+/// `#[serde(default)]` permette di recuperare i campi mancanti da file parziali
+/// o generati da versioni precedenti senza perdere la cronologia valida.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DashboardRecentStore {
     pub default_notes_dir: String,
     pub recent_files: Vec<RecentDocumentMeta>,
@@ -411,12 +484,30 @@ pub fn next_available_note_path_in_dir(dir: &Path) -> (String, PathBuf) {
 // ============================================================================
 
 /// Curva di risposta alla pressione dello stilo MPP.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
 pub enum PressureCurve {
     #[default]
     Linear,
     Soft,
     Hard,
+}
+
+impl<'de> Deserialize<'de> for PressureCurve {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserialize_enum_or_default(
+            deserializer,
+            |raw| match raw {
+                "Linear" => Some(Self::Linear),
+                "Soft" => Some(Self::Soft),
+                "Hard" => Some(Self::Hard),
+                _ => None,
+            },
+            Self::default(),
+        )
+    }
 }
 
 impl PressureCurve {
@@ -435,7 +526,7 @@ impl PressureCurve {
 ///
 /// I preset sono pensati per utenti non tecnici: ognuno configura internamente
 /// la curva di pressione tecnica [`PressureCurve`] del digitizer MPP.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
 pub enum StylusSensitivity {
     /// Morbida: risposta ad alta sensibilità, tratto leggero anche con pressioni basse.
     Soft,
@@ -444,6 +535,24 @@ pub enum StylusSensitivity {
     Medium,
     /// Dura: tratto marcato, privilegia le pressioni più intense.
     Hard,
+}
+
+impl<'de> Deserialize<'de> for StylusSensitivity {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserialize_enum_or_default(
+            deserializer,
+            |raw| match raw {
+                "Soft" => Some(Self::Soft),
+                "Medium" => Some(Self::Medium),
+                "Hard" => Some(Self::Hard),
+                _ => None,
+            },
+            Self::default(),
+        )
+    }
 }
 
 impl StylusSensitivity {
@@ -493,7 +602,7 @@ impl StylusSensitivity {
 }
 
 /// Modalità tema dell'interfaccia DMS / GTK4.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
 pub enum ThemeMode {
     #[default]
     System,
@@ -501,8 +610,26 @@ pub enum ThemeMode {
     ForceLight,
 }
 
+impl<'de> Deserialize<'de> for ThemeMode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserialize_enum_or_default(
+            deserializer,
+            |raw| match raw {
+                "System" => Some(Self::System),
+                "ForceDarkOled" => Some(Self::ForceDarkOled),
+                "ForceLight" => Some(Self::ForceLight),
+                _ => None,
+            },
+            Self::default(),
+        )
+    }
+}
+
 /// Azione associata al pulsante barilotto dello stilo MPP.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
 pub enum BarrelButtonAction {
     #[default]
     InstantEraser,
@@ -510,8 +637,30 @@ pub enum BarrelButtonAction {
     ColorPicker,
 }
 
+impl<'de> Deserialize<'de> for BarrelButtonAction {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserialize_enum_or_default(
+            deserializer,
+            |raw| match raw {
+                "InstantEraser" => Some(Self::InstantEraser),
+                "LassoSelect" => Some(Self::LassoSelect),
+                "ColorPicker" => Some(Self::ColorPicker),
+                _ => None,
+            },
+            Self::default(),
+        )
+    }
+}
+
 /// Modello completo delle preferenze strutturato secondo le 5 schede di `UniNoteSettingsWindow`.
+///
+/// `#[serde(default)]` garantisce retrocompatibilità: i campi assenti in file
+/// parziali o di versioni precedenti vengono integrati con [`Default`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct FullAppSettingsModel {
     // Vista avanzata (parametri tecnici di calibrazione fine)
     #[serde(default)]
@@ -563,6 +712,16 @@ pub struct FullAppSettingsModel {
     pub barrel_button_action: BarrelButtonAction,
 }
 
+/// Sanitizza un valore float: i non finiti ricadono su `default`, gli altri
+/// vengono limitati nell'intervallo chiuso `[min, max]`.
+fn sanitize_finite(value: f64, default: f64, min: f64, max: f64) -> f64 {
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        default
+    }
+}
+
 /// Valore booleano predefinito condiviso per i nuovi campi opzionali del modello.
 fn default_true() -> bool {
     true
@@ -611,7 +770,7 @@ impl Default for FullAppSettingsModel {
             rdp_epsilon_factor: 0.04,
             eraser_mode: EraserMode::WholeStroke,
             eraser_radius: 16.0,
-            laser_width: 6.0,
+            laser_width: 5.0,
 
             shortcuts,
             barrel_button_action: BarrelButtonAction::InstantEraser,
@@ -736,28 +895,31 @@ impl FullAppSettingsModel {
     }
 
     /// Sanitizza tutti i campi numerici e garantisce la presenza di tutte le scorciatoie standard.
+    ///
+    /// I valori non finiti (`NaN`, `±Infinity`) vengono riportati al default del campo
+    /// prima del clamp, così che il modello non contenga mai float non serializzabili in JSON.
     pub fn sanitize(&mut self) {
-        self.min_contact_pressure = self.min_contact_pressure.clamp(0.01, 0.50);
-        self.anti_hover_blip_threshold = self.anti_hover_blip_threshold.clamp(0.02, 0.20);
-        self.one_euro_cutoff_hz = self.one_euro_cutoff_hz.clamp(0.1, 10.0);
+        self.min_contact_pressure = sanitize_finite(self.min_contact_pressure, 0.05, 0.01, 0.50);
+        self.anti_hover_blip_threshold =
+            sanitize_finite(self.anti_hover_blip_threshold, 0.065, 0.02, 0.20);
+        self.one_euro_cutoff_hz = sanitize_finite(self.one_euro_cutoff_hz, 1.0, 0.1, 10.0);
         self.palm_proximity_timeout_ms = self.palm_proximity_timeout_ms.clamp(50, 2000);
         self.palm_cooldown_ms = self.palm_cooldown_ms.clamp(50, 1000);
-        self.dark_sheet_ruling_contrast = self.dark_sheet_ruling_contrast.clamp(0.05, 0.50);
-        self.floating_bars_opacity = self.floating_bars_opacity.clamp(0.50, 1.0);
-        self.orthogonal_snap_tolerance_deg = self.orthogonal_snap_tolerance_deg.clamp(2.0, 25.0);
-        self.rdp_epsilon_factor = self.rdp_epsilon_factor.clamp(0.01, 0.15);
+        self.dark_sheet_ruling_contrast =
+            sanitize_finite(self.dark_sheet_ruling_contrast, 0.18, 0.05, 0.50);
+        self.floating_bars_opacity = sanitize_finite(self.floating_bars_opacity, 0.95, 0.50, 1.0);
+        self.orthogonal_snap_tolerance_deg =
+            sanitize_finite(self.orthogonal_snap_tolerance_deg, 8.0, 2.0, 25.0);
+        self.rdp_epsilon_factor = sanitize_finite(self.rdp_epsilon_factor, 0.04, 0.01, 0.15);
 
         // Campi introdotti dalla vista avanzata: NaN e infiniti vengono riportati ai default.
-        self.one_euro_beta = if self.one_euro_beta.is_finite() {
-            self.one_euro_beta.clamp(0.0, 1.0)
-        } else {
-            0.04
-        };
-        self.stylus_lift_off_cutoff = if self.stylus_lift_off_cutoff.is_finite() {
-            self.stylus_lift_off_cutoff.clamp(0.01, 0.20)
-        } else {
-            0.045
-        };
+        self.one_euro_beta = sanitize_finite(self.one_euro_beta, 0.04, 0.0, 1.0);
+        self.stylus_lift_off_cutoff =
+            sanitize_finite(self.stylus_lift_off_cutoff, 0.045, 0.01, 0.20);
+
+        // Strumenti gomma e puntatore laser: default e range coerenti con la UI.
+        self.eraser_radius = sanitize_finite(self.eraser_radius, 16.0, 4.0, 64.0);
+        self.laser_width = sanitize_finite(self.laser_width, default_laser_width(), 1.5, 24.0);
 
         // Il preset base è la rappresentazione accessibile della curva tecnica: i due
         // valori devono restare coerenti anche per i file salvati da versioni precedenti.
@@ -792,7 +954,11 @@ impl FullAppSettingsModel {
                 std::fs::create_dir_all(parent)?;
             }
         }
-        let json = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
+        // Serializza una copia sanitizzata: valori non finiti diventerebbero `null`
+        // in JSON e renderebbero il file illeggibile al riavvio successivo.
+        let mut sanitized = self.clone();
+        sanitized.sanitize();
+        let json = serde_json::to_string_pretty(&sanitized).map_err(std::io::Error::other)?;
         let tmp_id = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp_path = PathBuf::from(format!(
             "{}.tmp.{}.{}",

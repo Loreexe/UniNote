@@ -125,6 +125,16 @@ impl PalmRejectionEngine {
         )
     }
 
+    /// Copia gli slot touch già attivi tra quelli soppressi: un dito o palmo appoggiato
+    /// prima della penna deve restare soppresso fino al rilascio fisico completo (SC-02).
+    fn suppress_active_touch_slots(&mut self) {
+        if self.active_touch_slots.is_empty() {
+            return;
+        }
+        self.suppressed_touch_slots
+            .extend(self.active_touch_slots.iter().copied());
+    }
+
     /// Segnala l'ingresso o l'uscita della penna dal raggio di prossimità hardware.
     pub fn on_pen_proximity(&mut self, in_proximity: bool, timestamp_ns: u64) {
         if in_proximity {
@@ -132,8 +142,10 @@ impl PalmRejectionEngine {
             if self.state != PalmState::PenDrawing {
                 self.state = PalmState::PenProximity;
             }
+            self.suppress_active_touch_slots();
             self.last_pen_time_ns = timestamp_ns;
         } else if matches!(self.state, PalmState::PenProximity | PalmState::PenDrawing) {
+            self.suppress_active_touch_slots();
             self.state = PalmState::PenCooldown;
             self.last_pen_time_ns = timestamp_ns;
         }
@@ -201,9 +213,9 @@ impl PalmRejectionEngine {
         }
 
         if self.is_pen_active() {
-            if is_down {
-                self.suppressed_touch_slots.insert(slot_id);
-            }
+            // Anche un Move (o il rilascio) di un dito già attivo prima della penna va
+            // marcato come soppresso, così non riemerge dopo il cooldown (SC-02).
+            self.suppressed_touch_slots.insert(slot_id);
             self.suppressed_touch_events += 1;
             return true;
         }
@@ -247,6 +259,9 @@ impl PalmRejectionEngine {
                     }
                 }
 
+                // Qualsiasi contatto touch preesistente resta soppresso fino al rilascio.
+                self.suppress_active_touch_slots();
+
                 InputDisposition::AcceptDraw
             }
 
@@ -276,12 +291,11 @@ impl PalmRejectionEngine {
                 let pen_blocking = self.is_pen_active();
 
                 if pen_blocking {
-                    if sample.phase == InputPhase::Down {
-                        // Registra questo slot touch per ignorarlo fino al rilascio fisico completo
-                        self.suppressed_touch_slots.insert(sample.source_id);
-                    }
                     if sample.phase == InputPhase::Up || sample.phase == InputPhase::Cancel {
                         self.on_touch_release(sample.source_id);
+                    } else {
+                        // Registra questo slot touch (anche su Move) per ignorarlo fino al rilascio fisico completo
+                        self.suppressed_touch_slots.insert(sample.source_id);
                     }
                     self.suppressed_touch_events += 1;
                     return InputDisposition::Suppress;

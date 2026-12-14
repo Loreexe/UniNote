@@ -458,3 +458,88 @@ fn test_serde_skip_preserves_clean_json_and_sqlite_schema() {
     assert_eq!(warmed.cached_bbox, stroke.cached_bbox);
     assert_eq!(warmed.cached_bezier, stroke.cached_bezier);
 }
+
+// =========================================================================
+// 8. STALE CACHE DETECTION & REPAIR (SC-03)
+// =========================================================================
+
+#[test]
+fn test_ensure_cache_detects_direct_points_mutation() {
+    let pts = make_test_curve();
+    let mut stroke = Stroke::with_points(11, StrokeStyle::default(), pts);
+
+    // Mutazione diretta di coordinate e spessore di un punto.
+    stroke.points[5].x += 75.0;
+    stroke.points[5].y -= 30.0;
+    stroke.points[5].width = 9.5;
+
+    stroke.ensure_cache();
+
+    assert_eq!(stroke.cached_bbox, stroke.compute_bounding_box());
+    assert_eq!(
+        stroke.cached_bezier,
+        catmull_rom_to_bezier(&stroke.points),
+        "La cache Bézier deve rispecchiare i punti mutati direttamente"
+    );
+    assert_eq!(stroke.cached_bezier[5].width0, stroke.points[5].width);
+}
+
+#[test]
+fn test_ensure_cache_clears_bezier_when_mode_becomes_baseline_or_is_dot() {
+    let pts = make_test_curve();
+    let mut stroke = Stroke::with_points(12, StrokeStyle::default(), pts.clone());
+    assert!(!stroke.cached_bezier.is_empty());
+
+    // Cambio diretto di modalità: Baseline non deve esporre segmenti Bézier.
+    stroke.mode = PipelineMode::Baseline;
+    stroke.ensure_cache();
+    assert!(
+        stroke.cached_bezier.is_empty(),
+        "Baseline non deve esporre cached_bezier"
+    );
+    assert!(stroke.bezier_segments().is_empty());
+
+    // Ritorno alla spline e cambio diretto is_dot.
+    stroke.mode = PipelineMode::CatmullRomSpline;
+    stroke.ensure_cache();
+    assert_eq!(stroke.cached_bezier.len(), pts.len() - 1);
+
+    stroke.is_dot = true;
+    stroke.ensure_cache();
+    assert!(
+        stroke.cached_bezier.is_empty(),
+        "Un dot non deve esporre segmenti Bézier"
+    );
+}
+
+#[test]
+fn test_ensure_cache_repairs_nan_bbox_and_bezier() {
+    let pts = make_test_curve();
+    let mut stroke = Stroke::with_points(13, StrokeStyle::default(), pts.clone());
+
+    // Cache bbox contaminata da NaN e cache Bézier con NaN in un punto di controllo.
+    stroke.cached_bbox = Some(uninote_stroke::Rect::new(
+        f64::NAN,
+        f64::NAN,
+        f64::NAN,
+        f64::NAN,
+    ));
+    stroke.cached_bezier[4].cp1.0 = f64::NAN;
+
+    stroke.ensure_cache();
+
+    let bbox = stroke.bounding_box().expect("bbox riparata");
+    assert!(
+        bbox.min_x.is_finite()
+            && bbox.min_y.is_finite()
+            && bbox.max_x.is_finite()
+            && bbox.max_y.is_finite()
+    );
+    assert_eq!(stroke.cached_bbox, stroke.compute_bounding_box());
+    assert_eq!(stroke.cached_bezier, catmull_rom_to_bezier(&pts));
+    assert!(stroke.cached_bezier.iter().all(|s| s.is_finite()));
+
+    // Anche bounding_box() con cache non finita deve degradare al ricalcolo senza panico.
+    stroke.cached_bbox = Some(uninote_stroke::Rect::new(f64::INFINITY, 0.0, 1.0, 1.0));
+    assert_eq!(stroke.bounding_box(), stroke.compute_bounding_box());
+}

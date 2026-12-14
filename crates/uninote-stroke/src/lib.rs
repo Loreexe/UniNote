@@ -17,7 +17,7 @@ pub use palm::{
     InputDisposition, PalmRejectionEngine, PalmState, TouchMode, DRAWING_TIMEOUT_NS,
     PROXIMITY_TIMEOUT_NS,
 };
-pub use pipeline::StrokeBuilder;
+pub use pipeline::{StrokeBuilder, StrokeConfig, DEFAULT_ANTI_HOVER_BLIP_THRESHOLD};
 pub use recorder::RecordedSession;
 pub use selection::{
     is_stroke_selected_by_lasso, is_stroke_selected_by_rect, point_in_polygon, AsStrokeRef,

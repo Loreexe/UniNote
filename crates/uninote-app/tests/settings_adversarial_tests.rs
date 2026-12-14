@@ -16,8 +16,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, OnceLock};
 use std::thread;
 use uninote_app::preferences::{
-    AppPreferences, BarrelButtonAction, FullAppSettingsModel, PenSlotConfig, PressureCurve,
-    ThemeMode,
+    AppPreferences, BarrelButtonAction, EraserMode, FullAppSettingsModel, PenSlotConfig,
+    PressureCurve, StylusSensitivity, ThemeMode,
 };
 use uninote_app::settings::UniNoteSettingsWindow;
 
@@ -363,17 +363,243 @@ fn test_fuzz_sanitize_exhaustive_float_boundary_oracle() {
 
 #[test]
 fn test_fuzz_nan_in_sanitize_does_not_panic() {
+    for &non_finite in &[f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut model = FullAppSettingsModel::default();
+        model.min_contact_pressure = non_finite;
+        model.anti_hover_blip_threshold = non_finite;
+        model.one_euro_cutoff_hz = non_finite;
+        model.dark_sheet_ruling_contrast = non_finite;
+        model.floating_bars_opacity = non_finite;
+        model.orthogonal_snap_tolerance_deg = non_finite;
+        model.rdp_epsilon_factor = non_finite;
+        model.one_euro_beta = non_finite;
+        model.stylus_lift_off_cutoff = non_finite;
+        model.eraser_radius = non_finite;
+        model.laser_width = non_finite;
+
+        model.sanitize();
+
+        let floats = [
+            (
+                "min_contact_pressure",
+                model.min_contact_pressure,
+                0.01,
+                0.50,
+            ),
+            (
+                "anti_hover_blip_threshold",
+                model.anti_hover_blip_threshold,
+                0.02,
+                0.20,
+            ),
+            ("one_euro_cutoff_hz", model.one_euro_cutoff_hz, 0.1, 10.0),
+            (
+                "dark_sheet_ruling_contrast",
+                model.dark_sheet_ruling_contrast,
+                0.05,
+                0.50,
+            ),
+            (
+                "floating_bars_opacity",
+                model.floating_bars_opacity,
+                0.50,
+                1.0,
+            ),
+            (
+                "orthogonal_snap_tolerance_deg",
+                model.orthogonal_snap_tolerance_deg,
+                2.0,
+                25.0,
+            ),
+            ("rdp_epsilon_factor", model.rdp_epsilon_factor, 0.01, 0.15),
+            ("one_euro_beta", model.one_euro_beta, 0.0, 1.0),
+            (
+                "stylus_lift_off_cutoff",
+                model.stylus_lift_off_cutoff,
+                0.01,
+                0.20,
+            ),
+            ("eraser_radius", model.eraser_radius, 4.0, 64.0),
+            ("laser_width", model.laser_width, 1.5, 24.0),
+        ];
+        for (name, value, min, max) in floats {
+            assert!(
+                value.is_finite(),
+                "{name} deve essere finito per input {non_finite}: {value}"
+            );
+            assert!(
+                value >= min && value <= max,
+                "{name} fuori range [{min}, {max}] per input {non_finite}: {value}"
+            );
+        }
+
+        // Ogni valore non finito deve ricadere esattamente sul default del campo.
+        assert_eq!(model.min_contact_pressure, 0.05);
+        assert_eq!(model.anti_hover_blip_threshold, 0.065);
+        assert_eq!(model.one_euro_cutoff_hz, 1.0);
+        assert_eq!(model.dark_sheet_ruling_contrast, 0.18);
+        assert_eq!(model.floating_bars_opacity, 0.95);
+        assert_eq!(model.orthogonal_snap_tolerance_deg, 8.0);
+        assert_eq!(model.rdp_epsilon_factor, 0.04);
+        assert_eq!(model.one_euro_beta, 0.04);
+        assert_eq!(model.stylus_lift_off_cutoff, 0.045);
+        assert_eq!(model.eraser_radius, 16.0);
+        assert_eq!(model.laser_width, 5.0);
+    }
+}
+
+#[test]
+fn test_f01_save_atomic_with_nan_preserves_other_fields() {
+    let temp_path = unique_test_path("nan_roundtrip");
     let mut model = FullAppSettingsModel::default();
     model.min_contact_pressure = f64::NAN;
-    model.anti_hover_blip_threshold = f64::NAN;
-    model.one_euro_cutoff_hz = f64::NAN;
+    model.anti_hover_blip_threshold = f64::INFINITY;
+    model.one_euro_cutoff_hz = f64::NEG_INFINITY;
     model.dark_sheet_ruling_contrast = f64::NAN;
-    model.floating_bars_opacity = f64::NAN;
+    model.floating_bars_opacity = f64::INFINITY;
     model.orthogonal_snap_tolerance_deg = f64::NAN;
-    model.rdp_epsilon_factor = f64::NAN;
+    model.rdp_epsilon_factor = f64::NEG_INFINITY;
+    model.eraser_radius = f64::NAN;
+    model.laser_width = f64::INFINITY;
 
-    // Must not panic on NaN inputs:
-    model.sanitize();
+    // Campi validi che non devono andare persi al round-trip.
+    model.theme_mode = ThemeMode::ForceDarkOled;
+    model.barrel_button_action = BarrelButtonAction::ColorPicker;
+    model.hud_telemetry_enabled = true;
+    model.set_shortcut("undo", "<Control><Alt>u");
+
+    model
+        .save_atomic(&temp_path)
+        .expect("save_atomic deve sanitizzare i valori non finiti");
+
+    let raw = fs::read_to_string(&temp_path).expect("rillegere il file salvato");
+    assert!(
+        !raw.contains(": null"),
+        "Il JSON salvato non deve contenere null per campi float: {raw}"
+    );
+
+    let loaded = FullAppSettingsModel::load_or_default(&temp_path);
+    assert_eq!(loaded.theme_mode, ThemeMode::ForceDarkOled);
+    assert_eq!(loaded.barrel_button_action, BarrelButtonAction::ColorPicker);
+    assert!(loaded.hud_telemetry_enabled);
+    assert_eq!(loaded.get_shortcut("undo"), "<Control><Alt>u");
+    assert_eq!(loaded.min_contact_pressure, 0.05);
+    assert_eq!(loaded.anti_hover_blip_threshold, 0.065);
+    assert_eq!(loaded.one_euro_cutoff_hz, 1.0);
+    assert_eq!(loaded.dark_sheet_ruling_contrast, 0.18);
+    assert_eq!(loaded.floating_bars_opacity, 0.95);
+    assert_eq!(loaded.orthogonal_snap_tolerance_deg, 8.0);
+    assert_eq!(loaded.rdp_epsilon_factor, 0.04);
+    assert_eq!(loaded.eraser_radius, 16.0);
+    assert_eq!(loaded.laser_width, 5.0);
+
+    let _ = fs::remove_file(temp_path);
+}
+
+#[test]
+fn test_f02_partial_settings_json_preserves_known_fields() {
+    let temp_path = unique_test_path("partial_settings");
+    fs::write(&temp_path, r#"{"min_contact_pressure": 0.075}"#).unwrap();
+
+    let loaded = FullAppSettingsModel::load_or_default(&temp_path);
+    let mut expected = FullAppSettingsModel::default();
+    expected.min_contact_pressure = 0.075;
+    assert_eq!(
+        loaded, expected,
+        "Un JSON parziale deve preservare il campo noto e usare i default per gli altri"
+    );
+
+    let _ = fs::remove_file(temp_path);
+}
+
+#[test]
+fn test_f02_unknown_enum_variants_do_not_reset_other_fields() {
+    let temp_path = unique_test_path("unknown_enums");
+    let payload = serde_json::json!({
+        "min_contact_pressure": 0.09,
+        "adapt_ink_rec709": false,
+        "hud_telemetry_enabled": true,
+        "pressure_curve": "QuantumCurve",
+        "stylus_sensitivity": "Ultrasoft",
+        "theme_mode": "NeonCyberpunk",
+        "barrel_button_action": "SelfDestruct",
+        "eraser_mode": "Magic"
+    });
+    fs::write(&temp_path, payload.to_string()).unwrap();
+
+    let loaded = FullAppSettingsModel::load_or_default(&temp_path);
+    assert_eq!(loaded.min_contact_pressure, 0.09);
+    assert!(!loaded.adapt_ink_rec709);
+    assert!(loaded.hud_telemetry_enabled);
+    assert_eq!(loaded.pressure_curve, PressureCurve::Linear);
+    assert_eq!(loaded.stylus_sensitivity, StylusSensitivity::Medium);
+    assert_eq!(loaded.theme_mode, ThemeMode::System);
+    assert_eq!(
+        loaded.barrel_button_action,
+        BarrelButtonAction::InstantEraser
+    );
+    assert_eq!(loaded.eraser_mode, EraserMode::WholeStroke);
+
+    let _ = fs::remove_file(temp_path);
+}
+
+#[test]
+fn test_f02_partial_app_preferences_and_unknown_enum_use_defaults() {
+    let temp_path = unique_test_path("partial_prefs");
+    fs::write(
+        &temp_path,
+        r#"{"dock_y": 260.0, "eraser_mode": "UnknownMode"}"#,
+    )
+    .unwrap();
+
+    let loaded =
+        AppPreferences::load_from_path(&temp_path).expect("JSON parziale deve deserializzare");
+    assert_eq!(loaded.dock_y, 260.0);
+    assert_eq!(loaded.stroke_width, AppPreferences::default().stroke_width);
+    assert_eq!(loaded.slots.len(), AppPreferences::default().slots.len());
+    assert_eq!(loaded.active_slot_index, 0);
+    assert_eq!(loaded.eraser_mode, EraserMode::WholeStroke);
+    assert_eq!(loaded.eraser_radius, 16.0);
+    assert_eq!(loaded.laser_width, 5.0);
+
+    let _ = fs::remove_file(temp_path);
+}
+
+#[test]
+fn test_f02_partial_dashboard_store_preserves_known_fields() {
+    let temp_path = unique_test_path("partial_recents");
+    fs::write(
+        &temp_path,
+        r#"{"default_notes_dir": "/tmp/uninote_notes_custom"}"#,
+    )
+    .unwrap();
+
+    let store = uninote_app::preferences::DashboardRecentStore::load_or_default(&temp_path);
+    assert_eq!(store.default_notes_dir, "/tmp/uninote_notes_custom");
+    assert!(store.recent_files.is_empty());
+
+    let _ = fs::remove_file(temp_path);
+}
+
+#[test]
+fn test_f04_settings_window_is_released_after_destroy() {
+    run_on_gtk_thread(|| {
+        let weak = {
+            let settings = Rc::new(RefCell::new(FullAppSettingsModel::default()));
+            let win = UniNoteSettingsWindow::with_settings(settings);
+            let weak = win.window().downgrade();
+            assert!(
+                weak.upgrade().is_some(),
+                "La finestra deve essere viva prima della chiusura"
+            );
+            win.window().destroy();
+            weak
+        };
+        assert!(
+            weak.upgrade().is_none(),
+            "La finestra impostazioni non deve restare viva dopo destroy/drop (nessuno strong ref trattenuto da StyleManager o cicli di segnali)"
+        );
+    });
 }
 
 #[test]

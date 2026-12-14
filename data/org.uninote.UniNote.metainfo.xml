@@ -48,6 +48,12 @@
   <content_rating type="oars-1.1"/>
   <releases>
   <releases>
+    <release version="0.7.3" date="2026-12-14">
+      <description>
+        <p>Release v0.7.3: batch finding Alti su storage, stroke, geometria, testo, impostazioni e input config; integrita WAL, backup atomico, cache e undo/redo, markup Pango bilanciato, preferenze finite/retrocompatibili.</p>
+      </description>
+    </release>
+  <releases>
     <release version="0.7.2" date="2026-12-14">
       <description>
         <p>Release v0.7.2: Risolti path traversal/overwrite nella creazione, rinomina e duplicazione documenti, validazione e limiti di sicurezza per sfondi Ruled/Grid degeneri in dashboard, canvas ed export PDF, allineamento sanitizzazione titoli.</p>

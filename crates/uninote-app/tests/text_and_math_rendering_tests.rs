@@ -1,9 +1,9 @@
 use gtk4::cairo::{Context, Format, ImageSurface};
 use uninote_app::markdown_renderer::{
     bare_math_candidate, draw_display_math, draw_inline_math, draw_text_item, is_char_escaped,
-    measure_text_item_height, measure_text_item_height_for_layer, parse_text_blocks,
-    resolve_text_color, theme_text_color, tokenize_inline_spans, unescape_dollars, InlineSpan,
-    ParsedBlock,
+    markdown_line_to_pango, measure_text_item_height, measure_text_item_height_for_layer,
+    parse_text_blocks, resolve_text_color, theme_text_color, tokenize_inline_spans,
+    unescape_dollars, InlineSpan, ParsedBlock,
 };
 use uninote_app::math_renderer::{
     render_latex_styled, render_latex_to_surface, render_latex_to_svg,
@@ -747,4 +747,64 @@ fn test_underlay_bare_formula_uses_math_metrics() {
         (measured - expected_height).abs() < 0.01,
         "Il layer Underlay deve misurare la formula con le metriche STIX: misurato={measured}, atteso={expected_height}"
     );
+}
+
+// --- F03: Markdown con enfasi annidata produce markup Pango ben formato ---
+
+fn pango_plain_text_from_markup(markup: &str) -> String {
+    let surface = ImageSurface::create(Format::ARgb32, 8, 8).expect("ImageSurface create");
+    let cr = Context::new(&surface).expect("Cairo Context create");
+    let layout = pangocairo::functions::create_layout(&cr);
+    layout.set_markup(markup);
+    layout.text().as_str().to_string()
+}
+
+#[test]
+fn test_markdown_nested_emphasis_produces_balanced_pango_markup() {
+    let cases: &[(&str, &str)] = &[
+        ("***x***", "x"),
+        ("**a *b***", "a b"),
+        ("*a **b***", "a b"),
+        ("**a *b* c**", "a b c"),
+        ("*a **b** c*", "a b c"),
+        ("***a *b* c***", "a b c"),
+        ("**a `code` b**", "a code b"),
+        ("`**x**`", "**x**"),
+        (r"\*x\*", "*x*"),
+        (r"2 \* 3", "2 * 3"),
+        (r"\`x\`", "`x`"),
+        ("**unclosed", "**unclosed"),
+        ("*unclosed", "*unclosed"),
+    ];
+
+    for (source, expected_text) in cases {
+        let markup = markdown_line_to_pango(source);
+        assert!(
+            !markup.contains("<b><i>") || !markup.contains("</b></i>"),
+            "tag incrociati per {source:?}: {markup}"
+        );
+        let rendered = pango_plain_text_from_markup(&markup);
+        assert_eq!(
+            rendered, *expected_text,
+            "testo Pango inatteso per {source:?}: markup={markup}"
+        );
+    }
+
+    // I tag annidati devono seguire l'ordine LIFO di apertura/chiusura.
+    assert_eq!(markdown_line_to_pango("***x***"), "<b><i>x</i></b>");
+    assert_eq!(markdown_line_to_pango("**a *b***"), "<b>a <i>b</i></b>");
+    assert_eq!(markdown_line_to_pango("*a **b***"), "<i>a <b>b</b></i>");
+}
+
+#[test]
+fn test_code_span_protects_inline_math_from_interpretation() {
+    let spans = tokenize_inline_spans("`$x$` e `**y**`");
+    assert_eq!(spans.len(), 1);
+    match &spans[0] {
+        InlineSpan::Text(t) => {
+            assert!(t.contains("<tt>$x$</tt>"), "markup inatteso: {t}");
+            assert!(t.contains("<tt>**y**</tt>"), "markup inatteso: {t}");
+        }
+        other => panic!("atteso solo testo, ottenuto {other:?}"),
+    }
 }
