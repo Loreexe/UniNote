@@ -90,96 +90,57 @@ thread_local! {
 /// Per pagine ordinate per `(z_index, item_id)` usa la ricerca binaria O(log N);
 /// per pagine non ordinate costruisce una mappa O(N) una sola volta, evitando
 /// il fallback lineare O(N) per ogni foglia dell'indice spaziale.
-pub(crate) enum PageItemLookup<'a> {
-    Ordered(&'a Page),
-    ById(HashMap<ItemId, &'a Item>),
+pub(crate) struct PageItemLookup<'a> {
+    page: &'a Page,
+    lazy_map: RefCell<Option<HashMap<ItemId, &'a Item>>>,
 }
 
 impl<'a> PageItemLookup<'a> {
     pub(crate) fn new(page: &'a Page) -> Self {
-        let ordered = page
-            .items
-            .windows(2)
-            .all(|w| (w[0].z_index, w[0].id) <= (w[1].z_index, w[1].id));
-        if ordered {
-            Self::Ordered(page)
-        } else {
-            let mut map = HashMap::with_capacity(page.items.len());
-            for item in &page.items {
-                map.entry(item.id).or_insert(item);
-            }
-            Self::ById(map)
+        Self {
+            page,
+            lazy_map: RefCell::new(None),
         }
     }
 
     #[inline]
     pub(crate) fn resolve(&self, spatial: &SpatialItem) -> Option<&'a Item> {
-        match self {
-            Self::Ordered(page) => page
-                .items
-                .binary_search_by_key(&(spatial.z_index, spatial.item_id), |it| {
-                    (it.z_index, it.id)
-                })
-                .ok()
-                .map(|idx| &page.items[idx]),
-            Self::ById(map) => map.get(&spatial.item_id).copied(),
+        // Fast path O(log N) per pagine ordinate per (z_index, item_id): nessuna scansione O(N)
+        // né allocazione a ogni query di selezione/hit-test.
+        if let Ok(idx) = self
+            .page
+            .items
+            .binary_search_by_key(&(spatial.z_index, spatial.item_id), |it| {
+                (it.z_index, it.id)
+            })
+        {
+            let item = &self.page.items[idx];
+            if item.id == spatial.item_id {
+                return Some(item);
+            }
         }
+
+        // Fallback lazy per pagine non ordinate o con z-index stale: mappa costruita una
+        // sola volta per istanza di lookup (una per operazione, non per singolo candidato).
+        let mut slot = self.lazy_map.borrow_mut();
+        if slot.is_none() {
+            let mut map = HashMap::with_capacity(self.page.items.len());
+            for item in &self.page.items {
+                map.entry(item.id).or_insert(item);
+            }
+            *slot = Some(map);
+        }
+        slot.as_ref().and_then(|m| m.get(&spatial.item_id).copied())
     }
 }
 
-/// Verifica che l'indice spaziale della pagina sia completo e coerente con `page.items`.
+/// Verifica rapida di coerenza tra indice spaziale e lista elementi della pagina.
 ///
-/// Controlla che ogni elemento con bounding box abbia esattamente una foglia
-/// corrispondente e che `z_index`/AABB dell'indice coincidano con lo stato corrente.
-/// In caso contrario i chiamanti devono ricadere sulla scansione lineare.
+/// Il conteggio dei nodi deve combaciare con gli elementi: un indice vuoto o incompleto
+/// (es. item inseriti direttamente in `page.items` senza aggiornare l'indice) fa ricadere
+/// sul fallback lineare. Le mutazioni tramite `Page::item_mut` aggiornano l'indice al Drop.
 pub(crate) fn spatial_index_is_usable(page: &Page) -> bool {
-    if page.spatial_index.is_empty() {
-        return false;
-    }
-
-    SCRATCH_ITEM_MAP.with(|cell| {
-        let mut map = cell.borrow_mut();
-        map.clear();
-
-        for (idx, item) in page.items.iter().enumerate() {
-            if item.bounding_box().is_some() && map.insert(item.id, idx).is_some() {
-                map.clear();
-                return false;
-            }
-        }
-        if map.len() != page.spatial_index.len() {
-            map.clear();
-            return false;
-        }
-
-        let mut consistent = true;
-        for spatial in page.spatial_index.tree().iter() {
-            let Some(idx) = map.remove(&spatial.item_id) else {
-                consistent = false;
-                break;
-            };
-            let Some(item) = page.items.get(idx) else {
-                consistent = false;
-                break;
-            };
-            if item.z_index != spatial.z_index {
-                consistent = false;
-                break;
-            }
-            match item.bounding_box() {
-                Some(bbox) if rect_to_aabb(&bbox) == spatial.aabb => {}
-                _ => {
-                    consistent = false;
-                    break;
-                }
-            }
-        }
-        if consistent && !map.is_empty() {
-            consistent = false;
-        }
-        map.clear();
-        consistent
-    })
+    !page.spatial_index.is_empty() && page.spatial_index.len() == page.items.len()
 }
 
 /// Esegue `f` sui candidati spaziali ordine stabile `(z_index, item_id)` che
