@@ -135,18 +135,10 @@ jobs:
             git rust pkgconf gtk4 libadwaita poppler-glib cairo \
             hicolor-icon-theme shared-mime-info
 
-      - name: Verify PKGBUILD version matches release tag
+      - name: Verify version metadata matches release tag
         env:
           RAW_TAG: ${{ github.event.inputs.tag_name || github.ref_name }}
-        run: |
-          set -euo pipefail
-          TAG="${RAW_TAG#refs/tags/}"
-          TAG="${TAG#v}"
-          PKGVER="$(sed -n 's/^pkgver=//p' packaging/aur/uninote/PKGBUILD | head -n1)"
-          if [ "${PKGVER}" != "${TAG}" ]; then
-            echo "::error::pkgver della ricetta AUR (${PKGVER}) diverso dal tag di release (${TAG}). Aggiorna packaging/aur/uninote/PKGBUILD e .SRCINFO prima del tag."
-            exit 1
-          fi
+        run: bash scripts/check_version_consistency.sh "${RAW_TAG}"
 
       - name: Build package with makepkg
         run: |

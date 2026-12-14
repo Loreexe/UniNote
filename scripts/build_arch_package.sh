@@ -23,8 +23,9 @@ cp "${ROOT_DIR}/packaging/aur/uninote/PKGBUILD" "${ROOT_DIR}/packaging/aur/PKGBU
 cp "${ROOT_DIR}/packaging/aur/uninote/.SRCINFO" "${ROOT_DIR}/packaging/aur/.SRCINFO"
 cp "${ROOT_DIR}/packaging/aur/uninote-git/PKGBUILD" "${ROOT_DIR}/packaging/aur/PKGBUILD.git"
 
-# 2. Prepara la directory di build
+# 2. Prepara la directory di build allineando sempre pkgver a Cargo.toml
 cp "${ROOT_DIR}/packaging/aur/uninote/PKGBUILD" "${BUILD_DIR}/PKGBUILD"
+sed -i "s/^pkgver=.*/pkgver=${VERSION}/" "${BUILD_DIR}/PKGBUILD"
 
 # 3. Esegui makepkg (scarica il tarball della release ufficiale v${VERSION} e verifica sha256)
 #    --nocheck: la suite completa è già eseguita dal quality gate (RULES §4) prima del tag;

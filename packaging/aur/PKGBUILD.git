@@ -13,6 +13,7 @@ depends=(
     'cairo'
     'hicolor-icon-theme'
     'shared-mime-info'
+    'librsvg'
 )
 makedepends=(
     'cargo'

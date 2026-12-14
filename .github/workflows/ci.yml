@@ -29,6 +29,9 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Validate version metadata consistency
+        run: bash scripts/check_version_consistency.sh
+
       - name: Install system dependencies
         run: |
           sudo apt-get update
