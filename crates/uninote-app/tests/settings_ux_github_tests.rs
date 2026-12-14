@@ -476,11 +476,13 @@ fn test_m3_github_tab_shows_current_version_badge() {
         let win = UniNoteSettingsWindow::with_settings(settings);
         let root: gtk4::Widget = win.window().clone().upcast();
 
-        assert_eq!(uninote_app::APP_VERSION, "0.7.0");
-        assert_eq!(uninote_app::APP_VERSION_LABEL, "v0.7.0");
+        let expected_version = env!("CARGO_PKG_VERSION");
+        let expected_label = format!("v{expected_version}");
+        assert_eq!(uninote_app::APP_VERSION, expected_version);
+        assert_eq!(uninote_app::APP_VERSION_LABEL, expected_label);
         assert!(
-            tree_contains_label(&root, "v0.7.0"),
-            "Il badge di versione v0.7.0 deve essere presente nella scheda GitHub"
+            tree_contains_label(&root, &expected_label),
+            "Il badge di versione {expected_label} deve essere presente nella scheda GitHub"
         );
     });
 }

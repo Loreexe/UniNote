@@ -38,6 +38,21 @@ pub enum InputDisposition {
 /// lo stato decade automaticamente a Idle per evitare di bloccare indefinitamente le gesture touch.
 pub const PROXIMITY_TIMEOUT_NS: u64 = 300_000_000; // 300ms
 
+/// Timeout di sicurezza per PenDrawing (500 ms): se lo stilo non invia più campioni mentre è a contatto
+/// (es. Up/Cancel persi per perdita di focus o gesture del compositor), lo stato decade a Idle per
+/// evitare un blocco permanente di touch e mouse.
+pub const DRAWING_TIMEOUT_NS: u64 = 500_000_000; // 500ms
+
+/// Soglia minima di pressione per considerare un campione Stylus a contatto reale col vetro.
+/// Coerente con il filtro anti-blip di RULES §2.2 (< 0.065): i campioni hover o con pressione
+/// assente/zero vengono trattati come prossimità e non come disegno.
+const STYLUS_CONTACT_MIN_PRESSURE: f64 = 0.065;
+
+#[inline]
+fn stylus_has_contact(sample: &InputSample) -> bool {
+    matches!(sample.pressure, Some(p) if p.is_finite() && p >= STYLUS_CONTACT_MIN_PRESSURE)
+}
+
 /// Motore di rifiuto del palmo con macchina a stati esplicita e tracciamento slot touch.
 pub struct PalmRejectionEngine {
     state: PalmState,
@@ -113,19 +128,48 @@ impl PalmRejectionEngine {
     /// Segnala l'ingresso o l'uscita della penna dal raggio di prossimità hardware.
     pub fn on_pen_proximity(&mut self, in_proximity: bool, timestamp_ns: u64) {
         if in_proximity {
-            self.state = PalmState::PenProximity;
+            // Non degradare PenDrawing a PenProximity: il contatto attivo ha priorità sulla prossimità.
+            if self.state != PalmState::PenDrawing {
+                self.state = PalmState::PenProximity;
+            }
             self.last_pen_time_ns = timestamp_ns;
-        } else if self.state == PalmState::PenProximity {
+        } else if matches!(self.state, PalmState::PenProximity | PalmState::PenDrawing) {
             self.state = PalmState::PenCooldown;
             self.last_pen_time_ns = timestamp_ns;
         }
     }
 
-    /// Verifica e applica la decadenza automatica a Idle di PenProximity (300ms) e PenCooldown (200ms).
+    /// Aggiorna il timestamp dell'ultima attività dello stilo durante un contatto attivo.
+    ///
+    /// Il canvas chiama questo metodo a ogni evento Motion dello stilo: senza aggiornamento
+    /// un tratto lungo potrebbe superare `DRAWING_TIMEOUT_NS` e far decadere `PenDrawing`
+    /// a `Idle` a metà scrittura.
+    pub fn note_pen_activity(&mut self, timestamp_ns: u64) {
+        if self.state == PalmState::PenDrawing {
+            self.last_pen_time_ns = timestamp_ns;
+        }
+    }
+
+    /// Segnala la fine del contatto dello stilo (sollevamento/pressione sotto soglia).
+    /// Se lo stato è PenDrawing lo porta in PenCooldown così il timeout di disegno non resta armato.
+    pub fn end_stylus_contact(&mut self, timestamp_ns: u64) {
+        if self.state == PalmState::PenDrawing {
+            self.state = PalmState::PenCooldown;
+            self.last_pen_time_ns = timestamp_ns;
+        }
+    }
+
+    /// Verifica e applica la decadenza automatica a Idle di PenProximity (300ms), PenDrawing (500ms)
+    /// e PenCooldown (200ms).
     #[inline]
     fn update_timeouts(&mut self, timestamp_ns: u64) {
         if self.state == PalmState::PenProximity
             && timestamp_ns.saturating_sub(self.last_pen_time_ns) >= PROXIMITY_TIMEOUT_NS
+        {
+            self.state = PalmState::Idle;
+        }
+        if self.state == PalmState::PenDrawing
+            && timestamp_ns.saturating_sub(self.last_pen_time_ns) >= DRAWING_TIMEOUT_NS
         {
             self.state = PalmState::Idle;
         }
@@ -191,7 +235,12 @@ impl PalmRejectionEngine {
 
                 match sample.phase {
                     InputPhase::Down | InputPhase::Move => {
-                        self.state = PalmState::PenDrawing;
+                        if stylus_has_contact(sample) {
+                            self.state = PalmState::PenDrawing;
+                        } else {
+                            // Hover o campione aereo: prossimità, non disegno attivo.
+                            self.state = PalmState::PenProximity;
+                        }
                     }
                     InputPhase::Up | InputPhase::Cancel => {
                         self.state = PalmState::PenCooldown;

@@ -231,7 +231,14 @@ fn test_move_items_1000_undo_redo_cycles_drift() {
             cached_bezier: Vec::new(),
         };
 
-        history.execute(DocCommand::AddStroke { page_id, stroke }, &mut doc);
+        history.execute(
+            DocCommand::AddStroke {
+                page_id,
+                stroke,
+                item_id: None,
+            },
+            &mut doc,
+        );
         let item_id = doc.pages[0].items.last().unwrap().id;
 
         // Execute MoveItems
@@ -390,6 +397,7 @@ fn test_move_items_edge_cases() {
         DocCommand::AddStroke {
             page_id,
             stroke: s1,
+            item_id: None,
         },
         &mut doc,
     );
@@ -397,6 +405,7 @@ fn test_move_items_edge_cases() {
         DocCommand::AddStroke {
             page_id,
             stroke: s2,
+            item_id: None,
         },
         &mut doc,
     );
@@ -472,7 +481,14 @@ fn test_move_items_nan_delta_corrupts_coordinates() {
         cached_bbox: None,
         cached_bezier: Vec::new(),
     };
-    history.execute(DocCommand::AddStroke { page_id, stroke }, &mut doc);
+    history.execute(
+        DocCommand::AddStroke {
+            page_id,
+            stroke,
+            item_id: None,
+        },
+        &mut doc,
+    );
     let item_id = doc.pages[0].items[0].id;
 
     history.execute(

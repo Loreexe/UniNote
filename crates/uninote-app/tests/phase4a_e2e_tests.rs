@@ -1590,10 +1590,8 @@ fn test_t1_f12_01_github_tab_presence_and_order() {
 #[test]
 fn test_t1_f12_02_github_tab_version_matches_manifest() {
     let pkg_ver = env!("CARGO_PKG_VERSION");
-    assert_eq!(
-        pkg_ver, "0.7.0",
-        "Cargo package version must match target 0.7.0"
-    );
+    assert_eq!(uninote_app::APP_VERSION, pkg_ver);
+    assert_eq!(uninote_app::APP_VERSION_LABEL, format!("v{pkg_ver}"));
 }
 
 #[test]
@@ -1628,7 +1626,8 @@ fn test_t1_f12_05_github_tab_license_display_gpl3() {
 // --- F13: SemVer 0.7.0 & Quality Gate ---
 
 #[test]
-fn test_t1_f13_01_semver_workspace_version_is_0_5_4() {
+fn test_t1_f13_01_semver_workspace_version_matches_crate() {
+    let pkg_ver = env!("CARGO_PKG_VERSION");
     let cargo_toml = fs::read_to_string(
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
@@ -1638,15 +1637,20 @@ fn test_t1_f13_01_semver_workspace_version_is_0_5_4() {
     )
     .expect("Failed to read workspace Cargo.toml");
     assert!(
-        cargo_toml.contains("version = \"0.7.0\""),
-        "Workspace Cargo.toml must declare version = \"0.7.0\""
+        cargo_toml.contains(&format!("version = \"{pkg_ver}\"")),
+        "Workspace Cargo.toml must declare version = \"{pkg_ver}\""
     );
 }
 
 #[test]
-fn test_t1_f13_02_window_version_badge_displays_v0_5_4() {
-    let badge_text = concat!("v", env!("CARGO_PKG_VERSION"));
-    assert_eq!(badge_text, "v0.7.0", "UI badge must display v0.7.0");
+fn test_t1_f13_02_window_version_badge_displays_manifest_version() {
+    let pkg_ver = env!("CARGO_PKG_VERSION");
+    let badge_text = format!("v{pkg_ver}");
+    assert_eq!(
+        badge_text,
+        uninote_app::APP_VERSION_LABEL,
+        "UI badge must display the manifest version"
+    );
 }
 
 #[test]
@@ -2958,9 +2962,9 @@ fn test_t3_12_cross_doc_clipboard_transfer_legacy_to_subfolder_note() {
 fn test_t3_13_github_tab_inspect_version_matches_note_metadata_and_badge() {
     // F12 + F13
     let manifest_ver = env!("CARGO_PKG_VERSION");
-    let badge_ver = concat!("v", env!("CARGO_PKG_VERSION"));
-    assert_eq!(manifest_ver, "0.7.0");
-    assert_eq!(badge_ver, "v0.7.0");
+    let badge_ver = format!("v{manifest_ver}");
+    assert_eq!(uninote_app::APP_VERSION, manifest_ver);
+    assert_eq!(uninote_app::APP_VERSION_LABEL, badge_ver);
 }
 
 // ============================================================================
@@ -3128,7 +3132,7 @@ fn test_t4_scenario_4_settings_customization_and_github_discovery() {
         GITHUB_ISSUES_URL,
         "https://github.com/Loreexe/UniNote/issues"
     );
-    assert_eq!(env!("CARGO_PKG_VERSION"), "0.7.0");
+    assert_eq!(env!("CARGO_PKG_VERSION"), uninote_app::APP_VERSION);
 }
 
 /// Scenario 5: Heavy stress clipboard lifecycle

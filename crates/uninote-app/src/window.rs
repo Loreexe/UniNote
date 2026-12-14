@@ -1092,10 +1092,15 @@ impl UniNoteWindow {
         // Nuovo Quaderno
         let card_new = make_export_item(IconKind::Add, "Nuovo quaderno", "Ctrl+N");
         let c_new = canvas.clone();
+        let d_new = dashboard.clone();
+        let win_new = window.clone();
         let exp_pop_ref2 = export_popover.clone();
         card_new.connect_clicked(move |_| {
             exp_pop_ref2.popdown();
             c_new.new_document();
+            register_recent_from_canvas(&c_new, &d_new);
+            let title = c_new.document_title();
+            win_new.set_title(Some(&format!("UniNote — {}", title)));
         });
         export_box.append(&card_new);
 
@@ -2262,6 +2267,7 @@ impl UniNoteWindow {
         let key_controller = EventControllerKey::new();
         let c_keys = canvas.clone();
         let win_keys = window.clone();
+        let d_keys = dashboard.clone();
         let hud_keys = hud.clone();
         let lbl_zoom_sync = lbl_zoom.clone();
         key_controller.connect_key_pressed(move |_ctrl, keyval, _keycode, modifier| {
@@ -2372,6 +2378,9 @@ impl UniNoteWindow {
                         }
                         gdk::Key::n | gdk::Key::N => {
                             c_keys.new_document();
+                            register_recent_from_canvas(&c_keys, &d_keys);
+                            let title = c_keys.document_title();
+                            win_keys.set_title(Some(&format!("UniNote — {}", title)));
                             return glib::Propagation::Stop;
                         }
                         _ => {}
@@ -2437,6 +2446,7 @@ impl UniNoteWindow {
         let c_open = canvas.clone();
         let s_open = stack.clone();
         let w_open = window.clone();
+        let d_open = dashboard.clone();
         let nb_open = notebook_dock_box.clone();
         let wb_open = whiteboard_dock_box.clone();
         dashboard.connect_open_document(move |path| {
@@ -2455,6 +2465,7 @@ impl UniNoteWindow {
                     );
                     return;
                 }
+                register_recent_from_canvas(&c_open, &d_open);
             } else {
                 let _ = c_open.open_file(path);
             }
@@ -2512,10 +2523,12 @@ impl UniNoteWindow {
         let c_import = canvas.clone();
         let s_import = stack.clone();
         let w_import = window.clone();
+        let d_import = dashboard.clone();
         let nb_import = notebook_dock_box.clone();
         let wb_import = whiteboard_dock_box.clone();
         dashboard.connect_import_pdf(move |path| match c_import.create_from_pdf(&path) {
             Ok(_) => {
+                register_recent_from_canvas(&c_import, &d_import);
                 let is_wb = c_import.document_format() == DocumentFormat::Whiteboard;
                 nb_import.set_visible(!is_wb);
                 wb_import.set_visible(is_wb);
@@ -2547,10 +2560,11 @@ impl UniNoteWindow {
 
         window.set_content(Some(&stack));
 
-        // Salvataggio garantito prima della chiusura della finestra
+        // Salvataggio garantito prima della chiusura della finestra: committa l'editor inline
+        // e attende lo svuotamento della coda FIFO del worker di storage.
         let c_close = canvas.clone();
         window.connect_close_request(move |_| {
-            c_close.persist_changes();
+            c_close.flush_finalize();
             glib::Propagation::Proceed
         });
 
@@ -2639,33 +2653,21 @@ impl UniNoteWindow {
         bg: uninote_core::model::PageBackground,
     ) -> Self {
         let win = Self::new(app);
-        win.canvas.create_document(title, format, bg);
+        let safe_title = crate::canvas::sanitize_note_stem(title);
+        win.canvas.create_document(&safe_title, format, bg);
         win.sync_dock_mode();
         win.canvas.center_page_1();
 
-        // Autosave: assegna file fisico predefinito nella cartella note e avvia StorageWorker
+        // Autosave: assegna file fisico univoco nella cartella note predefinita e avvia StorageWorker
         let store = crate::preferences::DashboardRecentStore::load();
         let _ = store.ensure_default_notes_dir();
         let notes_dir = std::path::PathBuf::from(&store.default_notes_dir);
-        let note_path = notes_dir.join(format!("{}.uninote", title));
+        let note_path = crate::canvas::unique_note_path_in_dir(&notes_dir, &safe_title);
 
         if let Err(e) = win.canvas.save_as(note_path.clone()) {
             eprintln!("Attenzione: impossibile inizializzare autosave: {}", e);
         } else {
-            let mut store_update = crate::preferences::DashboardRecentStore::load();
-            let meta = crate::preferences::RecentDocumentMeta {
-                file_path: note_path.to_string_lossy().to_string(),
-                title: title.to_string(),
-                format,
-                last_modified_timestamp: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0),
-                page_count: 1,
-                thumbnail_path: None,
-            };
-            store_update.add_recent(meta);
-            let _ = store_update.save();
+            register_recent_from_canvas(&win.canvas, &win.dashboard);
         }
 
         win.show_editor();
@@ -2678,6 +2680,7 @@ impl UniNoteWindow {
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let win = Self::new(app);
         win.canvas.create_from_pdf(pdf_path)?;
+        register_recent_from_canvas(&win.canvas, &win.dashboard);
         win.sync_dock_mode();
         win.canvas.center_page_1();
         win.show_editor();
@@ -2687,4 +2690,28 @@ impl UniNoteWindow {
     pub fn present(&self) {
         self.window.present();
     }
+}
+
+/// Registra/aggiorna nei recenti il documento attualmente collegato a un file su disco.
+fn register_recent_from_canvas(
+    canvas: &NoteCanvas,
+    dashboard: &crate::dashboard::UniNoteDashboard,
+) {
+    let Some(path) = canvas.file_path() else {
+        return;
+    };
+    let (title, format, page_count) = {
+        let state_rc = canvas.state();
+        let st = state_rc.borrow();
+        (
+            st.document.title.clone(),
+            st.document.format,
+            st.document.pages.len().max(1),
+        )
+    };
+    let meta = crate::canvas::recent_meta_for_document(&path, &title, format, page_count);
+    let store_rc = dashboard.store();
+    let mut store = store_rc.borrow_mut();
+    store.add_recent(meta);
+    let _ = store.save();
 }

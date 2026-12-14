@@ -2911,6 +2911,7 @@ fn test_t4_scenario_1_university_physics_lecture_note() {
                 ItemKind::Stroke(s) => s,
                 _ => panic!(),
             },
+            item_id: None,
         },
         &mut doc,
     );
@@ -2921,6 +2922,7 @@ fn test_t4_scenario_1_university_physics_lecture_note() {
                 ItemKind::Stroke(s) => s,
                 _ => panic!(),
             },
+            item_id: None,
         },
         &mut doc,
     );
@@ -2982,6 +2984,7 @@ fn test_t4_scenario_2_math_exam_derivation_and_highlighter() {
                 ItemKind::Stroke(s) => s,
                 _ => panic!(),
             },
+            item_id: None,
         },
         &mut doc,
     );
@@ -3001,6 +3004,7 @@ fn test_t4_scenario_2_math_exam_derivation_and_highlighter() {
                 ItemKind::Stroke(s) => s,
                 _ => panic!(),
             },
+            item_id: None,
         },
         &mut doc,
     );

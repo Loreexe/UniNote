@@ -100,6 +100,7 @@ fn test_command_history_undo_redo_monotonic_revisions() {
         DocCommand::AddStroke {
             page_id,
             stroke: stroke.clone(),
+            item_id: None,
         },
         &mut doc,
     );
@@ -283,7 +284,14 @@ fn test_doc_command_move_items_undo_redo() {
         cached_bezier: Vec::new(),
     };
 
-    history.execute(DocCommand::AddStroke { page_id, stroke }, &mut doc);
+    history.execute(
+        DocCommand::AddStroke {
+            page_id,
+            stroke,
+            item_id: None,
+        },
+        &mut doc,
+    );
     assert_eq!(doc.pages[0].items.len(), 1);
     let item_id = doc.pages[0].items[0].id;
 
@@ -433,6 +441,7 @@ fn test_command_history_batch_atomic_undo_redo() {
         DocCommand::AddStroke {
             page_id,
             stroke: dummy_stroke(1, 10.0, 10.0),
+            item_id: None,
         },
         &mut doc,
     );
@@ -440,6 +449,7 @@ fn test_command_history_batch_atomic_undo_redo() {
         DocCommand::AddStroke {
             page_id,
             stroke: dummy_stroke(2, 30.0, 30.0),
+            item_id: None,
         },
         &mut doc,
     );
@@ -447,6 +457,7 @@ fn test_command_history_batch_atomic_undo_redo() {
         DocCommand::AddStroke {
             page_id,
             stroke: dummy_stroke(3, 50.0, 50.0),
+            item_id: None,
         },
         &mut doc,
     );

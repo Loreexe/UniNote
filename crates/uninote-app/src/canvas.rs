@@ -13,6 +13,7 @@ use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::DrawingArea;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Instant;
@@ -319,6 +320,9 @@ pub struct CanvasState {
     pub history: CommandHistory,
     pub storage_worker: Option<StorageWorker>,
     pub file_path: Option<PathBuf>,
+    /// Asset immagini inseriti nel documento e non ancora copiati in un file di destinazione.
+    /// Conserva `(mime_type, bytes)` per hash SHA-256 per non perdere le immagini in `save_as`.
+    pub pending_assets: HashMap<String, (String, Vec<u8>)>,
     pub save_status: SaveStatus,
     pub viewport: Viewport,
     pub active_tool: ActiveTool,
@@ -359,6 +363,7 @@ impl CanvasState {
             history: CommandHistory::new(100),
             storage_worker: None,
             file_path: None,
+            pending_assets: HashMap::new(),
             save_status: SaveStatus::Saved(0),
             viewport: Viewport::default(),
             active_tool: ActiveTool::Pen,
@@ -443,13 +448,48 @@ impl CanvasState {
         self.save_status = SaveStatus::Saved(rev);
     }
 
-    /// Invia la revisione corrente al worker di storage asincrono (se collegato).
+    /// Committa l'editor inline (se attivo) e invia la revisione corrente al worker.
     pub fn persist_changes(&mut self) {
+        if self.editor.is_active() {
+            // Il commit di un comando attivo invia già la revisione aggiornata all'interno di
+            // `commit_inline_editor`; evitiamo di accodare due volte lo stesso snapshot.
+            if self.commit_inline_editor() {
+                return;
+            }
+        }
+        self.persist_document_changes();
+    }
+
+    /// Snapshot e invio della revisione corrente al worker senza committare l'editor inline.
+    /// Usato internamente da `commit_inline_editor` per evitare ricorsione.
+    fn persist_document_changes(&mut self) {
         let rev = self.history.current_revision;
         self.save_status = SaveStatus::Saving(rev);
         if let Some(ref worker) = self.storage_worker {
             worker.save_revision(self.document.clone(), rev);
         }
+    }
+
+    /// Azzera lo stato interattivo/transitorio quando si sostituisce il documento corrente.
+    /// Non modifica documento, cronologia, file_path o storage_worker (gestiti dal chiamante).
+    fn reset_session_interaction_state(&mut self) {
+        self.pending_assets.clear();
+        self.save_status = SaveStatus::Saved(0);
+        self.viewport = Viewport::default();
+        self.active_tool = ActiveTool::Pen;
+        self.eraser_pointer = None;
+        self.last_eraser_doc_pos = None;
+        self.selection.clear();
+        self.active_builder = None;
+        self.active_device = None;
+        self.palm_engine = PalmRejectionEngine::new(TouchMode::GesturesOnly);
+        self.laser_trail = LaserTrail::default();
+        self.laser_tick_active = false;
+        self.last_sample_time = None;
+        self.last_stylus_time = None;
+        self.mouse_drag_start = None;
+        self.mouse_pan_start = None;
+        self.editor.reset();
     }
 
     /// Commit atomico dell'editor inline senza dipendere da widget GTK (testabile headless).
@@ -507,7 +547,7 @@ impl CanvasState {
                 },
                 &mut self.document,
             );
-            self.persist_changes();
+            self.persist_document_changes();
             self.stop_caret_blink();
             self.editor.reset();
             return true;
@@ -531,7 +571,7 @@ impl CanvasState {
         let committed = cmd.is_some();
         if let Some(cmd) = cmd {
             self.history.execute(cmd, &mut self.document);
-            self.persist_changes();
+            self.persist_document_changes();
         }
         self.stop_caret_blink();
         self.editor.reset();
@@ -619,6 +659,176 @@ pub fn adapt_ink_color(color: (f64, f64, f64, f64), is_dark_sheet: bool) -> (f64
             (r, g, b, a)
         }
     }
+}
+
+/// Sanifica un nome derivato da titolo/PDF stem per uso come componente di percorso.
+pub(crate) fn sanitize_note_stem(raw: &str) -> String {
+    let mut mapped = String::with_capacity(raw.len().min(120));
+    for (index, ch) in raw.trim().chars().enumerate() {
+        if index >= 120 {
+            break;
+        }
+        let safe = if ch.is_control()
+            || matches!(
+                ch,
+                '/' | '\\' | '\0' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
+            ) {
+            '_'
+        } else {
+            ch
+        };
+        mapped.push(safe);
+    }
+    let mut cleaned = mapped.trim().trim_matches('.').trim().to_string();
+    while cleaned.contains("..") {
+        cleaned = cleaned.replace("..", "_");
+    }
+    while cleaned.starts_with('.') {
+        cleaned.remove(0);
+    }
+    cleaned = cleaned.trim().trim_end_matches('.').trim().to_string();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        "Documento".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Restituisce un percorso `.uninote` univoco nella directory indicata, evitando overwrite.
+pub(crate) fn unique_note_path_in_dir(dir: &std::path::Path, stem: &str) -> PathBuf {
+    let safe_stem = sanitize_note_stem(stem);
+    let first = dir.join(format!("{safe_stem}.uninote"));
+    if !first.exists() {
+        return first;
+    }
+    let mut idx = 2usize;
+    loop {
+        let candidate = dir.join(format!("{safe_stem} ({idx}).uninote"));
+        if !candidate.exists() {
+            return candidate;
+        }
+        idx = idx.saturating_add(1);
+    }
+}
+
+/// Costruisce i metadati recente coerenti con il documento su disco.
+pub(crate) fn recent_meta_for_document(
+    file_path: &std::path::Path,
+    title: &str,
+    format: DocumentFormat,
+    page_count: usize,
+) -> crate::preferences::RecentDocumentMeta {
+    crate::preferences::RecentDocumentMeta {
+        file_path: file_path.to_string_lossy().to_string(),
+        title: title.to_string(),
+        format,
+        last_modified_timestamp: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+        page_count: page_count.max(1),
+        thumbnail_path: None,
+    }
+}
+
+fn cleanup_temp_store(path: &std::path::Path) {
+    let _ = std::fs::remove_file(path);
+    let mut wal = path.as_os_str().to_os_string();
+    wal.push("-wal");
+    let _ = std::fs::remove_file(PathBuf::from(wal));
+    let mut shm = path.as_os_str().to_os_string();
+    shm.push("-shm");
+    let _ = std::fs::remove_file(PathBuf::from(shm));
+}
+
+fn collect_image_asset_hashes(doc: &Document) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut hashes = Vec::new();
+    for page in &doc.pages {
+        for item in &page.items {
+            if let ItemKind::Image(image) = &item.kind {
+                if !image.asset_hash.is_empty() && seen.insert(image.asset_hash.clone()) {
+                    hashes.push(image.asset_hash.clone());
+                }
+            }
+        }
+    }
+    hashes
+}
+
+fn guess_asset_mime(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        "image/jpeg"
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+/// Copia nel target tutti gli asset immagine referenziati dal documento, privilegiando i
+/// pending asset in memoria e poi lo store sorgente. Restituisce gli hash copiati dai pending.
+fn copy_referenced_assets(
+    target: &DocumentStore,
+    hashes: &[String],
+    pending: &HashMap<String, (String, Vec<u8>)>,
+    source: Option<&DocumentStore>,
+) -> Result<Vec<String>, String> {
+    let mut copied_pending = Vec::new();
+    for hash in hashes {
+        if let Some((mime, bytes)) = pending.get(hash) {
+            target
+                .save_asset(hash, mime, bytes)
+                .map_err(|e| format!("Impossibile salvare l'asset {hash} nel nuovo store: {e}"))?;
+            copied_pending.push(hash.clone());
+            continue;
+        }
+        if matches!(target.load_asset_with_mime(hash), Ok(Some(_))) {
+            continue;
+        }
+        let Some(source_store) = source else {
+            return Err(format!(
+                "Asset immagine {hash} non disponibile per la copia nel nuovo store"
+            ));
+        };
+        match source_store.load_asset_with_mime(hash) {
+            Ok(Some((mime, bytes))) => {
+                let mime = if mime.trim().is_empty() {
+                    guess_asset_mime(&bytes).to_string()
+                } else {
+                    mime
+                };
+                target.save_asset(hash, &mime, &bytes).map_err(|e| {
+                    format!("Impossibile copiare l'asset {hash} nel nuovo store: {e}")
+                })?;
+            }
+            Ok(None) => {
+                return Err(format!(
+                    "Asset immagine {hash} non trovato nello store sorgente"
+                ));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "Errore caricando l'asset {hash} dallo store sorgente: {e}"
+                ));
+            }
+        }
+    }
+    Ok(copied_pending)
+}
+
+fn spawn_storage_worker(path: PathBuf) -> Result<StorageWorker, String> {
+    StorageWorker::spawn(path, move |status| {
+        if let uninote_storage::SaveStatus::Error(ref err) = status {
+            eprintln!("[UniNote StorageWorker ERROR]: {}", err);
+        }
+        glib::idle_add_once(move || {
+            // Notifica asincrona di cambio stato salvataggio
+        });
+    })
+    .map_err(|e| format!("Impossibile avviare il worker di storage: {e}"))
 }
 
 pub type ZoomCallback = Box<dyn Fn(f64)>;
@@ -1402,7 +1612,10 @@ impl NoteCanvas {
 
         let cmd = DocCommand::add_image(target_page_id, new_item_id, new_z_index, image_item);
         st.history.execute(cmd, &mut st.document);
-        st.persist_changes();
+
+        // Conserva sempre i byte/MIME in memoria finché il documento non viene salvato altrove.
+        st.pending_assets
+            .insert(hash.clone(), (detected_mime.clone(), bytes.to_vec()));
 
         // Persistenza dell'asset su SQLite (sincrona immediata se file_path disponibile e/o asincrona via worker)
         if let Some(ref path) = st.file_path {
@@ -1413,6 +1626,7 @@ impl NoteCanvas {
         if let Some(ref worker) = st.storage_worker {
             worker.save_asset(hash.clone(), detected_mime.clone(), bytes.to_vec(), None);
         }
+        st.persist_changes();
 
         // 6. Auto-attivazione della selezione sul nuovo elemento immagine
         st.selection.page_index = Some(target_page_idx);
@@ -1919,45 +2133,128 @@ impl NoteCanvas {
     }
 
     pub fn persist_changes(&self) {
+        // Committa prima l'eventuale editor inline così la revisione include il testo digitato.
+        let had_editor = self.state.borrow().editor.is_active();
         self.state.borrow_mut().persist_changes();
+        if had_editor {
+            self.area.queue_draw();
+        }
+    }
+
+    /// Committa l'editor inline, persiste l'ultima revisione e attende lo svuotamento della
+    /// coda FIFO del `StorageWorker`, eseguendo un salvataggio sincrono di sicurezza.
+    ///
+    /// Pensato per il percorso di chiusura della finestra: dopo questa chiamata nessun
+    /// salvataggio asincrono resta pendente e le modifiche sono su disco.
+    pub fn flush_finalize(&self) {
+        let had_editor = self.state.borrow().editor.is_active();
+        let (worker, file_path, document, pending_assets) = {
+            let mut st = self.state.borrow_mut();
+            // `persist_changes` committa l'eventuale editor inline e invia una sola revisione.
+            st.persist_changes();
+            let worker = st.storage_worker.take();
+            (
+                worker,
+                st.file_path.clone(),
+                st.document.clone(),
+                st.pending_assets.clone(),
+            )
+        };
+        // Il Drop del worker invia Shutdown in coda e fa join: la coda FIFO viene svuotata.
+        drop(worker);
+        if had_editor {
+            self.area.queue_draw();
+        }
+        if let Some(path) = file_path {
+            let mut final_error: Option<String> = None;
+            match DocumentStore::open_or_create(&path) {
+                Ok(mut store) => {
+                    let hashes = collect_image_asset_hashes(&document);
+                    if let Err(err) = copy_referenced_assets(&store, &hashes, &pending_assets, None)
+                    {
+                        eprintln!("[UniNote] Errore copia asset in chiusura: {err}");
+                        final_error = Some(err);
+                    }
+                    if let Err(err) = store.save_document(&document) {
+                        eprintln!(
+                            "[UniNote] Errore salvataggio sincrono in chiusura {}: {err}",
+                            path.display()
+                        );
+                        final_error = Some(format!("Errore salvataggio in chiusura: {err}"));
+                    }
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[UniNote] Impossibile riaprire {} in chiusura: {err}",
+                        path.display()
+                    );
+                    final_error = Some(format!("Impossibile riaprire il file in chiusura: {err}"));
+                }
+            }
+            let mut st = self.state.borrow_mut();
+            let rev = st.history.current_revision;
+            st.save_status = match final_error {
+                Some(err) => SaveStatus::Error(err),
+                None => SaveStatus::Saved(rev),
+            };
+        }
     }
 
     /// Aggiorna la miniatura/copertina del documento su disco.
     pub fn update_thumbnail(&self) {
+        self.commit_and_close_inline_editor();
         let st = self.state.borrow();
         if let Some(ref path) = st.file_path {
-            let meta = crate::preferences::RecentDocumentMeta {
-                file_path: path.to_string_lossy().to_string(),
-                title: st.document.title.clone(),
-                format: st.document.format,
-                last_modified_timestamp: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0),
-                page_count: st.document.pages.len().max(1),
-                thumbnail_path: None,
-            };
+            let meta = recent_meta_for_document(
+                path,
+                &st.document.title,
+                st.document.format,
+                st.document.pages.len(),
+            );
             let _ = crate::dashboard::update_document_thumbnail_now(&meta, &st.document, None);
         }
     }
 
     pub fn new_document(&self) {
+        if let Err(err) = self.create_new_autosaved_document() {
+            eprintln!("[UniNote] Impossibile creare il nuovo documento: {err}");
+        }
+    }
+
+    fn create_new_autosaved_document(&self) -> Result<(), String> {
         // Chiude l'editor inline sul documento precedente prima di sostituirlo.
         self.commit_and_close_inline_editor();
+        let recents = crate::preferences::DashboardRecentStore::load();
+        recents
+            .ensure_default_notes_dir()
+            .map_err(|e| format!("Impossibile creare la cartella note: {e}"))?;
+        let (title, path) = recents.next_available_note_path();
+        let document = Document::new_notebook(&title);
+
+        // Crea subito il file fisico univoco: in caso di errore lo stato precedente resta intatto.
+        {
+            let mut store = DocumentStore::open_or_create(&path)
+                .map_err(|e| format!("Impossibile creare {}: {e}", path.display()))?;
+            store
+                .save_document(&document)
+                .map_err(|e| format!("Impossibile salvare il nuovo documento: {e}"))?;
+        }
+        let worker = match spawn_storage_worker(path.clone()) {
+            Ok(worker) => worker,
+            Err(err) => {
+                let _ = std::fs::remove_file(&path);
+                return Err(err);
+            }
+        };
+
         let mut st = self.state.borrow_mut();
-        st.document = Document::new_empty("Nuovo Quaderno");
+        st.document = document;
         st.history = CommandHistory::default();
-        st.storage_worker = None;
-        st.file_path = None;
-        st.active_builder = None;
-        st.active_device = None;
-        st.active_tool = ActiveTool::Pen;
-        st.mouse_drag_start = None;
-        st.mouse_pan_start = None;
-        st.last_sample_time = None;
-        st.last_stylus_time = None;
-        st.palm_engine = PalmRejectionEngine::new(TouchMode::GesturesOnly);
-        st.viewport = Viewport::default();
+        st.storage_worker = Some(worker);
+        st.file_path = Some(path);
+        st.reset_session_interaction_state();
+        st.next_stroke_id = 1;
+        st.mark_saved();
         drop(st);
 
         self.hud.update_metrics(|m| {
@@ -1967,7 +2264,10 @@ impl NoteCanvas {
             m.touch_mode = TouchMode::GesturesOnly;
         });
         self.hud.update_view();
+        self.notify_tool_changed(ActiveTool::Pen);
+        self.notify_zoom_changed(1.0);
         self.area.queue_draw();
+        Ok(())
     }
 
     /// Crea un nuovo documento con titolo, formato e sfondo specificati.
@@ -1987,15 +2287,8 @@ impl NoteCanvas {
         st.history = CommandHistory::default();
         st.storage_worker = None;
         st.file_path = None;
-        st.active_builder = None;
-        st.active_device = None;
-        st.active_tool = ActiveTool::Pen;
-        st.mouse_drag_start = None;
-        st.mouse_pan_start = None;
-        st.last_sample_time = None;
-        st.last_stylus_time = None;
-        st.palm_engine = PalmRejectionEngine::new(TouchMode::GesturesOnly);
-        st.viewport = Viewport::default();
+        st.reset_session_interaction_state();
+        st.next_stroke_id = 1;
         drop(st);
 
         self.hud.update_metrics(|m| {
@@ -2005,93 +2298,185 @@ impl NoteCanvas {
             m.touch_mode = TouchMode::GesturesOnly;
         });
         self.hud.update_view();
+        self.notify_tool_changed(ActiveTool::Pen);
+        self.notify_zoom_changed(1.0);
         self.area.queue_draw();
     }
 
     pub fn open_file(&self, path: PathBuf) -> Result<(), String> {
         self.commit_and_close_inline_editor();
-        let store = DocumentStore::open_or_create(&path).map_err(|e| e.to_string())?;
-        let doc = store.load_document().map_err(|e| e.to_string())?;
-        let max_id = doc.max_item_id();
+        let (old_path, old_worker) = {
+            let mut st = self.state.borrow_mut();
+            (st.file_path.clone(), st.storage_worker.take())
+        };
+        drop(old_worker);
+        let restore_old_worker = || {
+            if let Some(old_path) = old_path.clone() {
+                if let Ok(worker) = spawn_storage_worker(old_path) {
+                    self.state.borrow_mut().storage_worker = Some(worker);
+                }
+            }
+        };
+
+        let loaded = (|| -> Result<(Document, u64), String> {
+            let store = DocumentStore::open_or_create(&path).map_err(|e| e.to_string())?;
+            let doc = store.load_document().map_err(|e| e.to_string())?;
+            let max_id = doc.max_item_id();
+            Ok((doc, max_id))
+        })();
+        let (doc, max_id) = match loaded {
+            Ok(value) => value,
+            Err(err) => {
+                restore_old_worker();
+                return Err(err);
+            }
+        };
+        let new_worker = match spawn_storage_worker(path.clone()) {
+            Ok(worker) => worker,
+            Err(err) => {
+                restore_old_worker();
+                return Err(err);
+            }
+        };
         let mut st = self.state.borrow_mut();
         st.document = doc;
         st.history = CommandHistory::with_next_id(100, max_id + 1);
         st.next_stroke_id = max_id + 1;
+        st.reset_session_interaction_state();
         st.file_path = Some(path.clone());
-
-        // Inizializza worker di storage asincrono per questo file
-        if let Ok(worker) = StorageWorker::spawn(path, move |status| {
-            if let uninote_storage::SaveStatus::Error(ref err) = status {
-                eprintln!("[UniNote StorageWorker ERROR]: {}", err);
-            }
-            glib::idle_add_once(move || {
-                // Notifica asincrona di cambio stato salvataggio
-            });
-        }) {
-            st.storage_worker = Some(worker);
-        }
-
+        st.storage_worker = Some(new_worker);
         let page_count = st.document.pages.len();
         drop(st);
-        self.hud.update_metrics(|m| m.page_count = page_count);
+        self.hud.update_metrics(|m| {
+            m.current_tool = "Penna".into();
+            m.page_count = page_count;
+            m.zoom_pct = 100;
+            m.touch_mode = TouchMode::GesturesOnly;
+        });
         self.hud.update_view();
+        self.notify_tool_changed(ActiveTool::Pen);
+        self.notify_zoom_changed(1.0);
         self.area.queue_draw();
         Ok(())
     }
 
     pub fn save_as(&self, path: PathBuf) -> Result<(), String> {
+        // Il testo ancora nell'editor inline deve entrare nel documento prima del salvataggio.
+        self.commit_and_close_inline_editor();
         let mut st = self.state.borrow_mut();
-        let mut store = DocumentStore::open_or_create(&path).map_err(|e| e.to_string())?;
-        store
-            .save_document(&st.document)
-            .map_err(|e| e.to_string())?;
-        st.file_path = Some(path.clone());
+        let old_path = st.file_path.clone();
+        // Ferma e attende il worker precedente prima di aprire/scrivere lo store: evita
+        // contesa SQLite WAL tra vecchio worker e scrittura sincrona del nuovo file.
+        let old_worker = st.storage_worker.take();
+        drop(old_worker);
 
-        // Rigenera o aggiorna la miniatura copertina in cache
-        let meta = crate::preferences::RecentDocumentMeta {
-            file_path: path.to_string_lossy().to_string(),
-            title: st.document.title.clone(),
-            format: st.document.format,
-            last_modified_timestamp: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0),
-            page_count: st.document.pages.len().max(1),
-            thumbnail_path: None,
-        };
-        let thumb_path = crate::dashboard::get_or_create_thumbnail_path(&meta);
-        let _ = crate::dashboard::render_document_thumbnail(&st.document, &thumb_path);
+        let result = (|| -> Result<(), String> {
+            let mut store = DocumentStore::open_or_create(&path).map_err(|e| e.to_string())?;
 
-        if let Ok(worker) = StorageWorker::spawn(path, move |status| {
-            if let uninote_storage::SaveStatus::Error(ref err) = status {
-                eprintln!("[UniNote StorageWorker ERROR]: {}", err);
-            }
-            glib::idle_add_once(move || {
-                // Notifica asincrona di cambio stato salvataggio
-            });
-        }) {
-            st.storage_worker = Some(worker);
-        }
-        st.mark_saved();
-        self.area.queue_draw();
-        Ok(())
-    }
+            // Copia tutti gli asset immagine referenziati: prima i pending in memoria, poi il
+            // vecchio store su disco. Un asset mancante è un errore: niente riferimenti orfani.
+            let source_store = match &old_path {
+                Some(old_path) if old_path != &path && old_path.exists() => {
+                    Some(DocumentStore::open_or_create(old_path).map_err(|e| {
+                        format!(
+                            "Impossibile aprire lo store sorgente {}: {e}",
+                            old_path.display()
+                        )
+                    })?)
+                }
+                _ => None,
+            };
+            let hashes = collect_image_asset_hashes(&st.document);
+            let copied_pending =
+                copy_referenced_assets(&store, &hashes, &st.pending_assets, source_store.as_ref())?;
 
-    pub fn export_portable_copy(&self, target_path: PathBuf) -> Result<(), String> {
-        let st = self.state.borrow();
-        if let Some(ref path) = st.file_path {
-            let store = DocumentStore::open_or_create(path).map_err(|e| e.to_string())?;
-            uninote_storage::export_portable_copy(store.connection(), &target_path)
-                .map_err(|e| e.to_string())?;
-            Ok(())
-        } else {
-            let mut store =
-                DocumentStore::open_or_create(&target_path).map_err(|e| e.to_string())?;
             store
                 .save_document(&st.document)
                 .map_err(|e| e.to_string())?;
+            drop(store);
+            drop(source_store);
+
+            // Avvia il nuovo worker solo dopo che lo store è stato scritto con successo.
+            let worker = spawn_storage_worker(path.clone())?;
+
+            // Rigenera o aggiorna la miniatura copertina in cache
+            let meta = recent_meta_for_document(
+                &path,
+                &st.document.title,
+                st.document.format,
+                st.document.pages.len(),
+            );
+            let thumb_path = crate::dashboard::get_or_create_thumbnail_path(&meta);
+            let _ = crate::dashboard::render_document_thumbnail(&st.document, &thumb_path);
+
+            st.file_path = Some(path.clone());
+            for hash in copied_pending {
+                st.pending_assets.remove(&hash);
+            }
+            st.storage_worker = Some(worker);
+            st.mark_saved();
             Ok(())
+        })();
+
+        if result.is_err() {
+            // Il documento precedente resta aperto: ripristina il suo worker di autosave.
+            if let Some(op) = old_path {
+                if let Ok(worker) = spawn_storage_worker(op) {
+                    st.storage_worker = Some(worker);
+                }
+            }
+        } else {
+            drop(st);
+            self.area.queue_draw();
         }
+        result
+    }
+
+    pub fn export_portable_copy(&self, target_path: PathBuf) -> Result<(), String> {
+        self.commit_and_close_inline_editor();
+        // Ferma il worker per validare/copiare gli asset e salvare lo stato coerente nello store,
+        // poi lo riavvia sul file corrente (anche in caso di errore).
+        let previous_worker = self.state.borrow_mut().storage_worker.take();
+        drop(previous_worker);
+
+        let result = (|| -> Result<(), String> {
+            let st = self.state.borrow();
+            if let Some(ref path) = st.file_path {
+                let mut store = DocumentStore::open_or_create(path).map_err(|e| e.to_string())?;
+                let hashes = collect_image_asset_hashes(&st.document);
+                copy_referenced_assets(&store, &hashes, &st.pending_assets, None)?;
+                store
+                    .save_document(&st.document)
+                    .map_err(|e| e.to_string())?;
+                uninote_storage::export_portable_copy(store.connection(), &target_path)
+                    .map_err(|e| e.to_string())
+            } else {
+                let mut store =
+                    DocumentStore::open_or_create(&target_path).map_err(|e| e.to_string())?;
+                let hashes = collect_image_asset_hashes(&st.document);
+                copy_referenced_assets(&store, &hashes, &st.pending_assets, None)?;
+                store
+                    .save_document(&st.document)
+                    .map_err(|e| e.to_string())?;
+                Ok(())
+            }
+        })();
+
+        let current_path = self.state.borrow().file_path.clone();
+        if let Some(path) = current_path {
+            match spawn_storage_worker(path) {
+                Ok(worker) => {
+                    self.state.borrow_mut().storage_worker = Some(worker);
+                }
+                Err(err) if result.is_ok() => {
+                    return Err(format!(
+                        "Copia portabile esportata ma autosave non riavviato: {err}"
+                    ));
+                }
+                Err(_) => {}
+            }
+        }
+        result
     }
 
     /// Esporta il documento corrente in un file PDF vettoriale ad alta definizione con opzioni tematiche.
@@ -2100,13 +2485,40 @@ impl NoteCanvas {
         target_path: &std::path::Path,
         options: &crate::pdf_export::PdfExportOptions,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        self.commit_and_close_inline_editor();
         let st = self.state.borrow();
-        crate::pdf_export::export_to_pdf_with_store(
-            &st.document,
-            target_path,
-            options,
-            st.file_path.as_deref(),
-        )
+        if st.file_path.is_some() || st.pending_assets.is_empty() {
+            return crate::pdf_export::export_to_pdf_with_store(
+                &st.document,
+                target_path,
+                options,
+                st.file_path.as_deref(),
+            );
+        }
+
+        // Documento non ancora salvato su disco: materializza gli asset immagine pending in
+        // uno store SQLite temporaneo così l'export PDF può caricarli anche se la cache RAM
+        // non li contiene più.
+        let temp_path = std::env::temp_dir().join(format!(
+            "uninote_pdf_assets_{}.uninote",
+            uuid::Uuid::new_v4()
+        ));
+        let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+            let mut temp_store = DocumentStore::open_or_create(&temp_path)?;
+            for (hash, (mime, bytes)) in &st.pending_assets {
+                temp_store.save_asset(hash, mime, bytes)?;
+            }
+            temp_store.save_document(&st.document)?;
+            drop(temp_store);
+            crate::pdf_export::export_to_pdf_with_store(
+                &st.document,
+                target_path,
+                options,
+                Some(&temp_path),
+            )
+        })();
+        cleanup_temp_store(&temp_path);
+        result
     }
 
     /// Esporta il documento corrente in un file PDF vettoriale ad alta definizione.
@@ -2114,13 +2526,7 @@ impl NoteCanvas {
         &self,
         target_path: &std::path::Path,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let st = self.state.borrow();
-        crate::pdf_export::export_to_pdf_with_store(
-            &st.document,
-            target_path,
-            &crate::pdf_export::PdfExportOptions::default(),
-            st.file_path.as_deref(),
-        )
+        self.export_pdf_with_options(target_path, &crate::pdf_export::PdfExportOptions::default())
     }
 
     /// Carica un nuovo documento sostituendo lo stato corrente e aggiornando l'HUD e la vista.
@@ -2133,18 +2539,9 @@ impl NoteCanvas {
         st.document = doc;
         st.history = CommandHistory::with_next_id(100, max_id + 1);
         st.next_stroke_id = max_id + 1;
+        st.reset_session_interaction_state();
         st.storage_worker = None;
         st.file_path = None;
-        st.active_builder = None;
-        st.active_device = None;
-        st.active_tool = ActiveTool::Pen;
-        st.mouse_drag_start = None;
-        st.mouse_pan_start = None;
-        st.last_sample_time = None;
-        st.last_stylus_time = None;
-        st.palm_engine = PalmRejectionEngine::new(TouchMode::GesturesOnly);
-        st.viewport = Viewport::default();
-        st.selection.clear();
         drop(st);
 
         let count = self.total_pages();
@@ -2155,16 +2552,61 @@ impl NoteCanvas {
             m.touch_mode = TouchMode::GesturesOnly;
         });
         self.hud.update_view();
+        self.notify_tool_changed(ActiveTool::Pen);
+        self.notify_zoom_changed(1.0);
         self.area.queue_draw();
     }
 
-    /// Crea un nuovo quaderno a partire da un file PDF esterno.
+    /// Crea un nuovo quaderno a partire da un file PDF esterno, con file `.uninote` di backing
+    /// immediato nella cartella note predefinita per garantire autosave e persistenza.
     pub fn create_from_pdf(
         &self,
         pdf_path: &std::path::Path,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let doc = crate::pdf_export::import_from_pdf(pdf_path)?;
-        self.load_document(doc);
+        let mut doc = crate::pdf_export::import_from_pdf(pdf_path)?;
+        let recents = crate::preferences::DashboardRecentStore::load();
+        recents
+            .ensure_default_notes_dir()
+            .map_err(|e| format!("Impossibile creare la cartella note: {e}"))?;
+        let notes_dir = PathBuf::from(&recents.default_notes_dir);
+        let raw_stem = pdf_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Documento PDF");
+        let safe_stem = sanitize_note_stem(raw_stem);
+        doc.title = safe_stem.clone();
+        let note_path = unique_note_path_in_dir(&notes_dir, &safe_stem);
+
+        // Persistenza iniziale prima di sostituire il documento aperto: in caso di errore
+        // nessun documento non persistito viene mostrato all'utente.
+        {
+            let mut store = DocumentStore::open_or_create(&note_path).map_err(|e| {
+                format!(
+                    "Impossibile creare il file di backing {}: {e}",
+                    note_path.display()
+                )
+            })?;
+            store.save_document(&doc).map_err(|e| {
+                format!(
+                    "Impossibile salvare il documento importato in {}: {e}",
+                    note_path.display()
+                )
+            })?;
+        }
+
+        if let Err(err) = self.open_file(note_path.clone()) {
+            cleanup_temp_store(&note_path);
+            return Err(err.into());
+        }
+
+        let title = self.document_title();
+        let format = self.document_format();
+        let page_count = self.state.borrow().document.pages.len().max(1);
+        let mut updated_recents = crate::preferences::DashboardRecentStore::load();
+        updated_recents.add_recent(recent_meta_for_document(
+            &note_path, &title, format, page_count,
+        ));
+        let _ = updated_recents.save();
         Ok(())
     }
 
@@ -3341,6 +3783,7 @@ impl NoteCanvas {
             let mut st = state.borrow_mut();
             st.last_stylus_time = Some(Instant::now());
             st.active_device = Some(DeviceKind::Stylus);
+            st.palm_engine.note_pen_activity(now_ns);
 
             let (doc_x, doc_y) = st.viewport.screen_to_document((x, y));
 
@@ -3474,6 +3917,7 @@ impl NoteCanvas {
             let mut st_guard = state.borrow_mut();
             let st = &mut *st_guard;
             st.last_stylus_time = Some(now);
+            st.palm_engine.note_pen_activity(now_ns);
 
             let (doc_x, doc_y) = st.viewport.screen_to_document((x, y));
 
@@ -3629,6 +4073,7 @@ impl NoteCanvas {
                 || is_leap;
 
             if is_lifted {
+                st.palm_engine.end_stylus_contact(now_ns);
                 if let Some(b) = st.active_builder.take() {
                     let stroke = b.finish();
                     Self::commit_finished_stroke(st, stroke);
@@ -3692,6 +4137,7 @@ impl NoteCanvas {
 
             let mut st = state.borrow_mut();
             st.last_stylus_time = Some(Instant::now());
+            st.palm_engine.note_pen_activity(now_ns);
             st.active_device = None;
             st.last_eraser_doc_pos = None;
             if st.history.is_batch_active() {
@@ -4683,8 +5129,14 @@ impl NoteCanvas {
         };
         let page_id = st.document.pages[page_idx].id;
 
-        st.history
-            .execute(DocCommand::AddStroke { page_id, stroke }, &mut st.document);
+        st.history.execute(
+            DocCommand::AddStroke {
+                page_id,
+                stroke,
+                item_id: None,
+            },
+            &mut st.document,
+        );
         st.persist_changes();
     }
 

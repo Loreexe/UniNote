@@ -834,7 +834,14 @@ fn test_dynamic_mutations_and_spatial_index_synchronization_under_load() {
     for i in 1..=100 {
         let stroke =
             generate_realistic_cursive_stroke(&mut prng, i, 100.0 + (i as f64) * 2.0, 100.0, 40.0);
-        history.execute(DocCommand::AddStroke { page_id, stroke }, &mut doc);
+        history.execute(
+            DocCommand::AddStroke {
+                page_id,
+                stroke,
+                item_id: None,
+            },
+            &mut doc,
+        );
     }
 
     let page = &doc.pages[0];

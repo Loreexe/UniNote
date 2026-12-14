@@ -77,6 +77,23 @@ impl DocumentStore {
         }
     }
 
+    /// Carica MIME type e byte binari di un asset a partire dal suo digest SHA-256.
+    ///
+    /// Metodo additivo usato per copiare gli asset tra store preservandone il formato.
+    pub fn load_asset_with_mime(&self, hash: &str) -> Result<Option<(String, Vec<u8>)>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT mime_type, data FROM assets WHERE hash = ?1")?;
+        let mut rows = stmt.query(params![hash])?;
+        if let Some(row) = rows.next()? {
+            let mime_type: String = row.get(0)?;
+            let data: Vec<u8> = row.get(1)?;
+            Ok(Some((mime_type, data)))
+        } else {
+            Ok(None)
+        }
+    }
+
     pub fn save_document(&mut self, doc: &Document) -> Result<()> {
         let tx = self
             .conn

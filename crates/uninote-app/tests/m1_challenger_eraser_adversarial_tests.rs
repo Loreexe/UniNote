@@ -506,8 +506,14 @@ fn test_eraser_whole_stroke_produces_erase_items_and_undo_redo() {
 
     let stroke = make_test_stroke(101, &[(50.0, 50.0), (60.0, 50.0), (70.0, 50.0)]);
     let page_id = st.document.pages[0].id;
-    st.history
-        .execute(DocCommand::AddStroke { page_id, stroke }, &mut st.document);
+    st.history.execute(
+        DocCommand::AddStroke {
+            page_id,
+            stroke,
+            item_id: None,
+        },
+        &mut st.document,
+    );
     assert_eq!(st.document.pages[0].items.len(), 1);
     let original_item_id = st.document.pages[0].items[0].id;
 
@@ -568,8 +574,14 @@ fn test_eraser_segment_mode_produces_slice_stroke_and_undo_redo() {
         ],
     );
     let page_id = st.document.pages[0].id;
-    st.history
-        .execute(DocCommand::AddStroke { page_id, stroke }, &mut st.document);
+    st.history.execute(
+        DocCommand::AddStroke {
+            page_id,
+            stroke,
+            item_id: None,
+        },
+        &mut st.document,
+    );
     assert_eq!(st.document.pages[0].items.len(), 1);
     let original_item_id = st.document.pages[0].items[0].id;
 
@@ -634,6 +646,7 @@ fn test_mode_switching_interleaved_operations() {
         DocCommand::AddStroke {
             page_id,
             stroke: stroke1,
+            item_id: None,
         },
         &mut st.document,
     );
@@ -643,6 +656,7 @@ fn test_mode_switching_interleaved_operations() {
         DocCommand::AddStroke {
             page_id,
             stroke: stroke2,
+            item_id: None,
         },
         &mut st.document,
     );

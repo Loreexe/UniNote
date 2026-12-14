@@ -73,6 +73,7 @@ fn test_save_and_reload_document_fidelity() {
         DocCommand::AddStroke {
             page_id: page_id_0,
             stroke: stroke_0.clone(),
+            item_id: None,
         },
         &mut doc,
     );

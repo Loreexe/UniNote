@@ -569,7 +569,14 @@ fn test_stress_command_history_1000_cycles_spatial_index_bijection_and_completen
     // Initial pre-population with 60 strokes
     for i in 1..=60 {
         let stroke = generate_test_stroke(&mut prng, i, (i as f64) * 8.0, 100.0);
-        history.execute(DocCommand::AddStroke { page_id, stroke }, &mut doc);
+        history.execute(
+            DocCommand::AddStroke {
+                page_id,
+                stroke,
+                item_id: None,
+            },
+            &mut doc,
+        );
     }
 
     assert_eq!(doc.pages[0].items.len(), 60);
@@ -597,7 +604,14 @@ fn test_stress_command_history_1000_cycles_spatial_index_bijection_and_completen
                 let sx = prng.range_f64(30.0, 500.0);
                 let sy = prng.range_f64(30.0, 800.0);
                 let stroke = generate_test_stroke(&mut prng, stroke_counter, sx, sy);
-                history.execute(DocCommand::AddStroke { page_id, stroke }, &mut doc);
+                history.execute(
+                    DocCommand::AddStroke {
+                        page_id,
+                        stroke,
+                        item_id: None,
+                    },
+                    &mut doc,
+                );
                 add_count += 1;
             }
             1 => {
@@ -801,7 +815,14 @@ fn test_adversarial_bulk_move_threshold_boundary_crossing() {
     // Populate exactly 300 strokes
     for i in 1..=300 {
         let stroke = generate_test_stroke(&mut prng, i, (i as f64) * 2.0, 100.0);
-        history.execute(DocCommand::AddStroke { page_id, stroke }, &mut doc);
+        history.execute(
+            DocCommand::AddStroke {
+                page_id,
+                stroke,
+                item_id: None,
+            },
+            &mut doc,
+        );
     }
 
     let page = &doc.pages[0];
@@ -883,7 +904,14 @@ fn test_adversarial_eraser_non_finite_and_empty_guard() {
 
     for i in 1..=20 {
         let stroke = generate_test_stroke(&mut prng, i, (i as f64) * 10.0, 100.0);
-        history.execute(DocCommand::AddStroke { page_id, stroke }, &mut doc);
+        history.execute(
+            DocCommand::AddStroke {
+                page_id,
+                stroke,
+                item_id: None,
+            },
+            &mut doc,
+        );
     }
     assert_eq!(doc.pages[0].items.len(), 20);
 

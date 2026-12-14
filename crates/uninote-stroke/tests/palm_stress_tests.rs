@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use uninote_stroke::palm::{
-    InputDisposition, PalmRejectionEngine, PalmState, TouchMode, PROXIMITY_TIMEOUT_NS,
+    InputDisposition, PalmRejectionEngine, PalmState, TouchMode, DRAWING_TIMEOUT_NS,
+    PROXIMITY_TIMEOUT_NS,
 };
 use uninote_stroke::types::{DeviceKind, InputPhase, InputSample};
 
@@ -612,4 +613,292 @@ fn test_touch_release_suppression_ordering_in_canvas() {
         supp_end_correct,
         "Calling should_suppress_raw_touch before on_touch_release correctly suppresses TouchEnd"
     );
+}
+
+// =========================================================================
+// TEST 8: PenDrawing Timeout Recovers Touch and Mouse (SC-01)
+// =========================================================================
+#[test]
+fn test_pen_drawing_timeout_recovers_touch_and_mouse() {
+    let mut engine = PalmRejectionEngine::new(TouchMode::GesturesOnly);
+    let t0 = 1_000_000_000;
+
+    // Stylus Down senza Up successivo (perdita focus / drop hardware)
+    let pen_down = InputSample::new(
+        (10.0, 10.0),
+        Some(0.8),
+        t0,
+        DeviceKind::Stylus,
+        InputPhase::Down,
+    );
+    assert_eq!(
+        engine.evaluate_sample(&pen_down),
+        InputDisposition::AcceptDraw
+    );
+    assert_eq!(engine.current_state(), PalmState::PenDrawing);
+    assert!(engine.is_pen_active());
+
+    // 1ns prima del timeout: touch ancora soppresso
+    let t_before = t0 + DRAWING_TIMEOUT_NS - 1;
+    assert!(engine.should_suppress_raw_touch(true, 7, t_before));
+    engine.on_touch_release(7);
+    assert_eq!(engine.current_state(), PalmState::PenDrawing);
+
+    // Al timeout esatto: lo stato decade a Idle e il touch torna accettato
+    let t_timeout = t0 + DRAWING_TIMEOUT_NS;
+    let touch_after = InputSample::new(
+        (20.0, 20.0),
+        None,
+        t_timeout,
+        DeviceKind::Touch,
+        InputPhase::Down,
+    );
+    assert_eq!(
+        engine.evaluate_sample(&touch_after),
+        InputDisposition::AcceptGesture
+    );
+    assert_eq!(engine.current_state(), PalmState::Idle);
+    engine.on_touch_release(touch_after.source_id);
+
+    // Anche il mouse torna accettato dopo il timeout da PenDrawing
+    let mut engine2 = PalmRejectionEngine::new(TouchMode::GesturesOnly);
+    engine2.evaluate_sample(&pen_down);
+    let mouse_after = InputSample::new(
+        (30.0, 30.0),
+        None,
+        t0 + DRAWING_TIMEOUT_NS + 1,
+        DeviceKind::Mouse,
+        InputPhase::Down,
+    );
+    assert_eq!(
+        engine2.evaluate_sample(&mouse_after),
+        InputDisposition::AcceptDraw
+    );
+    assert_eq!(engine2.current_state(), PalmState::Idle);
+}
+
+// =========================================================================
+// TEST 9: PenDrawing + on_pen_proximity(false) -> PenCooldown -> Recovery (SC-01)
+// =========================================================================
+#[test]
+fn test_pen_drawing_proximity_exit_recovers_after_cooldown() {
+    let mut engine = PalmRejectionEngine::new(TouchMode::GesturesOnly);
+    let t0 = 2_000_000_000;
+
+    let pen_down = InputSample::new(
+        (10.0, 10.0),
+        Some(0.8),
+        t0,
+        DeviceKind::Stylus,
+        InputPhase::Down,
+    );
+    assert_eq!(
+        engine.evaluate_sample(&pen_down),
+        InputDisposition::AcceptDraw
+    );
+    assert_eq!(engine.current_state(), PalmState::PenDrawing);
+
+    // on_pen_proximity(true) non deve degradare PenDrawing a PenProximity
+    engine.on_pen_proximity(true, t0 + 1_000_000);
+    assert_eq!(engine.current_state(), PalmState::PenDrawing);
+    assert!(engine.is_pen_active());
+
+    // Uscita dalla prossimità senza Up: da PenDrawing passa a PenCooldown
+    let t_exit = t0 + 2_000_000;
+    engine.on_pen_proximity(false, t_exit);
+    assert_eq!(engine.current_state(), PalmState::PenCooldown);
+
+    // Durante il cooldown touch/mouse restano soppressi
+    assert!(engine.should_suppress_raw_touch(true, 8, t_exit + 100_000_000));
+    engine.on_touch_release(8);
+    let mouse_during = InputSample::new(
+        (40.0, 40.0),
+        None,
+        t_exit + 100_000_000,
+        DeviceKind::Mouse,
+        InputPhase::Down,
+    );
+    assert_eq!(
+        engine.evaluate_sample(&mouse_during),
+        InputDisposition::Suppress
+    );
+
+    // Dopo il cooldown (200ms) touch e mouse tornano accettati
+    let t_after = t_exit + 250_000_000;
+    let touch_after = InputSample::new(
+        (20.0, 20.0),
+        None,
+        t_after,
+        DeviceKind::Touch,
+        InputPhase::Down,
+    );
+    assert_eq!(
+        engine.evaluate_sample(&touch_after),
+        InputDisposition::AcceptGesture
+    );
+    assert_eq!(engine.current_state(), PalmState::Idle);
+    engine.on_touch_release(touch_after.source_id);
+
+    let mouse_after = InputSample::new(
+        (40.0, 40.0),
+        None,
+        t_after,
+        DeviceKind::Mouse,
+        InputPhase::Down,
+    );
+    assert_eq!(
+        engine.evaluate_sample(&mouse_after),
+        InputDisposition::AcceptDraw
+    );
+}
+
+// =========================================================================
+// TEST 10: Stylus Move hover (pressure None/0) -> PenProximity senza blocco (SC-01)
+// =========================================================================
+#[test]
+fn test_stylus_hover_move_does_not_lock_drawing() {
+    for pressure in [None, Some(0.0), Some(0.04)] {
+        let mut engine = PalmRejectionEngine::new(TouchMode::GesturesOnly);
+        let t0 = 3_000_000_000;
+
+        let hover = InputSample::new(
+            (100.0, 100.0),
+            pressure,
+            t0,
+            DeviceKind::Stylus,
+            InputPhase::Move,
+        );
+        assert_eq!(engine.evaluate_sample(&hover), InputDisposition::AcceptDraw);
+        assert_eq!(
+            engine.current_state(),
+            PalmState::PenProximity,
+            "Stylus Move con pressure {pressure:?} deve essere hover/prossimità, non PenDrawing"
+        );
+
+        // Touch soppresso solo nella finestra di prossimità, poi torna accettato
+        assert!(engine.should_suppress_raw_touch(true, 9, t0 + 100_000_000));
+        engine.on_touch_release(9);
+
+        let t_timeout = t0 + PROXIMITY_TIMEOUT_NS;
+        let touch_after = InputSample::new(
+            (10.0, 10.0),
+            None,
+            t_timeout,
+            DeviceKind::Touch,
+            InputPhase::Down,
+        );
+        assert_eq!(
+            engine.evaluate_sample(&touch_after),
+            InputDisposition::AcceptGesture,
+            "Hover con pressure {pressure:?} non deve bloccare il touch dopo il timeout"
+        );
+        assert_eq!(engine.current_state(), PalmState::Idle);
+        engine.on_touch_release(touch_after.source_id);
+    }
+
+    // Controprova: Move con contatto reale (pressione >= soglia) resta PenDrawing
+    let mut engine = PalmRejectionEngine::new(TouchMode::GesturesOnly);
+    let contact_move = InputSample::new(
+        (100.0, 100.0),
+        Some(0.8),
+        4_000_000_000,
+        DeviceKind::Stylus,
+        InputPhase::Move,
+    );
+    assert_eq!(
+        engine.evaluate_sample(&contact_move),
+        InputDisposition::AcceptDraw
+    );
+    assert_eq!(engine.current_state(), PalmState::PenDrawing);
+}
+
+// =========================================================================
+// TEST 11: PenDrawing con attività Motion continua non decade a metà tratto (SC-01)
+// =========================================================================
+#[test]
+fn test_pen_drawing_activity_extends_timeout_without_mid_stroke_unlock() {
+    let mut engine = PalmRejectionEngine::new(TouchMode::GesturesOnly);
+    let t0 = 5_000_000_000;
+
+    let pen_down = InputSample::new(
+        (10.0, 10.0),
+        Some(0.8),
+        t0,
+        DeviceKind::Stylus,
+        InputPhase::Down,
+    );
+    assert_eq!(
+        engine.evaluate_sample(&pen_down),
+        InputDisposition::AcceptDraw
+    );
+
+    // Un tratto di 700ms con Motion ogni 100ms: il timestamp viene aggiornato a ogni campione.
+    let mut last_activity = t0;
+    for step in 1..=7 {
+        last_activity = t0 + step * 100_000_000;
+        engine.note_pen_activity(last_activity);
+        if step < 7 {
+            let probe = last_activity + DRAWING_TIMEOUT_NS - 1;
+            assert!(
+                engine.should_suppress_raw_touch(true, 20 + step, probe),
+                "durante il tratto attivo il touch deve restare soppresso"
+            );
+            engine.on_touch_release(20 + step);
+            assert_eq!(
+                engine.current_state(),
+                PalmState::PenDrawing,
+                "un tratto lungo non deve decadere a Idle a metà scrittura"
+            );
+        }
+    }
+
+    // Dopo l'ultima attività, il timeout di 500ms torna a valere regolarmente.
+    let touch_after = InputSample::new(
+        (20.0, 20.0),
+        None,
+        last_activity + DRAWING_TIMEOUT_NS,
+        DeviceKind::Touch,
+        InputPhase::Down,
+    );
+    assert_eq!(
+        engine.evaluate_sample(&touch_after),
+        InputDisposition::AcceptGesture
+    );
+    assert_eq!(engine.current_state(), PalmState::Idle);
+    engine.on_touch_release(touch_after.source_id);
+}
+
+#[test]
+fn test_end_stylus_contact_leaves_drawing_and_hover_motion_does_not_lock() {
+    let mut engine = PalmRejectionEngine::new(TouchMode::GesturesOnly);
+    let t0 = 6_000_000_000;
+    let down = InputSample::new(
+        (10.0, 10.0),
+        Some(0.8),
+        t0,
+        DeviceKind::Stylus,
+        InputPhase::Down,
+    );
+    assert_eq!(engine.evaluate_sample(&down), InputDisposition::AcceptDraw);
+    assert_eq!(engine.current_state(), PalmState::PenDrawing);
+
+    // Sollevamento rilevato dal canvas: torna in cooldown, non resta PenDrawing.
+    engine.end_stylus_contact(t0 + 100_000_000);
+    assert_eq!(engine.current_state(), PalmState::PenCooldown);
+
+    // Il canvas aggiorna l'attività sui Motion: dopo il sollevamento lo stato è PenCooldown
+    // e `note_pen_activity` non deve riarmare il blocco né impedirne la scadenza.
+    let mut t = t0 + 150_000_000;
+    while t < t0 + 1_000_000_000 {
+        engine.note_pen_activity(t);
+        t += 100_000_000;
+    }
+
+    let touch = InputSample::new((20.0, 20.0), None, t, DeviceKind::Touch, InputPhase::Down);
+    assert_eq!(
+        engine.evaluate_sample(&touch),
+        InputDisposition::AcceptGesture,
+        "dopo il sollevamento e hover continuo il touch deve tornare accettato"
+    );
+    engine.on_touch_release(touch.source_id);
 }

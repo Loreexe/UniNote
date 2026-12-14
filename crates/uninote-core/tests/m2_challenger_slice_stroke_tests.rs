@@ -147,7 +147,14 @@ fn test_adversarial_extreme_interleaved_undo_redo_cycles() {
         let x0 = lcg.next_f64(50.0, 400.0);
         let y0 = lcg.next_f64(50.0, 700.0);
         let stroke = make_stroke(i, &[(x0, y0), (x0 + 50.0, y0 + 30.0)], 3.0);
-        history.execute(DocCommand::AddStroke { page_id, stroke }, &mut doc);
+        history.execute(
+            DocCommand::AddStroke {
+                page_id,
+                stroke,
+                item_id: None,
+            },
+            &mut doc,
+        );
     }
 
     let initial_item_count = doc.get_page(page_id).unwrap().items.len();
@@ -167,7 +174,14 @@ fn test_adversarial_extreme_interleaved_undo_redo_cycles() {
                 let x0 = lcg.next_f64(10.0, 500.0);
                 let y0 = lcg.next_f64(10.0, 800.0);
                 let s = make_stroke(stroke_counter, &[(x0, y0), (x0 + 20.0, y0 + 40.0)], 2.5);
-                history.execute(DocCommand::AddStroke { page_id, stroke: s }, &mut doc);
+                history.execute(
+                    DocCommand::AddStroke {
+                        page_id,
+                        stroke: s,
+                        item_id: None,
+                    },
+                    &mut doc,
+                );
             }
             1 => {
                 // SliceStroke on an existing stroke
@@ -300,7 +314,14 @@ fn test_adversarial_deep_undo_redo_exact_symmetry() {
     for i in 1..=15 {
         let x = i as f64 * 30.0;
         let s = make_stroke(i, &[(x, 100.0), (x + 20.0, 150.0), (x + 25.0, 200.0)], 3.0);
-        history.execute(DocCommand::AddStroke { page_id, stroke: s }, &mut doc);
+        history.execute(
+            DocCommand::AddStroke {
+                page_id,
+                stroke: s,
+                item_id: None,
+            },
+            &mut doc,
+        );
     }
 
     let baseline_items = doc.get_page(page_id).unwrap().items.clone();
@@ -450,7 +471,14 @@ fn test_adversarial_edge_cases_empty_missing_and_extreme_fragment_counts() {
             &[(i as f64 * 50.0, 100.0), (i as f64 * 50.0 + 30.0, 150.0)],
             3.0,
         );
-        history.execute(DocCommand::AddStroke { page_id, stroke: s }, &mut doc);
+        history.execute(
+            DocCommand::AddStroke {
+                page_id,
+                stroke: s,
+                item_id: None,
+            },
+            &mut doc,
+        );
     }
     assert_eq!(doc.get_page(page_id).unwrap().items.len(), 5);
     assert_spatial_index_invariant(doc.get_page(page_id).unwrap());
@@ -616,6 +644,7 @@ fn test_adversarial_spatial_index_culling_fidelity_lifecycle() {
         DocCommand::AddStroke {
             page_id,
             stroke: orig_stroke,
+            item_id: None,
         },
         &mut doc,
     );
@@ -771,6 +800,7 @@ fn test_adversarial_pathological_and_degenerate_fragments() {
         DocCommand::AddStroke {
             page_id,
             stroke: base_stroke,
+            item_id: None,
         },
         &mut doc,
     );
@@ -842,6 +872,7 @@ fn test_adversarial_memory_leak_and_zero_drift_10000_cycles() {
         DocCommand::AddStroke {
             page_id,
             stroke: stroke1,
+            item_id: None,
         },
         &mut doc,
     );
@@ -849,6 +880,7 @@ fn test_adversarial_memory_leak_and_zero_drift_10000_cycles() {
         DocCommand::AddStroke {
             page_id,
             stroke: stroke2,
+            item_id: None,
         },
         &mut doc,
     );

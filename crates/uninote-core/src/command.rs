@@ -8,7 +8,12 @@ use uuid::Uuid;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum DocCommand {
     /// Aggiunta di un nuovo tratto a una pagina.
-    AddStroke { page_id: Uuid, stroke: Stroke },
+    AddStroke {
+        page_id: Uuid,
+        stroke: Stroke,
+        #[serde(default)]
+        item_id: Option<ItemId>,
+    },
     /// Aggiunta di una nuova immagine a una pagina.
     AddImage { page_id: Uuid, item: Item },
     /// Aggiunta di una nuova casella di testo o formula matematica a una pagina.
@@ -79,6 +84,15 @@ pub enum DocCommand {
 }
 
 impl DocCommand {
+    /// Costruisce un comando di aggiunta tratto; l'ItemId viene allocato alla prima esecuzione.
+    pub fn add_stroke(page_id: Uuid, stroke: Stroke) -> Self {
+        Self::AddStroke {
+            page_id,
+            stroke,
+            item_id: None,
+        }
+    }
+
     /// Costruisce un comando di aggiunta immagine incapsulando direttamente l'Item.
     pub fn add_image(page_id: Uuid, item_id: ItemId, z_index: u64, mut image: ImageItem) -> Self {
         image.page_id = page_id;
@@ -206,7 +220,8 @@ impl CommandHistory {
     /// Esegue un comando sul documento, aggiornando la cronologia e la revisione.
     /// Se un batch è attivo, il comando viene applicato immediatamente al documento live
     /// e accumulato nel batch in attesa di `end_batch()`.
-    pub fn execute(&mut self, cmd: DocCommand, doc: &mut Document) {
+    pub fn execute(&mut self, mut cmd: DocCommand, doc: &mut Document) {
+        self.resolve_command_ids(&mut cmd);
         self.apply_command(&cmd, doc);
         if let Some(ref mut batch) = self.active_batch {
             batch.push(cmd);
@@ -251,15 +266,40 @@ impl CommandHistory {
         }
     }
 
+    /// Risolve una sola volta gli ItemId dei comandi che ne hanno bisogno, mutando il comando
+    /// prima di salvarlo nello stack di Undo così che redo/undo riutilizzino lo stesso id.
+    fn resolve_command_ids(&mut self, cmd: &mut DocCommand) {
+        match cmd {
+            DocCommand::AddStroke { item_id, .. } => {
+                if let Some(id) = *item_id {
+                    let next = id.saturating_add(1);
+                    if next > self.next_item_id {
+                        self.next_item_id = next;
+                    }
+                } else {
+                    *item_id = Some(self.alloc_item_id());
+                }
+            }
+            DocCommand::Batch { commands } => {
+                for c in commands {
+                    self.resolve_command_ids(c);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn apply_command(&mut self, cmd: &DocCommand, doc: &mut Document) {
         match cmd {
-            DocCommand::AddStroke { page_id, stroke } => {
-                if let Some(page) = doc.get_page_mut(*page_id) {
-                    let item_id = self.next_item_id;
-                    self.next_item_id += 1;
+            DocCommand::AddStroke {
+                page_id,
+                stroke,
+                item_id,
+            } => {
+                if let (Some(item_id), Some(page)) = (item_id, doc.get_page_mut(*page_id)) {
                     let z_index = page.items.len() as u64 + 1;
                     let item = Item {
-                        id: item_id,
+                        id: *item_id,
                         z_index,
                         kind: ItemKind::Stroke(stroke.clone()),
                     };
@@ -496,13 +536,11 @@ impl CommandHistory {
 
     fn revert_command(&mut self, cmd: &DocCommand, doc: &mut Document) {
         match cmd {
-            DocCommand::AddStroke { page_id, stroke } => {
-                if let Some(page) = doc.get_page_mut(*page_id) {
-                    // Rimuove l'ultimo stroke corrispondente inserito
-                    if let Some(pos) = page.items.iter().rposition(|it| match &it.kind {
-                        ItemKind::Stroke(s) => s.id == stroke.id,
-                        _ => false,
-                    }) {
+            DocCommand::AddStroke {
+                page_id, item_id, ..
+            } => {
+                if let (Some(item_id), Some(page)) = (item_id, doc.get_page_mut(*page_id)) {
+                    if let Some(pos) = page.items.iter().position(|it| it.id == *item_id) {
                         let item = page.items.remove(pos);
                         page.spatial_index.remove_item(&item);
                     }

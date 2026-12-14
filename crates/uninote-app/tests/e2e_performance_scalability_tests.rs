@@ -1511,6 +1511,7 @@ mod tier4_real_world_application_scenarios {
             DocCommand::AddStroke {
                 page_id: page_12_id,
                 stroke: replacement_stroke,
+                item_id: None,
             },
             &mut doc,
         );

@@ -139,6 +139,7 @@ fn test_sqlite_raw_storage_omits_cached_fields() {
         DocCommand::AddStroke {
             page_id,
             stroke: stroke1.clone(),
+            item_id: None,
         },
         &mut doc,
     );
@@ -146,6 +147,7 @@ fn test_sqlite_raw_storage_omits_cached_fields() {
         DocCommand::AddStroke {
             page_id,
             stroke: stroke2.clone(),
+            item_id: None,
         },
         &mut doc,
     );
@@ -153,6 +155,7 @@ fn test_sqlite_raw_storage_omits_cached_fields() {
         DocCommand::AddStroke {
             page_id,
             stroke: stroke3.clone(),
+            item_id: None,
         },
         &mut doc,
     );
@@ -160,6 +163,7 @@ fn test_sqlite_raw_storage_omits_cached_fields() {
         DocCommand::AddStroke {
             page_id,
             stroke: stroke4.clone(),
+            item_id: None,
         },
         &mut doc,
     );
@@ -361,6 +365,7 @@ fn test_move_items_1000_undo_redo_cycles_cache_synchronization_dyadic() {
         DocCommand::AddStroke {
             page_id,
             stroke: s1.clone(),
+            item_id: None,
         },
         &mut doc,
     );
@@ -368,6 +373,7 @@ fn test_move_items_1000_undo_redo_cycles_cache_synchronization_dyadic() {
         DocCommand::AddStroke {
             page_id,
             stroke: s2.clone(),
+            item_id: None,
         },
         &mut doc,
     );
@@ -375,6 +381,7 @@ fn test_move_items_1000_undo_redo_cycles_cache_synchronization_dyadic() {
         DocCommand::AddStroke {
             page_id,
             stroke: s3.clone(),
+            item_id: None,
         },
         &mut doc,
     );
@@ -537,7 +544,14 @@ fn test_move_items_1000_undo_redo_cycles_transcendental_offsets() {
     let orig_bezier = stroke.cached_bezier.clone();
     let orig_points = stroke.points.clone();
 
-    history.execute(DocCommand::AddStroke { page_id, stroke }, &mut doc);
+    history.execute(
+        DocCommand::AddStroke {
+            page_id,
+            stroke,
+            item_id: None,
+        },
+        &mut doc,
+    );
     let item_id = doc.pages[0].items[0].id;
 
     let dx = PI;
@@ -608,7 +622,14 @@ fn test_move_items_adversarial_inputs_no_cache_corruption() {
     let orig_bbox = stroke.cached_bbox.unwrap();
     let orig_pts = stroke.points.clone();
 
-    history.execute(DocCommand::AddStroke { page_id, stroke }, &mut doc);
+    history.execute(
+        DocCommand::AddStroke {
+            page_id,
+            stroke,
+            item_id: None,
+        },
+        &mut doc,
+    );
     let item_id = doc.pages[0].items[0].id;
 
     // 1. MoveItems with NaN delta: must be rejected with no state mutation

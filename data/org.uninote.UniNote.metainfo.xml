@@ -47,6 +47,12 @@
   </categories>
   <content_rating type="oars-1.1"/>
   <releases>
+  <releases>
+    <release version="0.7.1" date="2026-12-14">
+      <description>
+        <p>Release v0.7.1: correzioni critiche di perdita dati e stabilita (salvataggio asset immagini, commit editing inline su salvataggio/chiusura, backing file per PDF e nuovi documenti, reset sessione apertura, ItemId stabile per AddStroke, timeout palm rejection, allineamento packaging 0.7.0).</p>
+      </description>
+    </release>
     <release version="0.7.0" date="2026-12-14">
       <description>
         <p>Release v0.7.0: fondazioni multipiattaforma con il nuovo crate uninote-scene (display list, hit-test e motore di selezione con maniglie e reflow testo), trait di piattaforma PathsProvider/TextMeasurer/PdfEngine nel core, CI Windows x64 e ARM64 e packaging Windows con installer NSIS. Include le correzioni v0.6.1 per testo e formule LaTeX adattivi al tema.</p>

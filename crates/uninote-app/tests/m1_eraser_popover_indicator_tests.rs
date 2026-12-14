@@ -209,8 +209,14 @@ fn test_canvas_state_dynamic_radius_erasing() {
     let stroke = make_test_stroke(1, &[(100.0, 100.0), (110.0, 100.0), (120.0, 100.0)]);
 
     let page_id = st.document.pages[0].id;
-    st.history
-        .execute(DocCommand::AddStroke { page_id, stroke }, &mut st.document);
+    st.history.execute(
+        DocCommand::AddStroke {
+            page_id,
+            stroke,
+            item_id: None,
+        },
+        &mut st.document,
+    );
 
     assert_eq!(st.document.pages[0].items.len(), 1);
 

@@ -77,26 +77,36 @@ fn main() -> glib::ExitCode {
         uninote_app::clipboard::init_system_clipboard_sync();
         if let Some(file) = files.first() {
             if let Some(path) = file.path() {
-                let mut store = DashboardRecentStore::load();
-                let title = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("Documento")
-                    .to_string();
+                let is_pdf = path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .map(|ext| ext.eq_ignore_ascii_case("pdf"))
+                    .unwrap_or(false);
 
-                let meta = RecentDocumentMeta {
-                    file_path: path.to_string_lossy().to_string(),
-                    title,
-                    format: DocumentFormat::Notebook,
-                    last_modified_timestamp: std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0),
-                    page_count: 1,
-                    thumbnail_path: None,
-                };
-                store.add_recent(meta);
-                let _ = store.save();
+                // Un PDF viene importato con un file `.uninote` di backing: il percorso reale
+                // viene registrato nei recenti da `create_from_pdf` dopo la creazione del file.
+                if !is_pdf {
+                    let mut store = DashboardRecentStore::load();
+                    let title = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Documento")
+                        .to_string();
+
+                    let meta = RecentDocumentMeta {
+                        file_path: path.to_string_lossy().to_string(),
+                        title,
+                        format: DocumentFormat::Notebook,
+                        last_modified_timestamp: std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0),
+                        page_count: 1,
+                        thumbnail_path: None,
+                    };
+                    store.add_recent(meta);
+                    let _ = store.save();
+                }
 
                 let win = UniNoteWindow::open_file(app, &path);
                 win.present();

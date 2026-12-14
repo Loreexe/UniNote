@@ -108,6 +108,7 @@ fn test_slice_stroke_complete_deletion_undo_redo() {
         DocCommand::AddStroke {
             page_id,
             stroke: s_a,
+            item_id: None,
         },
         &mut doc,
     );
@@ -115,6 +116,7 @@ fn test_slice_stroke_complete_deletion_undo_redo() {
         DocCommand::AddStroke {
             page_id,
             stroke: s_b,
+            item_id: None,
         },
         &mut doc,
     );
@@ -122,6 +124,7 @@ fn test_slice_stroke_complete_deletion_undo_redo() {
         DocCommand::AddStroke {
             page_id,
             stroke: s_c,
+            item_id: None,
         },
         &mut doc,
     );
@@ -201,6 +204,7 @@ fn test_slice_stroke_trimmed_endpoint_undo_redo() {
         DocCommand::AddStroke {
             page_id,
             stroke: s_orig,
+            item_id: None,
         },
         &mut doc,
     );
@@ -208,6 +212,7 @@ fn test_slice_stroke_trimmed_endpoint_undo_redo() {
         DocCommand::AddStroke {
             page_id,
             stroke: s_other,
+            item_id: None,
         },
         &mut doc,
     );
@@ -280,6 +285,7 @@ fn test_slice_stroke_split_two_fragments_undo_redo() {
         DocCommand::AddStroke {
             page_id,
             stroke: s_before,
+            item_id: None,
         },
         &mut doc,
     );
@@ -287,6 +293,7 @@ fn test_slice_stroke_split_two_fragments_undo_redo() {
         DocCommand::AddStroke {
             page_id,
             stroke: s_target,
+            item_id: None,
         },
         &mut doc,
     );
@@ -294,6 +301,7 @@ fn test_slice_stroke_split_two_fragments_undo_redo() {
         DocCommand::AddStroke {
             page_id,
             stroke: s_after,
+            item_id: None,
         },
         &mut doc,
     );
@@ -383,6 +391,7 @@ fn test_slice_stroke_multi_split_three_or_more() {
         DocCommand::AddStroke {
             page_id,
             stroke: s_orig,
+            item_id: None,
         },
         &mut doc,
     );
@@ -440,6 +449,7 @@ fn test_slice_stroke_nested_hierarchical_composition() {
         DocCommand::AddStroke {
             page_id,
             stroke: s_root,
+            item_id: None,
         },
         &mut doc,
     );
@@ -535,6 +545,7 @@ fn test_slice_stroke_culling_query_fidelity() {
         DocCommand::AddStroke {
             page_id,
             stroke: s_orig,
+            item_id: None,
         },
         &mut doc,
     );
@@ -861,7 +872,14 @@ fn test_slice_stroke_linear_exact_symmetry_cycles() {
     for i in 1..=10 {
         let x = (i as f64) * 40.0;
         let stroke = make_test_stroke(i, &[(x, 50.0), (x + 20.0, 80.0)]);
-        history.execute(DocCommand::AddStroke { page_id, stroke }, &mut doc);
+        history.execute(
+            DocCommand::AddStroke {
+                page_id,
+                stroke,
+                item_id: None,
+            },
+            &mut doc,
+        );
     }
 
     let initial_items = doc.pages[0].items.clone();

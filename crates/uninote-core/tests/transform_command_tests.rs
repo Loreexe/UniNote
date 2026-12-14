@@ -33,6 +33,7 @@ fn test_doc_command_transform_items_undo_redo_symmetry() {
         DocCommand::AddStroke {
             page_id,
             stroke: s1,
+            item_id: None,
         },
         &mut doc,
     );
@@ -111,7 +112,14 @@ fn test_doc_command_modify_items_style_undo_redo() {
     new_style.base_width = 5.5;
 
     let mut history = CommandHistory::new(50);
-    history.execute(DocCommand::AddStroke { page_id, stroke: s }, &mut doc);
+    history.execute(
+        DocCommand::AddStroke {
+            page_id,
+            stroke: s,
+            item_id: None,
+        },
+        &mut doc,
+    );
 
     let item_id = doc.pages[0].items[0].id;
     let modify_cmd = DocCommand::ModifyItemsStyle {
