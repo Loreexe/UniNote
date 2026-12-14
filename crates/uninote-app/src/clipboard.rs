@@ -1,12 +1,26 @@
 use gtk4::gdk;
+use gtk4::gio;
 use gtk4::glib;
 use gtk4::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::io::Read;
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use uninote_core::{DocumentFormat, Item};
+use uninote_core::{DocumentFormat, Item, ItemKind};
 use uninote_stroke::Rect;
+
+/// Limite massimo del payload JSON accettato dagli appunti (8 MiB).
+pub const MAX_CLIPBOARD_JSON_BYTES: usize = 8 * 1024 * 1024;
+/// Limite massimo di elementi per payload clipboard.
+pub const MAX_CLIPBOARD_ITEMS: usize = 20_000;
+/// Limite massimo del contatore di incolla consecutivi.
+pub const MAX_PASTE_COUNT: usize = 1_000_000;
+/// Limite massimo di byte letti per un'immagine dagli appunti (32 MiB).
+pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+/// Limite massimo di pixel decodificabili da un'immagine clipboard (16 MP).
+pub const MAX_CLIPBOARD_IMAGE_PIXELS: u64 = 16 * 1024 * 1024;
+const IMAGE_READ_CHUNK_BYTES: usize = 64 * 1024;
 
 /// MIME type standard per la serializzazione degli appunti di UniNote.
 pub const MIME_UNINOTE_SELECTION: &str = "application/x-uninote-strokes+json";
@@ -88,34 +102,175 @@ pub fn get_app_clipboard() -> Arc<Mutex<Option<ClipboardData>>> {
         .clone()
 }
 
+fn clipboard_validation_error(message: impl Into<String>) -> serde_json::Error {
+    serde_json::Error::io(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        message.into(),
+    ))
+}
+
+fn finite_pair(value: (f64, f64)) -> bool {
+    value.0.is_finite() && value.1.is_finite()
+}
+
+fn valid_rect(rect: &Rect) -> bool {
+    rect.min_x.is_finite()
+        && rect.min_y.is_finite()
+        && rect.max_x.is_finite()
+        && rect.max_y.is_finite()
+        && rect.min_x <= rect.max_x
+        && rect.min_y <= rect.max_y
+}
+
+fn valid_color(color: (f64, f64, f64, f64)) -> bool {
+    color.0.is_finite() && color.1.is_finite() && color.2.is_finite() && color.3.is_finite()
+}
+
+fn valid_color_array(color: [f64; 4]) -> bool {
+    color.iter().all(|c| c.is_finite())
+}
+
+fn validate_item(item: &Item) -> Result<(), String> {
+    match &item.kind {
+        ItemKind::Stroke(stroke) => {
+            if !valid_color(stroke.style.color)
+                || !stroke.style.base_width.is_finite()
+                || !stroke.style.min_width_factor.is_finite()
+                || !stroke.style.max_width_factor.is_finite()
+            {
+                return Err("stile tratto non finito".to_string());
+            }
+            for point in &stroke.points {
+                if !point.x.is_finite()
+                    || !point.y.is_finite()
+                    || !point.pressure.is_finite()
+                    || !point.width.is_finite()
+                {
+                    return Err("punto tratto non finito".to_string());
+                }
+            }
+            for sample in &stroke.raw_samples {
+                if !finite_pair(sample.position)
+                    || sample.pressure.is_some_and(|p| !p.is_finite())
+                    || sample
+                        .tilt
+                        .is_some_and(|t| !t.0.is_finite() || !t.1.is_finite())
+                {
+                    return Err("campione grezzo non finito".to_string());
+                }
+            }
+        }
+        ItemKind::Image(image) => {
+            if !valid_rect(&image.bbox) || !image.opacity.is_finite() {
+                return Err("geometria immagine non valida".to_string());
+            }
+        }
+        ItemKind::Text(text) => {
+            if !valid_rect(&text.bbox)
+                || !text.font_size.is_finite()
+                || text.font_size <= 0.0
+                || !valid_color_array(text.text_color)
+                || text.background_fill.is_some_and(|c| !valid_color_array(c))
+                || text.border_color.is_some_and(|c| !valid_color_array(c))
+            {
+                return Err("geometria testo non valida".to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Valida il payload clipboard: limiti dimensionali, valori finiti e paste_count.
+pub fn validate_clipboard_data(data: &ClipboardData) -> Result<(), String> {
+    if data.items.len() > MAX_CLIPBOARD_ITEMS {
+        return Err(format!(
+            "troppi elementi clipboard: {} > {MAX_CLIPBOARD_ITEMS}",
+            data.items.len()
+        ));
+    }
+    if data.paste_count > MAX_PASTE_COUNT {
+        return Err(format!(
+            "paste_count fuori limite: {} > {MAX_PASTE_COUNT}",
+            data.paste_count
+        ));
+    }
+    if !finite_pair(data.original_center) || !valid_rect(&data.original_bbox) {
+        return Err("coordinate clipboard non finite".to_string());
+    }
+    if let Some((w, h)) = data.source_page_size {
+        if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+            return Err("dimensioni pagina sorgente non valide".to_string());
+        }
+    }
+    if let Some(offset) = data.source_viewport_offset {
+        if !finite_pair(offset) {
+            return Err("offset viewport non finito".to_string());
+        }
+    }
+    for item in &data.items {
+        validate_item(item)?;
+    }
+    Ok(())
+}
+
 /// Serializza la struttura `ClipboardData` in stringa JSON.
+///
+/// Rifiuta payload con valori non finiti (es. NaN/Inf), oltre i limiti o con
+/// `paste_count` anomalo: evita la serializzazione silenziosa di `null`.
 pub fn serialize_clipboard(data: &ClipboardData) -> Result<String, serde_json::Error> {
+    validate_clipboard_data(data).map_err(clipboard_validation_error)?;
     serde_json::to_string(data)
 }
 
-/// Deserializza una stringa JSON in `ClipboardData`.
+/// Deserializza una stringa JSON in `ClipboardData` applicando limiti e validazione.
 pub fn deserialize_clipboard(json: &str) -> Result<ClipboardData, serde_json::Error> {
-    serde_json::from_str(json)
+    if json.len() > MAX_CLIPBOARD_JSON_BYTES {
+        return Err(clipboard_validation_error(format!(
+            "payload clipboard troppo grande: {} byte > {MAX_CLIPBOARD_JSON_BYTES}",
+            json.len()
+        )));
+    }
+    let data: ClipboardData = serde_json::from_str(json)?;
+    validate_clipboard_data(&data).map_err(clipboard_validation_error)?;
+    Ok(data)
 }
 
 /// Imposta i dati negli appunti in memoria ed esegue il broadcast su GdkClipboard di sistema.
-pub fn set_clipboard_data(data: ClipboardData) {
-    let serialized = serialize_clipboard(&data).ok();
+pub fn set_clipboard_data(mut data: ClipboardData) {
+    // La lavagna infinita usa dimensioni pagina infinite come sentinella interna:
+    // non sono un payload valido da serializzare (diventerebbero `null` in JSON).
+    if let Some((w, h)) = data.source_page_size {
+        if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+            data.source_page_size = None;
+        }
+    }
+    let item_count = data.items.len();
+    let serialized = match serialize_clipboard(&data) {
+        Ok(json) => Some(json),
+        Err(err) => {
+            eprintln!("[UniNote] Payload clipboard non valido rifiutato: {err}");
+            None
+        }
+    };
 
     // 1. Memorizzazione sincrona in-memory a latenza zero; invalida letture async in corso.
     bump_clipboard_generation();
     let cb = get_app_clipboard();
     if let Ok(mut lock) = cb.lock() {
-        *lock = Some(data);
+        // In caso di payload non valido non lasciamo dati obsoleti riutilizzabili.
+        *lock = serialized.as_ref().map(|_| data);
     };
 
-    // 2. Broadcast asincrono su GdkClipboard per finestre/processi paralleli
+    // 2. Broadcast asincrono su GdkClipboard per finestre/processi paralleli.
+    // `text/plain` contiene un riepilogo leggibile, non il JSON grezzo.
     if let Some(json_str) = serialized {
         if let Some(display) = gdk::Display::default() {
             let sys_cb = display.clipboard();
             let bytes = glib::Bytes::from(json_str.as_bytes());
+            let summary = format!("Selezione UniNote ({item_count} elementi)");
+            let text_bytes = glib::Bytes::from(summary.as_bytes());
             let p_app = gdk::ContentProvider::for_bytes(MIME_UNINOTE_SELECTION, &bytes);
-            let p_txt = gdk::ContentProvider::for_bytes(MIME_TEXT_PLAIN, &bytes);
+            let p_txt = gdk::ContentProvider::for_bytes(MIME_TEXT_PLAIN, &text_bytes);
             let union = gdk::ContentProvider::new_union(&[p_app, p_txt]);
             let _ = sys_cb.set_content(Some(&union));
         }
@@ -140,7 +295,7 @@ pub fn advance_paste_count() -> usize {
     };
     if let Some(ref mut data) = *lock {
         let prev = data.paste_count;
-        data.paste_count += 1;
+        data.paste_count = prev.saturating_add(1).min(MAX_PASTE_COUNT);
         prev
     } else {
         0
@@ -193,9 +348,10 @@ pub fn apply_external_clipboard_text(text: Option<&str>, expected_generation: u6
 ///
 /// Workflow:
 /// 1. Tenta prioritariamente `gdk::Clipboard::read_texture_async`. Se disponibile,
-///    estrae le dimensioni e normalizza i pixel in PNG tramite `texture.save_to_png_bytes()`.
+///    controlla il budget pixel e normalizza i pixel in PNG tramite `save_to_png_bytes()`.
 /// 2. In caso di fallimento o assenza di texture diretta, esegue il fallback su stream
-///    binario tramite `gdk::Clipboard::read_async` per `IMAGE_MIME_TYPES`.
+///    binario tramite `gdk::Clipboard::read_async` + `read_bytes_async` incrementale
+///    (nessuna lettura bloccante sul thread UI) con limite byte/pixel.
 /// 3. Converte i byte ricevuti in `gdk::Texture` tramite `Texture::from_bytes` e
 ///    successivamente in PNG tramite `save_to_png_bytes()`.
 /// 4. Se nessun formato valido è presente o se l'ambiente è headless, invoca `callback(None)`.
@@ -210,81 +366,61 @@ where
 
     let clipboard = display.clipboard();
     let generation = current_clipboard_generation();
+    let callback_slot: Rc<RefCell<Option<F>>> = Rc::new(RefCell::new(Some(callback)));
+    let invoke: Rc<dyn Fn(Option<ClipboardImage>)> = Rc::new(move |image| {
+        if let Some(cb) = callback_slot.borrow_mut().take() {
+            cb(image);
+        }
+    });
 
+    let invoke_texture = invoke.clone();
+    let clipboard_for_texture = clipboard.clone();
     // 1. Tenta prioritariamente la lettura diretta come texture GDK
-    clipboard.read_texture_async(gtk4::gio::Cancellable::NONE, move |res| {
+    clipboard.read_texture_async(gio::Cancellable::NONE, move |res| {
         if current_clipboard_generation() != generation {
-            callback(None);
+            invoke_texture(None);
             return;
         }
         match res {
             Ok(Some(texture)) => {
-                let w = texture.width();
-                let h = texture.height();
-                if w > 0 && h > 0 {
-                    let png_bytes = texture.save_to_png_bytes();
-                    if !png_bytes.is_empty() {
-                        callback(Some(ClipboardImage {
-                            bytes: png_bytes.to_vec(),
-                            width: w as u32,
-                            height: h as u32,
-                            mime_type: "image/png".to_string(),
-                        }));
-                        return;
-                    }
-                }
-                callback(None);
+                let converted = texture_to_clipboard_image(&texture);
+                invoke_texture(converted);
             }
             _ => {
                 // 2. Fallback: lettura stream asincrona per formati raster alternativi
-                let fallback_display = match gdk::Display::default() {
-                    Some(d) => d,
-                    None => {
-                        callback(None);
-                        return;
-                    }
-                };
-                let fallback_cb = fallback_display.clipboard();
-                let fallback_clipboard = fallback_cb.clone();
-                fallback_cb.read_async(
+                let fallback_clipboard = clipboard_for_texture.clone();
+                let invoke_stream = invoke_texture.clone();
+                let fallback_clipboard_check = fallback_clipboard.clone();
+                fallback_clipboard.read_async(
                     IMAGE_MIME_TYPES,
                     glib::Priority::DEFAULT,
-                    gtk4::gio::Cancellable::NONE,
+                    gio::Cancellable::NONE,
                     move |stream_res| {
                         if current_clipboard_generation() != generation
-                            || !formats_have_image(&fallback_clipboard.formats())
+                            || !formats_have_image(&fallback_clipboard_check.formats())
                         {
-                            callback(None);
+                            invoke_stream(None);
                             return;
                         }
                         match stream_res {
                             Ok((stream, _out_mime)) => {
-                                let mut reader = stream.into_read();
-                                let mut raw_data = Vec::new();
-                                if reader.read_to_end(&mut raw_data).is_ok() && !raw_data.is_empty()
-                                {
+                                let buffer = Rc::new(RefCell::new(Vec::new()));
+                                let done_invoke = invoke_stream.clone();
+                                let done: Rc<dyn Fn(Option<Vec<u8>>)> = Rc::new(move |raw| {
+                                    let Some(raw_data) = raw else {
+                                        done_invoke(None);
+                                        return;
+                                    };
                                     let glib_bytes = glib::Bytes::from(&raw_data);
-                                    if let Ok(texture) = gdk::Texture::from_bytes(&glib_bytes) {
-                                        let w = texture.width();
-                                        let h = texture.height();
-                                        if w > 0 && h > 0 {
-                                            let png_bytes = texture.save_to_png_bytes();
-                                            if !png_bytes.is_empty() {
-                                                callback(Some(ClipboardImage {
-                                                    bytes: png_bytes.to_vec(),
-                                                    width: w as u32,
-                                                    height: h as u32,
-                                                    mime_type: "image/png".to_string(),
-                                                }));
-                                                return;
-                                            }
-                                        }
-                                    }
-                                }
-                                callback(None);
+                                    let converted = gdk::Texture::from_bytes(&glib_bytes)
+                                        .ok()
+                                        .and_then(|texture| texture_to_clipboard_image(&texture));
+                                    done_invoke(converted);
+                                });
+                                read_stream_limited_async(stream, buffer, generation, done);
                             }
                             Err(_) => {
-                                callback(None);
+                                invoke_stream(None);
                             }
                         }
                     },
@@ -292,6 +428,76 @@ where
             }
         }
     });
+}
+
+fn texture_to_clipboard_image(texture: &gdk::Texture) -> Option<ClipboardImage> {
+    let w = texture.width();
+    let h = texture.height();
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let pixels = (w as u64).checked_mul(h as u64)?;
+    if pixels > MAX_CLIPBOARD_IMAGE_PIXELS {
+        return None;
+    }
+    let png_bytes = texture.save_to_png_bytes();
+    if png_bytes.is_empty() || png_bytes.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+        return None;
+    }
+    Some(ClipboardImage {
+        bytes: png_bytes.to_vec(),
+        width: w as u32,
+        height: h as u32,
+        mime_type: "image/png".to_string(),
+    })
+}
+
+fn read_stream_limited_async(
+    stream: gio::InputStream,
+    buffer: Rc<RefCell<Vec<u8>>>,
+    generation: u64,
+    done: Rc<dyn Fn(Option<Vec<u8>>)>,
+) {
+    let next_stream = stream.clone();
+    let next_buffer = buffer.clone();
+    let next_done = done.clone();
+    stream.read_bytes_async(
+        IMAGE_READ_CHUNK_BYTES,
+        glib::Priority::DEFAULT,
+        gio::Cancellable::NONE,
+        move |res| {
+            if current_clipboard_generation() != generation {
+                next_done(None);
+                return;
+            }
+            match res {
+                Ok(bytes) => {
+                    let len = bytes.len();
+                    if len == 0 {
+                        let data = std::mem::take(&mut *next_buffer.borrow_mut());
+                        next_done(if data.is_empty() { None } else { Some(data) });
+                        return;
+                    }
+                    {
+                        let mut buf = next_buffer.borrow_mut();
+                        if buf.len().saturating_add(len) > MAX_CLIPBOARD_IMAGE_BYTES {
+                            drop(buf);
+                            next_done(None);
+                            return;
+                        }
+                        buf.extend_from_slice(&bytes);
+                    }
+                    read_stream_limited_async(
+                        next_stream.clone(),
+                        next_buffer.clone(),
+                        generation,
+                        next_done.clone(),
+                    );
+                }
+                Err(_) => next_done(None),
+            }
+        },
+    );
 }
 
 /// Verifica se i formati della clipboard contengono un'immagine raster.

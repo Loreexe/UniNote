@@ -1193,7 +1193,7 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "uninote-app"
-version = "0.7.4"
+version = "0.8.0"
 dependencies = [
  "cairo-rs",
  "glib",
@@ -1214,7 +1214,7 @@ dependencies = [
 
 [[package]]
 name = "uninote-core"
-version = "0.7.4"
+version = "0.8.0"
 dependencies = [
  "rstar",
  "serde",
@@ -1226,7 +1226,7 @@ dependencies = [
 
 [[package]]
 name = "uninote-scene"
-version = "0.7.4"
+version = "0.8.0"
 dependencies = [
  "uninote-core",
  "uninote-stroke",
@@ -1234,7 +1234,7 @@ dependencies = [
 
 [[package]]
 name = "uninote-storage"
-version = "0.7.4"
+version = "0.8.0"
 dependencies = [
  "rusqlite",
  "serde",
@@ -1247,7 +1247,7 @@ dependencies = [
 
 [[package]]
 name = "uninote-stroke"
-version = "0.7.4"
+version = "0.8.0"
 dependencies = [
  "serde",
  "serde_json",

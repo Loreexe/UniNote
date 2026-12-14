@@ -731,8 +731,8 @@ fn test_segment_eraser_halo_grazing_and_empty_motion_no_mutation_or_undo() {
     );
     assert_eq!(
         st.save_status,
-        SaveStatus::Saving(1),
-        "Actual centerline cut must invoke persist_changes()"
+        SaveStatus::Unsaved,
+        "AC-16: senza worker di storage persist_changes segna Unsaved, non Saving eterno"
     );
     {
         let page = &st.document.pages[0];

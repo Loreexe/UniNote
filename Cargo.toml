@@ -9,8 +9,8 @@ members = [
 ]
 
 [workspace.package]
-version = "0.7.4"
+version = "0.8.0"
 edition = "2021"
 authors = ["UniNote Developers"]
-license = "GPL-3.0"
-rust-version = "1.80.0"
+license = "GPL-3.0-only"
+rust-version = "1.99.0"

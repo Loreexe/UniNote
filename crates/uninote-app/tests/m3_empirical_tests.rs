@@ -365,14 +365,20 @@ fn test_m3_store_sanitization_with_symlinks_and_lifecycle() {
             .recent_files
             .iter()
             .any(|r| r.file_path == symlink_broken_str));
-        // 3. Valid symlink MUST be preserved
-        assert!(store
+        // 3. Valid symlink and its target deduplicated: exactly one entry canonicale resta
+        let symlink_and_target = store
             .recent_files
             .iter()
-            .any(|r| r.file_path == symlink_valid_str));
+            .filter(|r| r.file_path == symlink_valid_str || r.file_path == real_1_str)
+            .count();
+        assert_eq!(
+            symlink_and_target, 1,
+            "symlink valido e destinazione reale devono essere deduplicati per percorso canonico"
+        );
     }
 
-    // 4. Real files 1, 2, 3 must be preserved
+    // 4. Real files 2 and 3 must be preserved (real_1 è deduplicato col symlink su Unix)
+    #[cfg(not(unix))]
     assert!(store.recent_files.iter().any(|r| r.file_path == real_1_str));
     assert!(store.recent_files.iter().any(|r| r.file_path == real_2_str));
     assert!(store.recent_files.iter().any(|r| r.file_path == real_3_str));

@@ -144,6 +144,22 @@ pub fn export_portable_copy(src_conn: &Connection, dst_path: &Path) -> Result<()
             }
         }
 
+        // Flush esplicito del file temporaneo prima della sostituzione atomica.
+        {
+            let tmp_file = std::fs::File::open(&tmp_path).map_err(|e| {
+                backup_error(
+                    ffi::SQLITE_IOERR,
+                    format!("Apertura file temporaneo backup fallita: {e}"),
+                )
+            })?;
+            tmp_file.sync_all().map_err(|e| {
+                backup_error(
+                    ffi::SQLITE_IOERR,
+                    format!("Sync file temporaneo backup fallito: {e}"),
+                )
+            })?;
+        }
+
         std::fs::rename(&tmp_path, dst_path).map_err(|e| {
             backup_error(
                 ffi::SQLITE_IOERR,

@@ -2,7 +2,7 @@
 <component type="desktop-application">
   <id>org.uninote.UniNote</id>
   <metadata_license>CC0-1.0</metadata_license>
-  <project_license>GPL-3.0</project_license>
+  <project_license>GPL-3.0-only</project_license>
   <name>UniNote</name>
   <summary>Academic Freehand Note-Taking and Vector PDF Annotation Suite for Linux</summary>
   <description>
@@ -48,24 +48,26 @@
   <content_rating type="oars-1.1"/>
   <releases>
   <releases>
+    <release version="0.8.0" date="2026-12-14">
+      <description>
+        <p>Release v0.8.0: completamento dell'audit completo del codice (284 finding risolti tra Critici, Alti, Medi, Bassi e Ottimizzazioni): stabilita, sicurezza filesystem, input stilo, testo/LaTeX, PDF, persistenza, UI e pipeline CI/packaging.</p>
+      </description>
+    </release>
     <release version="0.7.4" date="2026-12-14">
       <description>
         <p>Release v0.7.4: completamento correzioni Alte (transform reversibile, pagine eterogenee, stroke mode, sicurezza dashboard/filesystem, leak GTK e clipboard, cache PDF con budget memoria e bbox testi).</p>
       </description>
     </release>
-  <releases>
     <release version="0.7.3" date="2026-12-14">
       <description>
         <p>Release v0.7.3: batch finding Alti su storage, stroke, geometria, testo, impostazioni e input config; integrita WAL, backup atomico, cache e undo/redo, markup Pango bilanciato, preferenze finite/retrocompatibili.</p>
       </description>
     </release>
-  <releases>
     <release version="0.7.2" date="2026-12-14">
       <description>
         <p>Release v0.7.2: Risolti path traversal/overwrite nella creazione, rinomina e duplicazione documenti, validazione e limiti di sicurezza per sfondi Ruled/Grid degeneri in dashboard, canvas ed export PDF, allineamento sanitizzazione titoli.</p>
       </description>
     </release>
-  <releases>
     <release version="0.7.1" date="2026-12-14">
       <description>
         <p>Release v0.7.1: correzioni critiche di perdita dati e stabilita (salvataggio asset immagini, commit editing inline su salvataggio/chiusura, backing file per PDF e nuovi documenti, reset sessione apertura, ItemId stabile per AddStroke, timeout palm rejection, allineamento packaging 0.7.0).</p>

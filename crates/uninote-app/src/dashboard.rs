@@ -132,12 +132,15 @@ struct CachedDocumentMetadata {
     page_count: usize,
 }
 
+const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+
 #[derive(Clone, PartialEq, Eq)]
 struct ThumbnailCacheEntry {
     stamp: Option<FileStamp>,
     title: String,
     format_code: u8,
     is_dark: bool,
+    valid: bool,
 }
 
 static DOC_METADATA_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedDocumentMetadata>>> =
@@ -233,30 +236,134 @@ fn sanitize_thumbnail_title(title: &str) -> String {
     out
 }
 
-fn thumbnail_path_for_meta(meta: &RecentDocumentMeta) -> PathBuf {
-    let cache_dir = thumbnail_cache_dir();
-    let sanitized_title = sanitize_thumbnail_title(&meta.title);
-    let file_hash = {
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
-        let mut hasher = DefaultHasher::new();
-        meta.file_path.hash(&mut hasher);
-        hasher.finish()
-    };
-    let theme_suffix = if is_dark_theme_active() {
-        "dark"
-    } else {
-        "light"
-    };
+fn thumbnail_hash_for_path(file_path: &str) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    file_path.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn thumbnail_path_for_hash(
+    cache_dir: &Path,
+    sanitized_title: &str,
+    file_hash: u64,
+    is_dark: bool,
+) -> PathBuf {
+    let theme_suffix = if is_dark { "dark" } else { "light" };
     cache_dir.join(format!(
         "{}_{:x}_{}.png",
         sanitized_title, file_hash, theme_suffix
     ))
 }
 
+fn thumbnail_path_for_meta(meta: &RecentDocumentMeta) -> PathBuf {
+    let cache_dir = thumbnail_cache_dir();
+    let sanitized_title = sanitize_thumbnail_title(&meta.title);
+    let file_hash = thumbnail_hash_for_path(&meta.file_path);
+    thumbnail_path_for_hash(
+        &cache_dir,
+        &sanitized_title,
+        file_hash,
+        is_dark_theme_active(),
+    )
+}
+
+fn is_valid_png_file(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() < PNG_SIGNATURE.len() as u64 {
+        return false;
+    }
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut sig = [0u8; 8];
+    file.read_exact(&mut sig).is_ok() && &sig == PNG_SIGNATURE
+}
+
+fn remove_state_entries_for_thumbnail(thumb_path: &Path) {
+    let mut cache = lock_or_recover(thumbnail_state_cache());
+    cache.remove(thumb_path);
+}
+
+fn thumbnail_matches_document_path(file_name: &str, hash_suffix: &str) -> bool {
+    file_name.ends_with(&format!("{hash_suffix}dark.png"))
+        || file_name.ends_with(&format!("{hash_suffix}light.png"))
+}
+
+/// Rimuove tutte le miniature (entrambi i temi) associate a un percorso documento.
+pub fn remove_thumbnails_for_document(file_path: &Path) -> usize {
+    let cache_dir = thumbnail_cache_dir();
+    let Ok(entries) = fs::read_dir(&cache_dir) else {
+        return 0;
+    };
+    let hash_suffix = format!(
+        "_{:x}_",
+        thumbnail_hash_for_path(&file_path.to_string_lossy())
+    );
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if thumbnail_matches_document_path(&name, &hash_suffix) {
+            let path = entry.path();
+            if fs::remove_file(&path).is_ok() {
+                remove_state_entries_for_thumbnail(&path);
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+/// Rimuove dalla cache su disco le miniature più vecchie di `max_age`.
+pub fn cleanup_stale_thumbnails(max_age: Duration) -> usize {
+    let cache_dir = thumbnail_cache_dir();
+    let Ok(entries) = fs::read_dir(&cache_dir) else {
+        return 0;
+    };
+    let now = SystemTime::now();
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("png") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let stale = meta
+            .modified()
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .map(|age| age > max_age)
+            .unwrap_or(false);
+        if stale && fs::remove_file(&path).is_ok() {
+            remove_state_entries_for_thumbnail(&path);
+            removed += 1;
+        }
+    }
+    removed
+}
+
+fn maybe_cleanup_stale_thumbnails() {
+    static LAST_GC: OnceLock<Mutex<Option<std::time::Instant>>> = OnceLock::new();
+    let now = std::time::Instant::now();
+    let mut guard = lock_or_recover(LAST_GC.get_or_init(|| Mutex::new(None)));
+    if matches!(*guard, Some(last) if now.duration_since(last) < Duration::from_secs(3600)) {
+        return;
+    }
+    *guard = Some(now);
+    drop(guard);
+    let _ = cleanup_stale_thumbnails(Duration::from_secs(7 * 24 * 3600));
+}
+
 /// Genera o restituisce il percorso della miniatura PNG associata al documento.
-/// La generazione avviene solo se la miniatura manca o documento/WAL sono cambiati.
+/// La generazione avviene solo se la miniatura manca/corrotta o documento/WAL sono cambiati.
 pub fn get_or_create_thumbnail_path(meta: &RecentDocumentMeta) -> PathBuf {
+    maybe_cleanup_stale_thumbnails();
     let thumb_path = thumbnail_path_for_meta(meta);
     let is_dark = is_dark_theme_active();
     let current_stamp = file_stamp(Path::new(&meta.file_path));
@@ -265,24 +372,35 @@ pub fn get_or_create_thumbnail_path(meta: &RecentDocumentMeta) -> PathBuf {
         title: meta.title.clone(),
         format_code: format_cache_code(meta.format),
         is_dark,
+        valid: true,
     };
     {
         let cache = lock_or_recover(thumbnail_state_cache());
         if let Some(cached) = cache.get(&thumb_path) {
-            if *cached == cache_entry && thumb_path.exists() {
-                return thumb_path;
+            let same_state = cached.stamp == cache_entry.stamp
+                && cached.title == cache_entry.title
+                && cached.format_code == cache_entry.format_code
+                && cached.is_dark == cache_entry.is_dark;
+            if same_state {
+                // Un fallimento persistente viene memorizzato per lo stesso stato del documento
+                // per evitare retry continui a ogni refresh; se la miniatura è valida la si riusa.
+                if !cached.valid {
+                    return thumb_path;
+                }
+                if is_valid_png_file(&thumb_path) {
+                    return thumb_path;
+                }
             }
         }
     }
 
-    let needs_generation = if !thumb_path.exists() {
+    let needs_generation = if !is_valid_png_file(&thumb_path) {
         true
     } else {
         let doc_mtime = newest_document_mtime(Path::new(&meta.file_path));
         let thumb_mtime = fs::metadata(&thumb_path).and_then(|m| m.modified()).ok();
         match (doc_mtime, thumb_mtime) {
             (Some(dm), Some(tm)) => dm > tm,
-            (None, Some(_)) => false,
             _ => true,
         }
     };
@@ -290,7 +408,7 @@ pub fn get_or_create_thumbnail_path(meta: &RecentDocumentMeta) -> PathBuf {
     if needs_generation {
         THUMBNAIL_GENERATION_COUNT.fetch_add(1, Ordering::Relaxed);
         let p = Path::new(&meta.file_path);
-        let rendered_real = if p.exists() && is_sqlite_database(p) {
+        let rendered_real = if p.exists() && !is_pdf_path(p) && is_sqlite_database(p) {
             // Limite residuo: uninote-storage non espone ancora un open read-only, quindi
             // l'apertura avviene solo su cache miss e non a ogni refresh/tasto di ricerca.
             // La generazione resta sincrona solo al primo accesso o dopo modifica.
@@ -311,6 +429,7 @@ pub fn get_or_create_thumbnail_path(meta: &RecentDocumentMeta) -> PathBuf {
             let _ = render_cairo_thumbnail(&meta.title, meta.format, &thumb_path);
         }
     }
+    let valid = is_valid_png_file(&thumb_path);
     {
         let mut cache = lock_or_recover(thumbnail_state_cache());
         if cache.len() >= 1024 {
@@ -321,6 +440,7 @@ pub fn get_or_create_thumbnail_path(meta: &RecentDocumentMeta) -> PathBuf {
             title: cache_entry.title,
             format_code: cache_entry.format_code,
             is_dark: cache_entry.is_dark,
+            valid,
         };
         cache.insert(thumb_path.clone(), post_entry);
     }
@@ -336,6 +456,7 @@ pub fn update_document_thumbnail_now(
     let thumb_path = thumbnail_path_for_meta(meta);
     THUMBNAIL_GENERATION_COUNT.fetch_add(1, Ordering::Relaxed);
     let _ = render_document_thumbnail_with_store(doc, &thumb_path, store);
+    let valid = is_valid_png_file(&thumb_path);
     {
         let mut cache = lock_or_recover(thumbnail_state_cache());
         cache.insert(
@@ -345,6 +466,7 @@ pub fn update_document_thumbnail_now(
                 title: meta.title.clone(),
                 format_code: format_cache_code(meta.format),
                 is_dark: is_dark_theme_active(),
+                valid,
             },
         );
     }
@@ -825,16 +947,37 @@ pub fn render_document_thumbnail_with_store(
 
     if let Some(parent) = output_png.parent() {
         if !parent.exists() {
-            let _ = fs::create_dir_all(parent);
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Errore creazione cartella miniature: {e}"))?;
         }
     }
 
-    let mut file = fs::File::create(output_png).map_err(|e| e.to_string())?;
-    surface
-        .write_to_png(&mut file)
-        .map_err(|e| format!("PNG write error: {:?}", e))?;
-
-    Ok(())
+    // Scrittura atomica: prima su file temporaneo nella stessa directory, poi rename.
+    let tmp_path = unique_sibling_temp_path(output_png, "thumb");
+    let write_result = (|| -> Result<(), String> {
+        let mut file = fs::File::create(&tmp_path).map_err(|e| e.to_string())?;
+        surface
+            .write_to_png(&mut file)
+            .map_err(|e| format!("PNG write error: {:?}", e))?;
+        file.sync_all().map_err(|e| e.to_string())?;
+        drop(file);
+        match fs::rename(&tmp_path, output_png) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                // Su filesystem che non consentono rename sovrascrittura, sostituisci in due passi.
+                if err.kind() == std::io::ErrorKind::AlreadyExists && output_png.is_file() {
+                    fs::remove_file(output_png).map_err(|e| e.to_string())?;
+                    fs::rename(&tmp_path, output_png).map_err(|e| e.to_string())
+                } else {
+                    Err(format!("Errore pubblicazione miniatura: {err}"))
+                }
+            }
+        }
+    })();
+    if write_result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_result
 }
 
 /// Genera una miniatura visiva 240x340 px in Cairo per una card del quaderno o della lavagna (fallback rapido).
@@ -1192,6 +1335,7 @@ pub fn delete_document_files(path: &Path) -> Result<(), String> {
             }
         }
     }
+    let _ = remove_thumbnails_for_document(path);
     Ok(())
 }
 
@@ -1309,6 +1453,7 @@ pub fn rename_document_with_store(
         let _ = move_file_with_sidecars_no_overwrite(&new_path, old_path);
         return Err(err);
     }
+    let _ = remove_thumbnails_for_document(old_path);
     Ok((clean_title, new_path))
 }
 
@@ -1318,14 +1463,23 @@ pub fn sanitize_folder_name(name: &str) -> Result<String, &'static str> {
     if trimmed.is_empty() {
         return Err("Il nome della cartella non può essere vuoto");
     }
+    if trimmed.starts_with('.') {
+        return Err("Il nome della cartella non può iniziare con un punto");
+    }
+    if trimmed.ends_with('.') {
+        return Err("Il nome della cartella non può terminare con un punto");
+    }
     if trimmed.len() > 255 {
-        return Err("Il nome della cartella supera i 255 caratteri");
+        return Err("Il nome della cartella supera i 255 byte");
     }
     if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains('\0') {
         return Err("Il nome contiene caratteri di percorso non consentiti");
     }
     if trimmed == "." || trimmed == ".." {
         return Err("Nome cartella riservato non consentito");
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("Il nome contiene caratteri di controllo non consentiti");
     }
     if trimmed
         .chars()
@@ -1509,6 +1663,7 @@ pub fn move_document_with_store(
         let _ = move_file_with_sidecars_no_overwrite(&new_path, src_path);
         return Err(err);
     }
+    let _ = remove_thumbnails_for_document(src_path);
     Ok(new_path)
 }
 
@@ -1578,6 +1733,11 @@ pub fn delete_folder_with_store(
         }
     }
     let snapshot = store.borrow().recent_files.clone();
+    let removed_paths: Vec<PathBuf> = snapshot
+        .iter()
+        .filter(|r| Path::new(&r.file_path).starts_with(folder))
+        .map(|r| PathBuf::from(&r.file_path))
+        .collect();
     store.borrow_mut().remove_recents_under(folder);
     if let Err(err) = save_store_checked(store) {
         store.borrow_mut().recent_files = snapshot;
@@ -1587,6 +1747,9 @@ pub fn delete_folder_with_store(
         store.borrow_mut().recent_files = snapshot;
         let _ = save_store_checked(store);
         return Err(format!("Errore eliminazione cartella: {err}"));
+    }
+    for path in removed_paths {
+        let _ = remove_thumbnails_for_document(&path);
     }
     Ok(())
 }
@@ -1615,13 +1778,82 @@ pub fn rename_folder_with_store(
     }
     fs::rename(old_path, &new_path).map_err(|e| format!("Errore rinomina: {e}"))?;
     let snapshot = store.borrow().recent_files.clone();
+    let old_recent_paths: Vec<PathBuf> = snapshot
+        .iter()
+        .filter(|r| Path::new(&r.file_path).starts_with(old_path))
+        .map(|r| PathBuf::from(&r.file_path))
+        .collect();
     store.borrow_mut().update_folder_rename(old_path, &new_path);
     if let Err(err) = save_store_checked(store) {
         store.borrow_mut().recent_files = snapshot;
         let _ = fs::rename(&new_path, old_path);
         return Err(err);
     }
+    for path in old_recent_paths {
+        let _ = remove_thumbnails_for_document(&path);
+    }
     Ok(new_path)
+}
+
+/// MIME dedicato ai trascinamenti interni dei documenti UniNote.
+pub const UNINOTE_DOCUMENT_MIME: &str = "application/x-uninote-document-path";
+
+fn drag_value_to_path(val: &glib::Value) -> Option<PathBuf> {
+    if let Some(s) = val.get::<String>().ok().filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(s));
+    }
+    let decoded = val
+        .get::<glib::Bytes>()
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes.as_ref().to_vec()).ok())?;
+    if decoded.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(decoded))
+    }
+}
+
+fn same_file_path(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => a == b,
+    }
+}
+
+/// Verifica che una sorgente di drag&drop sia un documento UniNote gestito dalla Dashboard
+/// (estensione ammessa, file regolare non symlink, dentro la root o presente nei recenti).
+pub fn is_drop_source_document(root: &Path, store: &DashboardRecentStore, path: &Path) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() {
+        return false;
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext != "uninote" && ext != "pdf" {
+        return false;
+    }
+    let in_root = is_safe_subpath(root, path);
+    let in_recents = store
+        .recent_files
+        .iter()
+        .any(|recent| same_file_path(Path::new(&recent.file_path), path));
+    in_root || in_recents
+}
+
+/// Provider GDK usato dalle card documento per i trascinamenti interni.
+pub fn document_drag_content_provider(path: &str) -> gdk::ContentProvider {
+    let bytes = glib::Bytes::from(path.as_bytes());
+    let custom = gdk::ContentProvider::for_bytes(UNINOTE_DOCUMENT_MIME, &bytes);
+    let text = gdk::ContentProvider::for_value(&path.to_value());
+    gdk::ContentProvider::new_union(&[custom, text])
 }
 
 /// Collega un controller `DropTarget` GTK4 a un contenitore cartella (nella sidebar o nel flowbox),
@@ -1632,7 +1864,14 @@ pub fn attach_folder_drop_target(
     store: &Rc<RefCell<DashboardRecentStore>>,
     refresh_cb: &Rc<dyn Fn()>,
 ) {
-    let drop_target = DropTarget::new(glib::Type::STRING, gdk::DragAction::MOVE);
+    let formats = gdk::ContentFormatsBuilder::new()
+        .add_type(glib::Type::STRING)
+        .add_mime_type(UNINOTE_DOCUMENT_MIME)
+        .build();
+    let drop_target = DropTarget::builder()
+        .actions(gdk::DragAction::MOVE)
+        .formats(&formats)
+        .build();
     let store_clone = store.clone();
     let ref_clone = refresh_cb.clone();
     let target_clone = target_dir;
@@ -1656,13 +1895,19 @@ pub fn attach_folder_drop_target(
         if let Some(w) = &widget_now {
             w.remove_css_class("dms-drop-active");
         }
-        if let Ok(src_path_str) = val.get::<String>() {
-            let src = PathBuf::from(&src_path_str);
+        if let Some(src) = drag_value_to_path(val) {
+            let valid_source = {
+                let borrowed = store_clone.borrow();
+                is_drop_source_document(&root_dir, &borrowed, &src)
+            };
+            if !valid_source {
+                return false;
+            }
             let same_parent = src
                 .parent()
                 .map(|p| same_directory(p, &target_clone))
                 .unwrap_or(false);
-            if src.exists() && !same_parent {
+            if !same_parent {
                 match move_document_with_store(&src, &target_clone, &root_dir, &store_clone) {
                     Ok(_) => {
                         ref_clone();
@@ -1852,18 +2097,20 @@ impl CreateFolderDialog {
                 }
                 Ok(clean_name) => {
                     let target = cur_dir.join(&clean_name);
-                    if target.exists() {
-                        err_label.set_label("Esiste già una cartella con questo nome");
-                        err_label.set_visible(true);
-                        return;
+                    match fs::create_dir(&target) {
+                        Ok(()) => {
+                            win_create.close();
+                            cb(target);
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                            err_label.set_label("Esiste già una cartella con questo nome");
+                            err_label.set_visible(true);
+                        }
+                        Err(e) => {
+                            err_label.set_label(&format!("Errore creazione: {}", e));
+                            err_label.set_visible(true);
+                        }
                     }
-                    if let Err(e) = fs::create_dir_all(&target) {
-                        err_label.set_label(&format!("Errore creazione: {}", e));
-                        err_label.set_visible(true);
-                        return;
-                    }
-                    win_create.close();
-                    cb(target);
                 }
             }
         };
@@ -3160,6 +3407,40 @@ impl UniNoteDashboard {
         }
     }
 
+    fn collect_files_recursive(
+        dir: &Path,
+        depth: usize,
+        visited: &mut HashSet<PathBuf>,
+        scanned: &mut usize,
+        out: &mut Vec<PathBuf>,
+    ) {
+        if depth > MAX_FOLDER_SCAN_DEPTH || *scanned >= MAX_FOLDER_SCAN_ENTRIES {
+            return;
+        }
+        let visit_key = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        if !visited.insert(visit_key) {
+            return;
+        }
+        let Ok((subfolders, files)) = scan_directory(dir) else {
+            return;
+        };
+        for file in files {
+            if *scanned >= MAX_FOLDER_SCAN_ENTRIES {
+                return;
+            }
+            *scanned += 1;
+            out.push(file);
+        }
+        if depth < MAX_FOLDER_SCAN_DEPTH {
+            for sub in subfolders {
+                if *scanned >= MAX_FOLDER_SCAN_ENTRIES {
+                    return;
+                }
+                Self::collect_files_recursive(&sub.path, depth + 1, visited, scanned, out);
+            }
+        }
+    }
+
     /// Popola la barra dei breadcrumb mostrando i segmenti cliccabili del percorso attivo.
     fn populate_breadcrumbs(
         breadcrumbs_bar: &GtkBox,
@@ -3270,9 +3551,17 @@ impl UniNoteDashboard {
 
         if is_searching {
             let q = query.trim().to_lowercase();
-            // Mostra sottocartelle corrispondenti
-            for folder in subfolders {
-                if folder.name.to_lowercase().contains(&q) {
+            // Ricerca globale ricorsiva sotto la root: cartelle corrispondenti
+            let mut all_folders = Vec::new();
+            Self::collect_subfolders_recursive(root_folder, 1, &mut all_folders);
+            for (path, name, count, _depth) in all_folders {
+                if name.to_lowercase().contains(&q) {
+                    let folder = FolderEntry {
+                        path,
+                        name,
+                        item_count: count,
+                        last_modified: 0,
+                    };
                     let card = Self::create_folder_card(
                         &folder,
                         nav_cb.clone(),
@@ -3283,9 +3572,75 @@ impl UniNoteDashboard {
                     displayed_count += 1;
                 }
             }
-            // Mostra documenti corrispondenti dai recenti
+
+            let mut seen_paths = HashSet::new();
+            // Documenti su disco trovati ricorsivamente (anche mai aperti / oltre i 30 recenti)
+            let mut all_files = Vec::new();
+            let mut visited = HashSet::new();
+            let mut scanned = 0usize;
+            Self::collect_files_recursive(
+                root_folder,
+                1,
+                &mut visited,
+                &mut scanned,
+                &mut all_files,
+            );
+            for file_path in all_files {
+                let path_str = file_path.to_string_lossy().to_string();
+                if !seen_paths.insert(path_str.clone()) {
+                    continue;
+                }
+                let stem_lower = file_path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_lowercase())
+                    .unwrap_or_default();
+                let rel_lower = file_path
+                    .strip_prefix(root_folder)
+                    .map(|p| p.to_string_lossy().to_lowercase())
+                    .unwrap_or_default();
+                if !stem_lower.contains(&q) && !rel_lower.contains(&q) {
+                    continue;
+                }
+                let mut meta = store
+                    .borrow()
+                    .recent_files
+                    .iter()
+                    .find(|r| r.file_path == path_str)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        let title = file_path
+                            .file_stem()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "Nuova nota".to_string());
+                        RecentDocumentMeta {
+                            file_path: path_str,
+                            title,
+                            format: DocumentFormat::Notebook,
+                            last_modified_timestamp: SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0),
+                            page_count: 1,
+                            thumbnail_path: None,
+                        }
+                    });
+                if let Some((format, page_count)) = cached_document_metadata(&file_path) {
+                    meta.format = format;
+                    meta.page_count = page_count;
+                }
+                let card =
+                    Self::create_card_with_refresh(&meta, open_cb, store, refresh_cb.clone());
+                flow_box.append(&card);
+                displayed_count += 1;
+            }
+
+            // Recenti esterni alla root o con titolo corrispondente non già visualizzati
             let filtered_recents = store.borrow().filter_by_query(&q);
             for meta in filtered_recents {
+                if seen_paths.contains(&meta.file_path) {
+                    continue;
+                }
+                seen_paths.insert(meta.file_path.clone());
                 let mut resolved_meta = meta;
                 let p = Path::new(&resolved_meta.file_path);
                 if p.exists() {
@@ -4078,17 +4433,26 @@ impl UniNoteDashboard {
                 return;
             }
             if let Err(e) = std::fs::create_dir(&new_dir) {
-                err_for_add.set_label(&format!("Errore creazione cartella: {e}"));
+                let message = if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    "Esiste già una cartella con questo nome".to_string()
+                } else {
+                    format!("Errore creazione cartella: {e}")
+                };
+                err_for_add.set_label(&message);
                 err_for_add.set_visible(true);
                 return;
             }
             err_for_add.set_visible(false);
+            let depth = new_dir
+                .strip_prefix(&root_for_add)
+                .map(|p| p.components().count() as i32)
+                .unwrap_or(0);
             let row = ListBoxRow::new();
             row.add_css_class("dms-folder-picker-row");
             let hbox = GtkBox::builder()
                 .orientation(Orientation::Horizontal)
                 .spacing(10)
-                .margin_start(16)
+                .margin_start(8 + depth * 14)
                 .margin_end(8)
                 .margin_top(6)
                 .margin_bottom(6)
@@ -4167,9 +4531,7 @@ impl UniNoteDashboard {
         let drag_src = DragSource::new();
         drag_src.set_actions(gdk::DragAction::MOVE);
         let fpath_drag = meta.file_path.clone();
-        drag_src.connect_prepare(move |_, _, _| {
-            Some(gdk::ContentProvider::for_value(&fpath_drag.to_value()))
-        });
+        drag_src.connect_prepare(move |_, _, _| Some(document_drag_content_provider(&fpath_drag)));
 
         let is_drag_start = is_dragging.clone();
         let pic_clone = picture.clone();
@@ -4487,11 +4849,20 @@ impl UniNoteDashboard {
             .valign(Align::Center)
             .build();
 
-        let badge_text = Self::format_badge_label(meta.format);
+        let is_pdf = is_pdf_path(Path::new(&meta.file_path));
+        let badge_text = if is_pdf {
+            "PDF"
+        } else {
+            Self::format_badge_label(meta.format)
+        };
 
-        let badge_class = match meta.format {
-            DocumentFormat::Notebook => "badge-notebook",
-            DocumentFormat::Whiteboard => "badge-whiteboard",
+        let badge_class = if is_pdf {
+            "badge-pdf"
+        } else {
+            match meta.format {
+                DocumentFormat::Notebook => "badge-notebook",
+                DocumentFormat::Whiteboard => "badge-whiteboard",
+            }
         };
 
         let lbl_badge = Label::builder()
@@ -4500,9 +4871,13 @@ impl UniNoteDashboard {
             .build();
         meta_row.append(&lbl_badge);
 
-        let pages_text = match meta.format {
-            DocumentFormat::Notebook => format!("{} pag.", meta.page_count),
-            DocumentFormat::Whiteboard => "Infinita".to_string(),
+        let pages_text = if is_pdf {
+            "Documento PDF".to_string()
+        } else {
+            match meta.format {
+                DocumentFormat::Notebook => format!("{} pag.", meta.page_count),
+                DocumentFormat::Whiteboard => "Infinita".to_string(),
+            }
         };
 
         let lbl_pages = Label::builder()

@@ -4,9 +4,7 @@
     <comment>Documento UniNote</comment>
     <comment xml:lang="en">UniNote Document</comment>
     <icon name="application-x-uninote"/>
+    <sub-class-of type="application/vnd.sqlite3"/>
     <glob pattern="*.uninote"/>
-    <magic priority="50">
-      <match type="string" offset="0" value="SQLite format 3"/>
-    </magic>
   </mime-type>
 </mime-info>

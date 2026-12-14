@@ -356,6 +356,20 @@ fn test_pdf_page_storage_meta_extreme_and_boundary_dimensions() {
 
     for (i, &(w, h, idx)) in test_cases.iter().enumerate() {
         doc.add_pdf_page(format!("/tmp/doc_{}.pdf", i), idx, w, h);
+        // Imposta direttamente i valori limite per testare la persistenza storage
+        // indipendentemente dalla sanitizzazione del costruttore di core.
+        let page = doc.pages.last_mut().expect("pdf page");
+        page.width = w;
+        page.height = h;
+        if let PageBackground::PdfPage {
+            original_width,
+            original_height,
+            ..
+        } = &mut page.background
+        {
+            *original_width = w;
+            *original_height = h;
+        }
     }
 
     {

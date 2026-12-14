@@ -1,6 +1,6 @@
 # Maintainer: UniNote Developers <uninote@uninote.org>
 pkgname=uninote
-pkgver=0.7.4
+pkgver=0.8.0
 pkgrel=1
 pkgdesc="Suite accademica Linux nativa per prendere appunti a mano libera con stilo (MPP, Wacom)"
 arch=('x86_64')
@@ -19,10 +19,15 @@ makedepends=(
     'cargo'
     'git'
 )
+checkdepends=(
+    'xorg-server-xvfb'
+)
 provides=('uninote')
 conflicts=('uninote-git')
 options=('!lto')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+# Aggiornare lo sha256 del tarball di release con: scripts/update_aur_checksum.sh <tag>
+# prima di pubblicare la ricetta su AUR (nessun hash reale inventato nel repository).
 sha256sums=('SKIP')
 
 prepare() {
@@ -42,9 +47,12 @@ build() {
 
 check() {
     cd "UniNote-$pkgver" 2>/dev/null || cd "$pkgname-$pkgver" 2>/dev/null || cd "$pkgname"
+    # I test GUI richiedono un display virtuale e i budget di performance richiedono
+    # esecuzione serializzata, come nella CI Linux.
     # La wiki privata .uninote-wiki/ è esclusa dal repository pubblico (RULES §2.3), quindi
     # il test di governance sulla sua freschezza non è verificabile sul tarball distribuito.
-    cargo test --frozen --workspace -- --skip test_t1_25_wiki_freshness_and_governance_contract
+    xvfb-run --auto-servernum cargo test --frozen --workspace -- \
+        --test-threads=1 --skip test_t1_25_wiki_freshness_and_governance_contract
 }
 
 package() {

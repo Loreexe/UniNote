@@ -13,7 +13,7 @@ use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::DrawingArea;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Instant;
@@ -27,6 +27,15 @@ use uninote_stroke::{
     DeviceKind, InputDisposition, InputPhase, InputSample, PalmRejectionEngine, PipelineMode, Rect,
     Stroke, StrokeBuilder, StrokeConfig, StrokeStyle, TouchMode,
 };
+
+thread_local! {
+    /// Registro (solo thread UI) dei Weak<CanvasState> associati ai token worker, usato
+    /// per rientrare sullo stato dal callback Send+Sync del worker tramite glib idle.
+    static WORKER_STATE_REGISTRY: RefCell<HashMap<u64, std::rc::Weak<RefCell<CanvasState>>>> =
+        RefCell::new(HashMap::new());
+}
+
+static NEXT_WORKER_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Specifica dinamica procedurale della griglia Cairo in base al livello di zoom.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -230,6 +239,69 @@ pub struct TextResizePreview {
     pub new_bbox: Rect,
 }
 
+/// Segmento Bézier temporaneo riutilizzabile per il rendering della scia laser.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LaserBezierSeg {
+    pub p0: (f64, f64),
+    pub cp1: (f64, f64),
+    pub cp2: (f64, f64),
+    pub p1: (f64, f64),
+    pub alpha: f64,
+}
+
+/// Cache del `TextItem` di anteprima dell'editor inline, invalidata per confronto
+/// dei campi rilevanti (buffer, geometria, stile) senza allocazioni per frame.
+struct InlineDisplayCacheEntry {
+    page_id: uuid::Uuid,
+    target_item_id: Option<ItemId>,
+    buffer: String,
+    anchor_x: f64,
+    anchor_y: f64,
+    width: f64,
+    font_size: f64,
+    color: [f64; 4],
+    layer: TextLayer,
+    original_z_index: i64,
+    item: uninote_core::model::TextItem,
+}
+
+impl InlineDisplayCacheEntry {
+    fn matches(&self, editor: &InlineTextEditor) -> bool {
+        self.page_id == editor.page_id
+            && self.target_item_id == editor.target_item_id
+            && self.buffer == editor.buffer
+            && self.anchor_x.to_bits() == editor.anchor_doc_x.to_bits()
+            && self.anchor_y.to_bits() == editor.anchor_doc_y.to_bits()
+            && self.width.to_bits() == editor.width.to_bits()
+            && self.font_size.to_bits() == editor.font_size.to_bits()
+            && self.color.map(f64::to_bits) == editor.text_color.map(f64::to_bits)
+            && self.layer == editor.layer
+            && self.original_z_index == editor.original_z_index
+    }
+}
+
+/// Cache del rettangolo del caret dell'editor inline (evita layout Pango per frame).
+struct InlineCaretCacheEntry {
+    buffer: String,
+    cursor_byte_idx: usize,
+    anchor_x: f64,
+    anchor_y: f64,
+    width: f64,
+    font_size: f64,
+    caret: Rect,
+}
+
+impl InlineCaretCacheEntry {
+    fn matches(&self, editor: &InlineTextEditor) -> bool {
+        self.buffer == editor.buffer
+            && self.cursor_byte_idx == editor.cursor_byte_idx
+            && self.anchor_x.to_bits() == editor.anchor_doc_x.to_bits()
+            && self.anchor_y.to_bits() == editor.anchor_doc_y.to_bits()
+            && self.width.to_bits() == editor.width.to_bits()
+            && self.font_size.to_bits() == editor.font_size.to_bits()
+    }
+}
+
 /// Stato della selezione interattiva su canvas (Lazo libero e Rettangolo diagonale).
 #[derive(Debug, Clone)]
 pub struct SelectionState {
@@ -313,10 +385,44 @@ impl SelectionState {
         self.text_resize = None;
     }
 
+    /// Bounding box effettivo tenendo conto dello stato live di drag/scala.
+    ///
+    /// Durante `Translate` applica `drag_offset`; durante `ScaleHandle` applica
+    /// `scale_factors` attorno a `scale_anchor`; altrimenti restituisce il bbox base.
+    /// Il risultato è sempre normalizzato.
+    pub fn live_bbox(&self) -> Option<Rect> {
+        let base = self.bbox?;
+        let live = match self.drag_kind {
+            SelectionDragKind::ScaleHandle(_) => {
+                let (ox, oy) = self.scale_anchor;
+                let (sx, sy) = self.scale_factors;
+                if ox.is_finite() && oy.is_finite() && sx.is_finite() && sy.is_finite() {
+                    Rect::new(
+                        ox + (base.min_x - ox) * sx,
+                        oy + (base.min_y - oy) * sy,
+                        ox + (base.max_x - ox) * sx,
+                        oy + (base.max_y - oy) * sy,
+                    )
+                    .normalized()
+                } else {
+                    base.normalized()
+                }
+            }
+            _ => {
+                let (dx, dy) = self.drag_offset;
+                if dx.is_finite() && dy.is_finite() {
+                    base.translate(dx, dy).normalized()
+                } else {
+                    base.normalized()
+                }
+            }
+        };
+        Some(live)
+    }
+
     pub fn hit_test_handle_or_bbox(&self, doc_pt: (f64, f64), tolerance: f64) -> bool {
-        if let Some(ref bbox) = self.bbox {
-            let current_bbox = bbox.translate(self.drag_offset.0, self.drag_offset.1);
-            let expanded = current_bbox.expand(tolerance);
+        if let Some(bbox) = self.live_bbox() {
+            let expanded = bbox.expand(tolerance);
             expanded.contains_point(doc_pt.0, doc_pt.1)
         } else {
             false
@@ -329,8 +435,8 @@ impl SelectionState {
     /// 3. Grip centrale di traslazione e corpo interno del bounding box.
     /// 4. None.
     pub fn hit_test(&self, doc_pt: (f64, f64), vp: &Viewport) -> SelectionHitTestResult {
-        let bbox = match self.bbox {
-            Some(ref b) => b,
+        let bbox = match self.live_bbox() {
+            Some(b) => b,
             None => return SelectionHitTestResult::None,
         };
         if !vp.zoom.is_finite() || vp.zoom <= 0.0 || !doc_pt.0.is_finite() || !doc_pt.1.is_finite()
@@ -445,6 +551,12 @@ pub struct CanvasState {
     pub history: CommandHistory,
     pub storage_worker: Option<StorageWorker>,
     pub file_path: Option<PathBuf>,
+    /// Generazione del worker di storage corrente: scarta callback di worker obsoleti.
+    pub storage_generation: u64,
+    /// Revisione attualmente in volo nel worker (coalescing coda persistenza).
+    pub save_in_flight_revision: Option<u64>,
+    /// Modifiche successive all'ultima revisione inviata, da spedire al termine.
+    pub save_dirty: bool,
     /// Asset immagini inseriti nel documento e non ancora copiati in un file di destinazione.
     /// Conserva `(mime_type, bytes)` per hash SHA-256 per non perdere le immagini in `save_as`.
     pub pending_assets: HashMap<String, (String, Vec<u8>)>,
@@ -460,6 +572,8 @@ pub struct CanvasState {
     pub last_eraser_doc_pos: Option<(f64, f64)>,
     pub selection: SelectionState,
     pub active_builder: Option<StrokeBuilder>,
+    /// Strumento attivo al momento dell'avvio dello stroke in corso (AC-14).
+    pub active_builder_tool: Option<ActiveTool>,
     pub active_device: Option<DeviceKind>,
     pub palm_engine: PalmRejectionEngine,
     pub pipeline_mode: PipelineMode,
@@ -471,6 +585,8 @@ pub struct CanvasState {
     pub last_stylus_time: Option<Instant>,
     pub mouse_drag_start: Option<(f64, f64)>,
     pub mouse_pan_start: Option<(f64, f64)>,
+    /// Offset viewport iniziale all'inizio del pan mouse (AC-08).
+    pub mouse_pan_viewport_start: Option<(f64, f64)>,
     pub tip_pressure_threshold: f64,
     pub pdf_cache: std::cell::RefCell<crate::pdf_cache::PdfCacheManager>,
     pub laser_trail: LaserTrail,
@@ -481,6 +597,20 @@ pub struct CanvasState {
     /// Auto-riferimento debole allo stato condiviso: necessario ai timer GLib (blink del caret)
     /// che devono rientrare sullo stato senza possedere l'`Rc`. Vuoto nei test headless.
     pub self_weak: std::rc::Weak<RefCell<CanvasState>>,
+    /// Slot touch soppressi dal palm rejection all'inizio della sequenza (AC-19).
+    pub touch_suppressed_slots: HashSet<u64>,
+    /// Cache negativa/asset immagine non caricabili: evita di riaprire SQLite per frame (AC-25).
+    pub failed_image_assets: RefCell<HashSet<String>>,
+    /// Buffer riutilizzabile per i candidati spaziali visibili nel rendering (AC-26).
+    pub render_spatial_scratch: RefCell<Vec<uninote_core::spatial::SpatialItem>>,
+    /// Cache del layout/item live dell'editor inline (AC-26).
+    inline_display_cache: RefCell<Option<InlineDisplayCacheEntry>>,
+    /// Cache del caret dell'editor inline (AC-26).
+    inline_caret_cache: RefCell<Option<InlineCaretCacheEntry>>,
+    /// Buffer riutilizzabile dei segmenti Bézier della scia laser (AC-26).
+    pub laser_scratch: RefCell<Vec<LaserBezierSeg>>,
+    /// Cache del massimo ItemId del documento per revisione/conteggio (AC-27).
+    max_item_id_cache: Option<(u64, usize, u64)>,
 }
 
 impl CanvasState {
@@ -490,6 +620,9 @@ impl CanvasState {
             history: CommandHistory::new(100),
             storage_worker: None,
             file_path: None,
+            storage_generation: 0,
+            save_in_flight_revision: None,
+            save_dirty: false,
             pending_assets: HashMap::new(),
             save_status: SaveStatus::Saved(0),
             viewport: Viewport::default(),
@@ -500,6 +633,7 @@ impl CanvasState {
             last_eraser_doc_pos: None,
             selection: SelectionState::default(),
             active_builder: None,
+            active_builder_tool: None,
             active_device: None,
             palm_engine: PalmRejectionEngine::new(TouchMode::GesturesOnly),
             pipeline_mode: PipelineMode::CatmullRomSpline,
@@ -510,6 +644,7 @@ impl CanvasState {
             last_stylus_time: None,
             mouse_drag_start: None,
             mouse_pan_start: None,
+            mouse_pan_viewport_start: None,
             tip_pressure_threshold: 0.06,
             pdf_cache: std::cell::RefCell::new(crate::pdf_cache::PdfCacheManager::default_120hz()),
             laser_trail: LaserTrail::default(),
@@ -517,23 +652,39 @@ impl CanvasState {
             laser_width: 5.0,
             editor: InlineTextEditor::inactive(),
             self_weak: std::rc::Weak::new(),
+            touch_suppressed_slots: HashSet::new(),
+            failed_image_assets: RefCell::new(HashSet::new()),
+            render_spatial_scratch: RefCell::new(Vec::new()),
+            inline_display_cache: RefCell::new(None),
+            inline_caret_cache: RefCell::new(None),
+            laser_scratch: RefCell::new(Vec::new()),
+            max_item_id_cache: None,
         }
     }
 
     /// Alloca un nuovo ItemId strettamente univoco sincronizzando next_stroke_id, history e document.
+    ///
+    /// La scansione O(N) del documento è cache-ata per `(revisione, numero item)`:
+    /// durante una raffica di allocazioni (es. frammenti gomma) paga una sola volta (AC-27).
     pub fn alloc_item_id(&mut self) -> u64 {
-        let max_doc_id = self
-            .document
-            .pages
-            .iter()
-            .flat_map(|p| p.items.iter())
-            .map(|it| it.id)
-            .max()
-            .unwrap_or(0);
+        let total_items: usize = self.document.pages.iter().map(|p| p.items.len()).sum();
+        let revision = self.history.current_revision;
+        let max_doc_id = match self.max_item_id_cache {
+            Some((cached_rev, cached_count, max_id))
+                if cached_rev == revision && cached_count == total_items =>
+            {
+                max_id
+            }
+            _ => {
+                let max_id = self.document.max_item_id();
+                self.max_item_id_cache = Some((revision, total_items, max_id));
+                max_id
+            }
+        };
         let id = self
             .next_stroke_id
             .max(self.history.next_item_id())
-            .max(max_doc_id + 1);
+            .max(max_doc_id.saturating_add(1));
         self.next_stroke_id = id + 1;
         self.history.set_next_item_id(id + 1);
         id
@@ -589,13 +740,75 @@ impl CanvasState {
     }
 
     /// Snapshot e invio della revisione corrente al worker senza committare l'editor inline.
+    ///
+    /// Coalescing latest-wins (AC-15): al massimo una revisione è in volo nel worker e
+    /// le modifiche successive sono rappresentate dal solo flag `save_dirty`; quando
+    /// il worker conferma il salvataggio viene spedito lo snapshot più recente.
     /// Usato internamente da `commit_inline_editor` per evitare ricorsione.
     fn persist_document_changes(&mut self) {
         let rev = self.history.current_revision;
+        if self.storage_worker.is_none() {
+            self.save_status = SaveStatus::Unsaved;
+            return;
+        }
         self.save_status = SaveStatus::Saving(rev);
+        if self.save_in_flight_revision.is_some() {
+            self.save_dirty = true;
+            return;
+        }
+        self.save_dirty = false;
+        self.save_in_flight_revision = Some(rev);
         if let Some(ref worker) = self.storage_worker {
             worker.save_revision(self.document.clone(), rev);
         }
+    }
+
+    /// Applica sul thread GTK lo stato riportato dal worker, verificando la generazione
+    /// (scarta callback di worker obsoleti dopo cambio documento) e la revisione (AC-16).
+    pub fn apply_worker_status(&mut self, status: SaveStatus, generation: u64) {
+        if generation != self.storage_generation {
+            return;
+        }
+        match status {
+            SaveStatus::Saving(_) => {
+                // Lo stato Saving è già impostato in persist_document_changes.
+            }
+            SaveStatus::Saved(rev) => {
+                if self.save_in_flight_revision != Some(rev) {
+                    return;
+                }
+                self.save_in_flight_revision = None;
+                let current_rev = self.history.current_revision;
+                if self.save_dirty || current_rev > rev {
+                    self.save_dirty = false;
+                    self.save_in_flight_revision = Some(current_rev);
+                    self.save_status = SaveStatus::Saving(current_rev);
+                    if let Some(ref worker) = self.storage_worker {
+                        worker.save_revision(self.document.clone(), current_rev);
+                    }
+                } else {
+                    self.save_dirty = false;
+                    self.history.mark_saved(rev);
+                    self.save_status = SaveStatus::Saved(rev);
+                }
+            }
+            SaveStatus::Error(err) => {
+                self.save_in_flight_revision = None;
+                self.save_dirty = false;
+                self.save_status = SaveStatus::Error(err);
+            }
+            SaveStatus::Unsaved => {
+                self.save_status = SaveStatus::Unsaved;
+            }
+        }
+    }
+
+    /// Sgancia il worker corrente invalidando le callback in volo e azzerando il coalescing.
+    pub fn detach_storage_worker(&mut self) -> Option<StorageWorker> {
+        self.storage_generation = self.storage_generation.wrapping_add(1);
+        self.save_in_flight_revision = None;
+        self.save_dirty = false;
+        self.storage_worker.take()
     }
 
     /// Azzera lo stato interattivo/transitorio quando si sostituisce il documento corrente.
@@ -603,21 +816,110 @@ impl CanvasState {
     fn reset_session_interaction_state(&mut self) {
         self.pending_assets.clear();
         self.save_status = SaveStatus::Saved(0);
+        self.save_in_flight_revision = None;
+        self.save_dirty = false;
         self.viewport = Viewport::default();
         self.active_tool = ActiveTool::Pen;
         self.eraser_pointer = None;
         self.last_eraser_doc_pos = None;
         self.selection.clear();
         self.active_builder = None;
+        self.active_builder_tool = None;
         self.active_device = None;
         self.palm_engine = PalmRejectionEngine::new(TouchMode::GesturesOnly);
+        self.touch_suppressed_slots.clear();
         self.laser_trail = LaserTrail::default();
         self.laser_tick_active = false;
         self.last_sample_time = None;
         self.last_stylus_time = None;
         self.mouse_drag_start = None;
         self.mouse_pan_start = None;
+        self.mouse_pan_viewport_start = None;
         self.editor.reset();
+        self.pdf_cache.borrow_mut().clear_all();
+        self.failed_image_assets.borrow_mut().clear();
+        self.render_spatial_scratch.borrow_mut().clear();
+        *self.inline_display_cache.borrow_mut() = None;
+        *self.inline_caret_cache.borrow_mut() = None;
+        self.laser_scratch.borrow_mut().clear();
+        self.max_item_id_cache = None;
+    }
+
+    /// Gestisce dal Capture controller gli eventi touch applicando il palm rejection (AC-19).
+    ///
+    /// Solo una sequenza iniziata mentre la penna è attiva viene soppressa integralmente.
+    /// Un gesto touch già accettato non viene interrotto se la penna entra in prossimità:
+    /// i suoi eventi Update/End continuano a raggiungere `GestureZoom` evitando gesti bloccati.
+    pub fn handle_capture_touch_event(
+        &mut self,
+        is_down: bool,
+        is_up: bool,
+        slot: u64,
+        now_ns: u64,
+    ) -> bool {
+        if is_down {
+            let suppress = self
+                .palm_engine
+                .should_suppress_raw_touch(true, slot, now_ns);
+            if suppress {
+                self.touch_suppressed_slots.insert(slot);
+            }
+            return suppress;
+        }
+        if is_up {
+            let was_suppressed = self.touch_suppressed_slots.remove(&slot);
+            if was_suppressed {
+                let _ = self
+                    .palm_engine
+                    .should_suppress_raw_touch(false, slot, now_ns);
+            }
+            self.palm_engine.on_touch_release(slot);
+            return was_suppressed;
+        }
+        if self.touch_suppressed_slots.contains(&slot) {
+            let _ = self
+                .palm_engine
+                .should_suppress_raw_touch(false, slot, now_ns);
+            return true;
+        }
+        false
+    }
+
+    /// Applica un aggiornamento cumulativo del GestureDrag per il pan mouse (AC-08).
+    /// Ritorna `true` se un pan era attivo e il viewport è stato aggiornato.
+    pub fn apply_mouse_pan_drag(&mut self, offset_x: f64, offset_y: f64) -> bool {
+        if self.mouse_pan_start.is_none() {
+            return false;
+        }
+        let (base_x, base_y) = self
+            .mouse_pan_viewport_start
+            .unwrap_or((self.viewport.offset_x, self.viewport.offset_y));
+        if !offset_x.is_finite() || !offset_y.is_finite() {
+            return false;
+        }
+        self.viewport.offset_x = base_x + offset_x;
+        self.viewport.offset_y = base_y + offset_y;
+        true
+    }
+
+    /// Decide se il GestureLongPress può aprire il menu contestuale senza confliggere
+    /// con gli strumenti di disegno o un pan in corso (AC-20).
+    pub fn should_trigger_long_press(&self) -> bool {
+        self.active_tool == ActiveTool::Select
+            && !self.palm_engine.is_pen_active()
+            && self.active_builder.is_none()
+            && self.mouse_pan_start.is_none()
+    }
+
+    /// Finalizza lo stroke attivo con lo strumento di partenza memorizzato (AC-14).
+    pub fn finish_active_builder_with_tool(&mut self, fallback_tool: ActiveTool) {
+        if let Some(builder) = self.active_builder.take() {
+            let tool = self.active_builder_tool.take().unwrap_or(fallback_tool);
+            let stroke = builder.finish();
+            NoteCanvas::commit_finished_stroke_with_tool(self, stroke, tool);
+        } else {
+            self.active_builder_tool = None;
+        }
     }
 
     /// Commit atomico dell'editor inline senza dipendere da widget GTK (testabile headless).
@@ -694,8 +996,31 @@ impl CanvasState {
             }
         }
 
-        let next_item_id = self.alloc_item_id();
-        let cmd = self.editor.commit_command(next_item_id);
+        // AC-24: alloca un ItemId solo quando il commit crea davvero un nuovo item.
+        let will_add =
+            self.editor.target_item_id.is_none() && !self.editor.buffer.trim().is_empty();
+        let next_item_id = if will_add { self.alloc_item_id() } else { 0 };
+        let mut cmd = self.editor.commit_command(next_item_id);
+        // AC-09: le nuove caselle Normal nascono sopra l'inchiostro esistente (max_z + 1),
+        // non a z_index fisso 1 che le ordinerebbe sotto tratti/immagini.
+        if let Some(DocCommand::AddText { page_id, item }) = cmd.as_mut() {
+            let is_normal_text =
+                matches!(&item.kind, ItemKind::Text(t) if t.layer == TextLayer::Normal);
+            if is_normal_text {
+                let max_z = self
+                    .document
+                    .pages
+                    .iter()
+                    .find(|p| p.id == *page_id)
+                    .and_then(|p| p.items.iter().map(|it| it.z_index).max())
+                    .unwrap_or(0);
+                let new_z = max_z.saturating_add(1);
+                item.z_index = new_z;
+                if let ItemKind::Text(t) = &mut item.kind {
+                    t.z_index = new_z as i64;
+                }
+            }
+        }
         let committed = cmd.is_some();
         if let Some(cmd) = cmd {
             self.history.execute(cmd, &mut self.document);
@@ -747,6 +1072,31 @@ impl CanvasState {
             // In glib 0.20 l'unica API disponibile è `SourceId::remove` (consuma l'id e
             // va invocata solo su un source ancora registrato).
             source_id.remove();
+        }
+    }
+
+    /// Riavvia da zero il ciclo di blink del caret (riaccendendolo subito) al tasto (AC-23).
+    pub fn restart_caret_blink(&mut self, area: &gtk4::DrawingArea) {
+        self.stop_caret_blink();
+        if self.editor.is_active() {
+            self.start_caret_blink(area);
+        }
+    }
+}
+
+impl CanvasState {
+    /// Se resta una modifica non ancora spedita (coalescing), inviala al worker prima
+    /// dello Shutdown implicito nel Drop di StorageWorker per non perdere l'ultima revisione.
+    pub fn flush_pending_save(&mut self) {
+        if let Some(ref worker) = self.storage_worker {
+            if self.save_dirty
+                || (self.save_in_flight_revision.is_none() && self.history.is_dirty())
+            {
+                let rev = self.history.current_revision;
+                worker.save_revision(self.document.clone(), rev);
+                self.save_in_flight_revision = Some(rev);
+                self.save_dirty = false;
+            }
         }
     }
 }
@@ -945,16 +1295,163 @@ fn copy_referenced_assets(
     Ok(copied_pending)
 }
 
-fn spawn_storage_worker(path: PathBuf) -> Result<StorageWorker, String> {
+/// Garantisce cache geometriche (bbox + Bézier) popolate per i tratti caricati,
+/// evitando il fallback `catmull_rom_to_bezier` a ogni frame (AC-26).
+fn ensure_document_stroke_caches(doc: &mut Document) {
+    for page in &mut doc.pages {
+        for item in &mut page.items {
+            if let ItemKind::Stroke(stroke) = &mut item.kind {
+                stroke.ensure_cache();
+            }
+        }
+    }
+}
+
+/// Mantiene l'invariante di ordinamento `(z_index, item_id)` di `page.items`
+/// per abilitare il lookup binario O(log N) in rendering/gomma (AC-09/AC-26).
+fn sort_document_page_items(doc: &mut Document) {
+    for page in &mut doc.pages {
+        let sorted = page
+            .items
+            .windows(2)
+            .all(|w| (w[0].z_index, w[0].id) <= (w[1].z_index, w[1].id));
+        if !sorted {
+            page.items.sort_by_key(|it| (it.z_index, it.id));
+        }
+    }
+}
+
+fn next_storage_generation(state: &Rc<RefCell<CanvasState>>) -> u64 {
+    let mut st = state.borrow_mut();
+    st.storage_generation = st.storage_generation.wrapping_add(1);
+    st.storage_generation
+}
+
+fn spawn_storage_worker(
+    path: PathBuf,
+    state_weak: std::rc::Weak<RefCell<CanvasState>>,
+    generation: u64,
+) -> Result<StorageWorker, String> {
+    let token = NEXT_WORKER_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    WORKER_STATE_REGISTRY.with(|registry| {
+        let mut map = registry.borrow_mut();
+        map.retain(|_, weak| weak.strong_count() > 0);
+        map.insert(token, state_weak);
+    });
     StorageWorker::spawn(path, move |status| {
         if let uninote_storage::SaveStatus::Error(ref err) = status {
             eprintln!("[UniNote StorageWorker ERROR]: {}", err);
         }
+        // Il callback del worker è Send+Sync: inoltra solo dati Send-safe al thread UI.
         glib::idle_add_once(move || {
-            // Notifica asincrona di cambio stato salvataggio
+            let weak =
+                WORKER_STATE_REGISTRY.with(|registry| registry.borrow().get(&token).cloned());
+            if let Some(weak) = weak {
+                if let Some(state_rc) = weak.upgrade() {
+                    if let Ok(mut st) = state_rc.try_borrow_mut() {
+                        st.apply_worker_status(status, generation);
+                    }
+                }
+            }
         });
     })
     .map_err(|e| format!("Impossibile avviare il worker di storage: {e}"))
+}
+
+fn spawn_storage_worker_for_state(
+    path: PathBuf,
+    state: &Rc<RefCell<CanvasState>>,
+) -> Result<StorageWorker, String> {
+    let generation = next_storage_generation(state);
+    spawn_storage_worker(path, Rc::downgrade(state), generation)
+}
+
+/// Risolve un elemento della pagina a partire dalla foglia spaziale: lookup binario
+/// O(log N) quando `page.items` è ordinato `(z_index, id)`, altrimenti costruisce una
+/// mappa `ItemId -> indice` una sola volta (nessun fallback lineare O(N) per candidato) (AC-26).
+fn resolve_spatial_item<'a>(
+    page: &'a uninote_core::model::Page,
+    spatial: &uninote_core::spatial::SpatialItem,
+    fallback_map: &mut Option<HashMap<ItemId, usize>>,
+) -> Option<&'a Item> {
+    if let Ok(idx) = page
+        .items
+        .binary_search_by_key(&(spatial.z_index, spatial.item_id), |it| {
+            (it.z_index, it.id)
+        })
+    {
+        return page.items.get(idx);
+    }
+    let map = fallback_map.get_or_insert_with(|| {
+        page.items
+            .iter()
+            .enumerate()
+            .map(|(idx, item)| (item.id, idx))
+            .collect()
+    });
+    map.get(&spatial.item_id)
+        .and_then(|&idx| page.items.get(idx))
+}
+
+/// Riempie `out` (buffer riutilizzabile) con i candidati spaziali visibili ordinati
+/// per `(z_index, item_id)`, evitando allocazioni heap per frame (AC-26).
+fn fill_visible_spatial(
+    page: &uninote_core::model::Page,
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+    out: &mut Vec<uninote_core::spatial::SpatialItem>,
+) {
+    out.clear();
+    if !min_x.is_finite()
+        || !min_y.is_finite()
+        || !max_x.is_finite()
+        || !max_y.is_finite()
+        || min_x > max_x
+        || min_y > max_y
+    {
+        return;
+    }
+    let query = uninote_core::spatial::rect_to_aabb(&Rect::new(min_x, min_y, max_x, max_y));
+    out.extend(
+        page.spatial_index
+            .tree()
+            .locate_in_envelope_intersecting(query)
+            .copied(),
+    );
+    out.sort_unstable_by_key(|it| (it.z_index, it.item_id));
+}
+
+/// Restituisce la casella di testo più in alto nel punto indicato secondo l'ordine
+/// pittorico reale: layer Normal sopra Underlay, poi `(z_index, item_id)` crescenti (AC-22).
+fn find_topmost_text_at(
+    document: &Document,
+    page_index: usize,
+    point: (f64, f64),
+    layer_filter: Option<TextLayer>,
+) -> Option<(ItemId, uninote_core::model::TextItem)> {
+    if !point.0.is_finite() || !point.1.is_finite() {
+        return None;
+    }
+    let page = document.pages.get(page_index)?;
+    page.items
+        .iter()
+        .filter_map(|it| match &it.kind {
+            ItemKind::Text(t)
+                if layer_filter.is_none_or(|l| t.layer == l)
+                    && t.bbox.normalized().contains_point(point.0, point.1) =>
+            {
+                let layer_rank = match t.layer {
+                    TextLayer::Underlay => 0u8,
+                    TextLayer::Normal => 1u8,
+                };
+                Some((layer_rank, it.z_index, it.id, t))
+            }
+            _ => None,
+        })
+        .max_by_key(|(layer_rank, z_index, id, _)| (*layer_rank, *z_index, *id))
+        .map(|(_, _, id, text)| (id, text.clone()))
 }
 
 pub type ZoomCallback = Box<dyn Fn(f64)>;
@@ -968,6 +1465,14 @@ pub struct NoteCanvas {
     app_start: Instant,
     zoom_callbacks: Rc<RefCell<Vec<ZoomCallback>>>,
     tool_callbacks: Rc<RefCell<Vec<ToolCallback>>>,
+}
+
+impl Drop for NoteCanvas {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.state.try_borrow_mut() {
+            st.flush_pending_save();
+        }
+    }
 }
 
 impl NoteCanvas {
@@ -1058,6 +1563,12 @@ impl NoteCanvas {
         if st.editor.is_active() {
             st.commit_inline_editor();
         }
+        // AC-14: finalizza lo stroke in corso con lo strumento di partenza, non con
+        // quello nuovo (snap linea/riconoscimento forme non devono essere alterati).
+        if st.active_builder.is_some() {
+            let origin_tool = st.active_tool;
+            st.finish_active_builder_with_tool(origin_tool);
+        }
         st.active_tool = tool;
         if tool != ActiveTool::Select {
             st.selection.clear();
@@ -1095,6 +1606,15 @@ impl NoteCanvas {
         self.state.borrow().active_tool
     }
 
+    /// AC-22: il doppio clic attiva l'editor testo solo con strumenti di selezione/testo,
+    /// mai con gli strumenti di disegno (che creerebbero tratti/dot indesiderati).
+    pub fn double_click_activates_text(tool: ActiveTool) -> bool {
+        matches!(
+            tool,
+            ActiveTool::Select | ActiveTool::Text | ActiveTool::MathUnderlay
+        )
+    }
+
     /// Attiva l'editor testuale inline nel punto documento indicato, per il layer richiesto.
     ///
     /// Se un editor era già attivo, viene prima committato (chiusura atomica). Per
@@ -1129,30 +1649,19 @@ impl NoteCanvas {
             .page_rect(page_index)
             .unwrap_or_else(|| Viewport::page_rect(page_index));
 
-        let existing: Option<(ItemId, uninote_core::model::TextItem)> =
-            if layer == TextLayer::Underlay {
-                page.items.iter().rev().find_map(|it| match &it.kind {
-                    ItemKind::Text(t)
-                        if t.is_underlay()
-                            && t.bbox.normalized().contains_point(doc_pt.0, doc_pt.1) =>
-                    {
-                        Some((it.id, t.clone()))
-                    }
-                    _ => None,
-                })
-            } else {
-                // Hit-test dal fronte (z-index più alto) come per l'underlay: con più caselle
-                // sovrapposte si edita quella visivamente in cima.
-                page.items.iter().rev().find_map(|it| match &it.kind {
-                    ItemKind::Text(t)
-                        if !t.is_underlay()
-                            && t.bbox.normalized().contains_point(doc_pt.0, doc_pt.1) =>
-                    {
-                        Some((it.id, t.clone()))
-                    }
-                    _ => None,
-                })
-            };
+        // AC-21: su Notebook rifiuta attivazioni nel gap inter-pagina o fuori foglio,
+        // dove la casella verrebbe clippata/invisibile ma comunque salvata.
+        if st.document.format == DocumentFormat::Notebook {
+            let inside = doc_pt.0 >= page_rect.x
+                && doc_pt.0 <= page_rect.x + page_rect.width
+                && doc_pt.1 >= page_rect.y
+                && doc_pt.1 <= page_rect.y + page_rect.height;
+            if !inside {
+                return;
+            }
+        }
+
+        let existing = find_topmost_text_at(&st.document, page_index, doc_pt, Some(layer));
 
         let new_editor = match existing {
             Some((item_id, text)) => {
@@ -1217,12 +1726,15 @@ impl NoteCanvas {
     pub fn set_eraser_mode(&self, mode: EraserMode) {
         let mut st = self.state.borrow_mut();
         st.eraser_mode = mode;
-        let tool_name = match mode {
-            EraserMode::WholeStroke => "Gomma (Tratto Intero)",
-            EraserMode::Segment => "Gomma (Per Segmento)",
-        };
-        self.hud
-            .update_metrics(|m| m.current_tool = tool_name.to_string());
+        // AC-29: aggiorna la label HUD solo se lo strumento attivo è davvero la Gomma.
+        if st.active_tool == ActiveTool::Eraser {
+            let tool_name = match mode {
+                EraserMode::WholeStroke => "Gomma (Tratto Intero)",
+                EraserMode::Segment => "Gomma (Per Segmento)",
+            };
+            self.hud
+                .update_metrics(|m| m.current_tool = tool_name.to_string());
+        }
         self.hud.update_view();
         self.area.queue_draw();
     }
@@ -1336,6 +1848,7 @@ impl NoteCanvas {
         let page_id = page.id;
         let cmd = DocCommand::ReorderItemsZIndex { page_id, changes };
         st.history.execute(cmd, &mut st.document);
+        sort_document_page_items(&mut st.document);
         st.persist_changes();
         drop(st_guard);
         self.area.queue_draw();
@@ -1732,6 +2245,10 @@ impl NoteCanvas {
         };
         drop(st_ref);
 
+        // AC-07: passa dallo strumento Selezione tramite set_active_tool così editor inline,
+        // gomma, laser e stato drag/selezione precedente vengono finalizzati/puliti.
+        self.set_active_tool(ActiveTool::Select);
+
         // 5. Modifica atomica dello stato: allocazione nuovo ID, comando DocCommand::AddImage e salvataggio asset
         let mut st_guard = self.state.borrow_mut();
         let st = &mut *st_guard;
@@ -1770,15 +2287,19 @@ impl NoteCanvas {
         // Persistenza dell'asset su SQLite (sincrona immediata se file_path disponibile e/o asincrona via worker)
         if let Some(ref path) = st.file_path {
             if let Ok(store) = DocumentStore::open_or_create(path) {
-                let _ = store.save_asset(&hash, &detected_mime, bytes);
+                if let Err(err) = store.save_asset(&hash, &detected_mime, bytes) {
+                    eprintln!("[UniNote] Errore salvataggio asset immagine su SQLite: {err}");
+                }
             }
         }
         if let Some(ref worker) = st.storage_worker {
             worker.save_asset(hash.clone(), detected_mime.clone(), bytes.to_vec(), None);
         }
+        st.failed_image_assets.borrow_mut().remove(&hash);
         st.persist_changes();
 
         // 6. Auto-attivazione della selezione sul nuovo elemento immagine
+        st.selection.clear();
         st.selection.page_index = Some(target_page_idx);
         st.selection.selected_ids = vec![new_item_id];
         st.selection.bbox = Some(bbox);
@@ -1792,7 +2313,6 @@ impl NoteCanvas {
             .update_metrics(|m| m.current_tool = "Selezione (Lazo / Rettangolo)".into());
         self.hud.update_view();
         self.area.queue_draw();
-        self.notify_tool_changed(ActiveTool::Select);
 
         Ok(new_item_id)
     }
@@ -1833,7 +2353,11 @@ impl NoteCanvas {
 
     /// Collega o aggiorna il worker di storage asincrono.
     pub fn set_storage_worker(&self, worker: StorageWorker) {
-        self.state.borrow_mut().storage_worker = Some(worker);
+        let mut st = self.state.borrow_mut();
+        st.storage_generation = st.storage_generation.wrapping_add(1);
+        st.save_in_flight_revision = None;
+        st.save_dirty = false;
+        st.storage_worker = Some(worker);
     }
 
     /// Incolla gli elementi dagli appunti con posizionamento intelligente e auto-attivazione della selezione.
@@ -1945,8 +2469,11 @@ impl NoteCanvas {
             return false;
         }
 
-        // Aggiorna il contatore di incolla
+        // AC-07: finalizza editor/stato precedente e seleziona lo strumento Selezione
+        // prima di inserire gli elementi incollati.
         drop(st);
+        self.set_active_tool(ActiveTool::Select);
+        // Aggiorna il contatore di incolla
         crate::clipboard::advance_paste_count();
         let mut st_guard = self.state.borrow_mut();
         let st = &mut *st_guard;
@@ -2009,10 +2536,12 @@ impl NoteCanvas {
         st.persist_changes();
 
         // 5. MANDATORY: Auto-attivazione della selezione sui tratti appena incollati!
+        st.selection.clear();
         st.selection.page_index = Some(target_page_idx);
         st.selection.selected_ids = new_ids;
         st.selection.bbox = union_bbox;
         st.selection.is_dragging = false;
+        st.selection.drag_kind = SelectionDragKind::None;
         st.selection.drag_offset = (0.0, 0.0);
         st.active_tool = ActiveTool::Select;
 
@@ -2021,7 +2550,6 @@ impl NoteCanvas {
             .update_metrics(|m| m.current_tool = "Selezione (Lazo / Rettangolo)".into());
         self.hud.update_view();
         self.area.queue_draw();
-        self.notify_tool_changed(ActiveTool::Select);
         true
     }
 
@@ -2260,7 +2788,8 @@ impl NoteCanvas {
     }
 
     pub fn set_current_page_background(&self, bg: PageBackground) {
-        let mut st = self.state.borrow_mut();
+        self.commit_and_close_inline_editor();
+        let st = self.state.borrow_mut();
         let cur_idx = if st.document.format == DocumentFormat::Whiteboard {
             0
         } else {
@@ -2277,11 +2806,27 @@ impl NoteCanvas {
             }
             found
         };
-        if let Some(page) = st.document.pages.get_mut(cur_idx) {
-            page.background = bg;
-            st.persist_changes();
-        }
+        let Some(page) = st.document.pages.get(cur_idx) else {
+            return;
+        };
+        let page_id = page.id;
+        let old_bg = page.background.clone();
         drop(st);
+        if old_bg == bg {
+            self.area.queue_draw();
+            return;
+        }
+        let mut st_guard = self.state.borrow_mut();
+        let st = &mut *st_guard;
+        // AC-10: mutazione reversibile in cronologia (Undo/Redo e revisione coerenti).
+        let cmd = DocCommand::ChangeBackground {
+            page_id,
+            old_bg,
+            new_bg: bg,
+        };
+        st.history.execute(cmd, &mut st.document);
+        st.persist_changes();
+        drop(st_guard);
         self.area.queue_draw();
     }
 
@@ -2317,7 +2862,7 @@ impl NoteCanvas {
             let mut st = self.state.borrow_mut();
             // `persist_changes` committa l'eventuale editor inline e invia una sola revisione.
             st.persist_changes();
-            let worker = st.storage_worker.take();
+            let worker = st.detach_storage_worker();
             (
                 worker,
                 st.file_path.clone(),
@@ -2404,7 +2949,7 @@ impl NoteCanvas {
                 .save_document(&document)
                 .map_err(|e| format!("Impossibile salvare il nuovo documento: {e}"))?;
         }
-        let worker = match spawn_storage_worker(path.clone()) {
+        let worker = match spawn_storage_worker_for_state(path.clone(), &self.state) {
             Ok(worker) => worker,
             Err(err) => {
                 let _ = std::fs::remove_file(&path);
@@ -2438,6 +2983,8 @@ impl NoteCanvas {
     /// Crea un nuovo documento con titolo, formato e sfondo specificati.
     pub fn create_document(&self, title: &str, format: DocumentFormat, bg: PageBackground) {
         self.commit_and_close_inline_editor();
+        let old_worker = self.state.borrow_mut().detach_storage_worker();
+        drop(old_worker);
         let mut st = self.state.borrow_mut();
         st.document = match format {
             DocumentFormat::Notebook => {
@@ -2450,7 +2997,6 @@ impl NoteCanvas {
             DocumentFormat::Whiteboard => Document::new_whiteboard_with_title(title, bg),
         };
         st.history = CommandHistory::default();
-        st.storage_worker = None;
         st.file_path = None;
         st.reset_session_interaction_state();
         st.next_stroke_id = 1;
@@ -2472,12 +3018,12 @@ impl NoteCanvas {
         self.commit_and_close_inline_editor();
         let (old_path, old_worker) = {
             let mut st = self.state.borrow_mut();
-            (st.file_path.clone(), st.storage_worker.take())
+            (st.file_path.clone(), st.detach_storage_worker())
         };
         drop(old_worker);
         let restore_old_worker = || {
             if let Some(old_path) = old_path.clone() {
-                if let Ok(worker) = spawn_storage_worker(old_path) {
+                if let Ok(worker) = spawn_storage_worker_for_state(old_path, &self.state) {
                     self.state.borrow_mut().storage_worker = Some(worker);
                 }
             }
@@ -2504,7 +3050,10 @@ impl NoteCanvas {
                 ));
             }
             let store = DocumentStore::open_or_create(&path).map_err(|e| e.to_string())?;
-            let doc = store.load_document().map_err(|e| e.to_string())?;
+            let mut doc = store.load_document().map_err(|e| e.to_string())?;
+            ensure_document_stroke_caches(&mut doc);
+            sort_document_page_items(&mut doc);
+            doc.rebuild_spatial_indices();
             let max_id = doc.max_item_id();
             Ok((doc, max_id))
         })();
@@ -2515,7 +3064,7 @@ impl NoteCanvas {
                 return Err(err);
             }
         };
-        let new_worker = match spawn_storage_worker(path.clone()) {
+        let new_worker = match spawn_storage_worker_for_state(path.clone(), &self.state) {
             Ok(worker) => worker,
             Err(err) => {
                 restore_old_worker();
@@ -2551,7 +3100,7 @@ impl NoteCanvas {
         let old_path = st.file_path.clone();
         // Ferma e attende il worker precedente prima di aprire/scrivere lo store: evita
         // contesa SQLite WAL tra vecchio worker e scrittura sincrona del nuovo file.
-        let old_worker = st.storage_worker.take();
+        let old_worker = st.detach_storage_worker();
         drop(old_worker);
 
         let result = (|| -> Result<(), String> {
@@ -2581,7 +3130,10 @@ impl NoteCanvas {
             drop(source_store);
 
             // Avvia il nuovo worker solo dopo che lo store è stato scritto con successo.
-            let worker = spawn_storage_worker(path.clone())?;
+            st.storage_generation = st.storage_generation.wrapping_add(1);
+            let generation = st.storage_generation;
+            let worker =
+                spawn_storage_worker(path.clone(), Rc::downgrade(&self.state), generation)?;
 
             // Rigenera o aggiorna la miniatura copertina in cache
             let meta = recent_meta_for_document(
@@ -2598,6 +3150,7 @@ impl NoteCanvas {
                 st.pending_assets.remove(&hash);
             }
             st.storage_worker = Some(worker);
+            st.failed_image_assets.borrow_mut().clear();
             st.mark_saved();
             Ok(())
         })();
@@ -2605,7 +3158,10 @@ impl NoteCanvas {
         if result.is_err() {
             // Il documento precedente resta aperto: ripristina il suo worker di autosave.
             if let Some(op) = old_path {
-                if let Ok(worker) = spawn_storage_worker(op) {
+                st.storage_generation = st.storage_generation.wrapping_add(1);
+                let generation = st.storage_generation;
+                if let Ok(worker) = spawn_storage_worker(op, Rc::downgrade(&self.state), generation)
+                {
                     st.storage_worker = Some(worker);
                 }
             }
@@ -2620,7 +3176,7 @@ impl NoteCanvas {
         self.commit_and_close_inline_editor();
         // Ferma il worker per validare/copiare gli asset e salvare lo stato coerente nello store,
         // poi lo riavvia sul file corrente (anche in caso di errore).
-        let previous_worker = self.state.borrow_mut().storage_worker.take();
+        let previous_worker = self.state.borrow_mut().detach_storage_worker();
         drop(previous_worker);
 
         let result = (|| -> Result<(), String> {
@@ -2648,9 +3204,11 @@ impl NoteCanvas {
 
         let current_path = self.state.borrow().file_path.clone();
         if let Some(path) = current_path {
-            match spawn_storage_worker(path) {
+            match spawn_storage_worker_for_state(path, &self.state) {
                 Ok(worker) => {
-                    self.state.borrow_mut().storage_worker = Some(worker);
+                    let mut st = self.state.borrow_mut();
+                    st.storage_worker = Some(worker);
+                    st.failed_image_assets.borrow_mut().clear();
                 }
                 Err(err) if result.is_ok() => {
                     return Err(format!(
@@ -2716,7 +3274,11 @@ impl NoteCanvas {
     /// Carica un nuovo documento sostituendo lo stato corrente e aggiornando l'HUD e la vista.
     pub fn load_document(&self, doc: uninote_core::Document) {
         self.commit_and_close_inline_editor();
+        let old_worker = self.state.borrow_mut().detach_storage_worker();
+        drop(old_worker);
         let mut doc = doc;
+        ensure_document_stroke_caches(&mut doc);
+        sort_document_page_items(&mut doc);
         doc.rebuild_spatial_indices();
         let max_id = doc.max_item_id();
         let mut st = self.state.borrow_mut();
@@ -2724,7 +3286,6 @@ impl NoteCanvas {
         st.history = CommandHistory::with_next_id(100, max_id + 1);
         st.next_stroke_id = max_id + 1;
         st.reset_session_interaction_state();
-        st.storage_worker = None;
         st.file_path = None;
         drop(st);
 
@@ -2799,9 +3360,35 @@ impl NoteCanvas {
         &self,
         pdf_path: &std::path::Path,
     ) -> Result<usize, Box<dyn std::error::Error>> {
-        let mut st = self.state.borrow_mut();
-        let count = crate::pdf_export::append_pdf_pages(&mut st.document, pdf_path)?;
-        drop(st);
+        self.commit_and_close_inline_editor();
+        let mut st_guard = self.state.borrow_mut();
+        let st = &mut *st_guard;
+        // AC-11: la lavagna infinita ignora le pagine PDF; rifiuta esplicitamente.
+        if st.document.format == DocumentFormat::Whiteboard {
+            return Err("Impossibile accodare pagine PDF a una lavagna infinita".into());
+        }
+        let old_len = st.document.pages.len();
+        let count = match crate::pdf_export::append_pdf_pages(&mut st.document, pdf_path) {
+            Ok(count) => count,
+            Err(err) => {
+                // Rollback difensivo in caso di errore a metà import.
+                st.document.pages.truncate(old_len);
+                return Err(err);
+            }
+        };
+        if count == 0 || st.document.pages.len() <= old_len {
+            drop(st_guard);
+            return Ok(0);
+        }
+        let new_pages: Vec<uninote_core::Page> = st.document.pages.drain(old_len..).collect();
+        let commands: Vec<DocCommand> = new_pages
+            .into_iter()
+            .map(|page| DocCommand::AddPage { page })
+            .collect();
+        st.history
+            .execute(DocCommand::Batch { commands }, &mut st.document);
+        st.persist_changes();
+        drop(st_guard);
         let total = self.total_pages();
         self.hud.update_metrics(|m| {
             m.page_count = total;
@@ -2809,6 +3396,79 @@ impl NoteCanvas {
         self.hud.update_view();
         self.area.queue_draw();
         Ok(count)
+    }
+
+    /// Renderizza la rasterizzazione di una pagina PDF (o un segnaposto se il file/backend
+    /// non è disponibile), aggiornando la scala raster ad alto zoom (AC-28/PDF-02).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_pdf_page_background(
+        cr: &gtk4::cairo::Context,
+        st: &CanvasState,
+        sx: f64,
+        sy: f64,
+        sw: f64,
+        sh: f64,
+        source_path: &str,
+        page_index: usize,
+        original_width: f64,
+        original_height: f64,
+        zoom: f64,
+    ) {
+        let path = std::path::Path::new(source_path);
+        let surface_result = {
+            let mut pdf_cache = st.pdf_cache.borrow_mut();
+            if zoom > 2.0 {
+                // Sharpness at Rest: ad alto zoom rigenera il raster alla scala corrente
+                // (clampata a 10x) e riusa la cache se già >=.
+                pdf_cache.update_raster_scale(path, page_index, zoom.min(10.0))
+            } else {
+                pdf_cache.get_or_render_raster(path, page_index)
+            }
+        };
+        let rendered = if let Ok(surface) = surface_result {
+            let _ = cr.save();
+            cr.translate(sx, sy);
+            let surf_w = surface.width() as f64;
+            let surf_h = surface.height() as f64;
+            if surf_w > 0.0 && surf_h > 0.0 {
+                cr.scale(sw / surf_w, sh / surf_h);
+                let _ = cr.set_source_surface(&surface, 0.0, 0.0);
+                let pattern = cr.source();
+                pattern.set_filter(gtk4::cairo::Filter::Bilinear);
+                let _ = cr.paint();
+            }
+            let _ = cr.restore();
+            true
+        } else {
+            false
+        };
+
+        if !rendered {
+            // Segnaposto elegante DMS per PDF non ancora caricato o file assente
+            cr.set_source_rgba(0.50, 0.54, 0.62, 0.20);
+            cr.set_line_width(1.0);
+            cr.rectangle(sx + 12.0, sy + 12.0, sw - 24.0, sh - 24.0);
+            let _ = cr.stroke();
+
+            cr.set_source_rgba(0.50, 0.54, 0.62, 0.75);
+            cr.set_font_size(12.0);
+            let label = format!(
+                "PDF Slide {} ({:.0} × {:.0} pt)",
+                page_index + 1,
+                original_width,
+                original_height
+            );
+            cr.move_to(sx + 24.0, sy + 40.0);
+            let _ = cr.show_text(&label);
+
+            if !path.exists() {
+                cr.set_source_rgba(0.95, 0.35, 0.35, 0.85);
+                cr.set_font_size(11.0);
+                cr.move_to(sx + 24.0, sy + 62.0);
+                let warn = format!("File non trovato: {}", source_path);
+                let _ = cr.show_text(&warn);
+            }
+        }
     }
 
     fn setup_drawing(&self) {
@@ -2906,65 +3566,19 @@ impl NoteCanvas {
                                 original_width,
                                 original_height,
                             } => {
-                                let path = std::path::Path::new(source_path);
-                                let surface_result = {
-                                    let mut pdf_cache = st.pdf_cache.borrow_mut();
-                                    if vp.zoom > 2.0 {
-                                        // Sharpness at Rest: ad alto zoom rigenera il raster alla
-                                        // scala corrente (clampata a 10x) e riusa la cache se già >=.
-                                        pdf_cache.update_raster_scale(
-                                            path,
-                                            *page_index,
-                                            vp.zoom.min(10.0),
-                                        )
-                                    } else {
-                                        pdf_cache.get_or_render_raster(path, *page_index)
-                                    }
-                                };
-                                let rendered = if let Ok(surface) = surface_result {
-                                    let _ = cr.save();
-                                    cr.translate(sx, sy);
-                                    let surf_w = surface.width() as f64;
-                                    let surf_h = surface.height() as f64;
-                                    if surf_w > 0.0 && surf_h > 0.0 {
-                                        cr.scale(sw / surf_w, sh / surf_h);
-                                        let _ = cr.set_source_surface(&surface, 0.0, 0.0);
-                                        let pattern = cr.source();
-                                        pattern.set_filter(gtk4::cairo::Filter::Bilinear);
-                                        let _ = cr.paint();
-                                    }
-                                    let _ = cr.restore();
-                                    true
-                                } else {
-                                    false
-                                };
-
-                                if !rendered {
-                                    // Segnaposto elegante DMS per PDF non ancora caricato o file assente
-                                    cr.set_source_rgba(0.50, 0.54, 0.62, 0.20);
-                                    cr.set_line_width(1.0);
-                                    cr.rectangle(sx + 12.0, sy + 12.0, sw - 24.0, sh - 24.0);
-                                    let _ = cr.stroke();
-
-                                    cr.set_source_rgba(0.50, 0.54, 0.62, 0.75);
-                                    cr.set_font_size(12.0);
-                                    let label = format!(
-                                        "PDF Slide {} ({:.0} × {:.0} pt)",
-                                        page_index + 1,
-                                        original_width,
-                                        original_height
-                                    );
-                                    cr.move_to(sx + 24.0, sy + 40.0);
-                                    let _ = cr.show_text(&label);
-
-                                    if !path.exists() {
-                                        cr.set_source_rgba(0.95, 0.35, 0.35, 0.85);
-                                        cr.set_font_size(11.0);
-                                        cr.move_to(sx + 24.0, sy + 62.0);
-                                        let warn = format!("File non trovato: {}", source_path);
-                                        let _ = cr.show_text(&warn);
-                                    }
-                                }
+                                Self::draw_pdf_page_background(
+                                    cr,
+                                    &st,
+                                    sx,
+                                    sy,
+                                    sw,
+                                    sh,
+                                    source_path,
+                                    *page_index,
+                                    *original_width,
+                                    *original_height,
+                                    vp.zoom,
+                                );
                             }
                         }
 
@@ -2985,27 +3599,22 @@ impl NoteCanvas {
 
                         if !page.spatial_index.is_empty() {
                             if vis_min_x <= vis_max_x && vis_min_y <= vis_max_y {
-                                let visible_items = page
-                                    .spatial_index
-                                    .locate_in_envelope(vis_min_x, vis_min_y, vis_max_x, vis_max_y);
-                                visible_strokes += visible_items.len();
+                                let mut scratch = st.render_spatial_scratch.borrow_mut();
+                                fill_visible_spatial(
+                                    page,
+                                    vis_min_x,
+                                    vis_min_y,
+                                    vis_max_x,
+                                    vis_max_y,
+                                    &mut scratch,
+                                );
+                                visible_strokes += scratch.len();
+                                let mut fallback_map: Option<HashMap<ItemId, usize>> = None;
                                 // Passata 1: Formule LaTeX di Fondo (sotto a tutto)
-                                for spatial_item in &visible_items {
-                                    let item_opt = page
-                                        .items
-                                        .binary_search_by_key(
-                                            &(spatial_item.z_index, spatial_item.item_id),
-                                            |it| (it.z_index, it.id),
-                                        )
-                                        .ok()
-                                        .map(|idx| &page.items[idx])
-                                        .or_else(|| {
-                                            page.items
-                                                .iter()
-                                                .find(|it| it.id == spatial_item.item_id)
-                                        });
-
-                                    if let Some(item) = item_opt {
+                                for spatial_item in scratch.iter() {
+                                    if let Some(item) =
+                                        resolve_spatial_item(page, spatial_item, &mut fallback_map)
+                                    {
                                         if Self::item_is_underlay(item)
                                             && !Self::is_editor_target(&st, item)
                                         {
@@ -3032,22 +3641,10 @@ impl NoteCanvas {
                                 );
 
                                 // Passata 2: Tratti, immagini e caselle di testo al livello ordinario
-                                for spatial_item in &visible_items {
-                                    let item_opt = page
-                                        .items
-                                        .binary_search_by_key(
-                                            &(spatial_item.z_index, spatial_item.item_id),
-                                            |it| (it.z_index, it.id),
-                                        )
-                                        .ok()
-                                        .map(|idx| &page.items[idx])
-                                        .or_else(|| {
-                                            page.items
-                                                .iter()
-                                                .find(|it| it.id == spatial_item.item_id)
-                                        });
-
-                                    if let Some(item) = item_opt {
+                                for spatial_item in scratch.iter() {
+                                    if let Some(item) =
+                                        resolve_spatial_item(page, spatial_item, &mut fallback_map)
+                                    {
                                         if !Self::item_is_underlay(item)
                                             && !Self::is_editor_target(&st, item)
                                         {
@@ -3076,7 +3673,7 @@ impl NoteCanvas {
                                     && st.selection.page_index == Some(page_pos)
                                 {
                                     for &sel_id in &st.selection.selected_ids {
-                                        if !visible_items.iter().any(|si| si.item_id == sel_id) {
+                                        if !scratch.iter().any(|si| si.item_id == sel_id) {
                                             if let Some(item) =
                                                 page.items.iter().find(|it| it.id == sel_id)
                                             {
@@ -3174,6 +3771,40 @@ impl NoteCanvas {
                         is_dark,
                     );
 
+                    // AC-28: anche la lavagna deve mostrare lo sfondo PdfPage se presente.
+                    if let PageBackground::PdfPage {
+                        source_path,
+                        page_index,
+                        original_width,
+                        original_height,
+                    } = bg
+                    {
+                        let page_w = if original_width.is_finite() && *original_width > 0.0 {
+                            *original_width
+                        } else {
+                            595.28
+                        };
+                        let page_h = if original_height.is_finite() && *original_height > 0.0 {
+                            *original_height
+                        } else {
+                            841.89
+                        };
+                        let (pdf_sx, pdf_sy) = vp.document_to_screen((0.0, 0.0));
+                        Self::draw_pdf_page_background(
+                            cr,
+                            &st,
+                            pdf_sx,
+                            pdf_sy,
+                            page_w * vp.zoom,
+                            page_h * vp.zoom,
+                            source_path,
+                            *page_index,
+                            *original_width,
+                            *original_height,
+                            vp.zoom,
+                        );
+                    }
+
                     // Rendering vettoriale dei tratti con Culling Spaziale R-Tree
                     let _ = cr.save();
                     cr.translate(vp.offset_x, vp.offset_y);
@@ -3186,25 +3817,22 @@ impl NoteCanvas {
 
                     for page in &st.document.pages {
                         if !page.spatial_index.is_empty() {
-                            let visible_items = page
-                                .spatial_index
-                                .locate_in_envelope(doc_left, doc_top, doc_right, doc_bottom);
-                            visible_strokes += visible_items.len();
+                            let mut scratch = st.render_spatial_scratch.borrow_mut();
+                            fill_visible_spatial(
+                                page,
+                                doc_left,
+                                doc_top,
+                                doc_right,
+                                doc_bottom,
+                                &mut scratch,
+                            );
+                            visible_strokes += scratch.len();
+                            let mut fallback_map: Option<HashMap<ItemId, usize>> = None;
                             // Passata 1: Formule LaTeX di Fondo (sotto a tutto)
-                            for spatial_item in &visible_items {
-                                let item_opt = page
-                                    .items
-                                    .binary_search_by_key(
-                                        &(spatial_item.z_index, spatial_item.item_id),
-                                        |it| (it.z_index, it.id),
-                                    )
-                                    .ok()
-                                    .map(|idx| &page.items[idx])
-                                    .or_else(|| {
-                                        page.items.iter().find(|it| it.id == spatial_item.item_id)
-                                    });
-
-                                if let Some(item) = item_opt {
+                            for spatial_item in scratch.iter() {
+                                if let Some(item) =
+                                    resolve_spatial_item(page, spatial_item, &mut fallback_map)
+                                {
                                     if Self::item_is_underlay(item)
                                         && !Self::is_editor_target(&st, item)
                                     {
@@ -3230,20 +3858,10 @@ impl NoteCanvas {
                             );
 
                             // Passata 2: Tratti, immagini e caselle di testo al livello ordinario
-                            for spatial_item in &visible_items {
-                                let item_opt = page
-                                    .items
-                                    .binary_search_by_key(
-                                        &(spatial_item.z_index, spatial_item.item_id),
-                                        |it| (it.z_index, it.id),
-                                    )
-                                    .ok()
-                                    .map(|idx| &page.items[idx])
-                                    .or_else(|| {
-                                        page.items.iter().find(|it| it.id == spatial_item.item_id)
-                                    });
-
-                                if let Some(item) = item_opt {
+                            for spatial_item in scratch.iter() {
+                                if let Some(item) =
+                                    resolve_spatial_item(page, spatial_item, &mut fallback_map)
+                                {
                                     if !Self::item_is_underlay(item)
                                         && !Self::is_editor_target(&st, item)
                                     {
@@ -3270,7 +3888,7 @@ impl NoteCanvas {
 
                             if st.selection.is_dragging {
                                 for &sel_id in &st.selection.selected_ids {
-                                    if !visible_items.iter().any(|si| si.item_id == sel_id) {
+                                    if !scratch.iter().any(|si| si.item_id == sel_id) {
                                         if let Some(item) =
                                             page.items.iter().find(|it| it.id == sel_id)
                                         {
@@ -3363,7 +3981,15 @@ impl NoteCanvas {
                 let _ = cr.save();
                 cr.translate(vp.offset_x, vp.offset_y);
                 cr.scale(vp.zoom, vp.zoom);
-                Self::draw_laser_trail(cr, &st.laser_trail, now_ns, vp.zoom, st.laser_width);
+                let mut laser_scratch = st.laser_scratch.borrow_mut();
+                Self::draw_laser_trail_with_scratch(
+                    cr,
+                    &st.laser_trail,
+                    now_ns,
+                    vp.zoom,
+                    st.laser_width,
+                    &mut laser_scratch,
+                );
                 let _ = cr.restore();
             }
 
@@ -3417,7 +4043,34 @@ impl NoteCanvas {
         {
             return;
         }
+        // AC-26: riusa l'item live finché i campi dell'editor non cambiano, evitando
+        // Uuid/Pango/reflow a ogni frame durante blink e pan/zoom.
+        {
+            let cache = st.inline_display_cache.borrow();
+            if let Some(entry) = cache.as_ref() {
+                if entry.matches(&st.editor) {
+                    crate::markdown_renderer::draw_text_item(cr, &entry.item, is_dark);
+                    return;
+                }
+            }
+        }
         let display_item = st.editor.build_display_item();
+        {
+            let mut cache = st.inline_display_cache.borrow_mut();
+            *cache = Some(InlineDisplayCacheEntry {
+                page_id: st.editor.page_id,
+                target_item_id: st.editor.target_item_id,
+                buffer: st.editor.buffer.clone(),
+                anchor_x: st.editor.anchor_doc_x,
+                anchor_y: st.editor.anchor_doc_y,
+                width: st.editor.width,
+                font_size: st.editor.font_size,
+                color: st.editor.text_color,
+                layer: st.editor.layer,
+                original_z_index: st.editor.original_z_index,
+                item: display_item.clone(),
+            });
+        }
         crate::markdown_renderer::draw_text_item(cr, &display_item, is_dark);
     }
 
@@ -3435,7 +4088,30 @@ impl NoteCanvas {
             return;
         }
 
-        let caret = st.editor.caret_rect();
+        // AC-26: cache del rettangolo caret per evitare un layout Pango a ogni frame.
+        let cached_caret = {
+            let cache = st.inline_caret_cache.borrow();
+            cache
+                .as_ref()
+                .filter(|entry| entry.matches(&st.editor))
+                .map(|entry| entry.caret)
+        };
+        let caret = match cached_caret {
+            Some(caret) => caret,
+            None => {
+                let caret = st.editor.caret_rect();
+                *st.inline_caret_cache.borrow_mut() = Some(InlineCaretCacheEntry {
+                    buffer: st.editor.buffer.clone(),
+                    cursor_byte_idx: st.editor.cursor_byte_idx,
+                    anchor_x: st.editor.anchor_doc_x,
+                    anchor_y: st.editor.anchor_doc_y,
+                    width: st.editor.width,
+                    font_size: st.editor.font_size,
+                    caret,
+                });
+                caret
+            }
+        };
         if !caret.min_x.is_finite()
             || !caret.min_y.is_finite()
             || !caret.max_y.is_finite()
@@ -3574,14 +4250,34 @@ impl NoteCanvas {
         let mut cache = cache_rc.borrow_mut();
         let surface_opt = if let Some(surf) = cache.get(&image.asset_hash) {
             Some(surf)
-        } else if let Some(ref path) = st.file_path {
-            if let Ok(store) = uninote_storage::DocumentStore::open_or_create(path) {
-                cache.get_or_load_from_store(&image.asset_hash, &store)
+        } else {
+            // AC-25: cache negativa per hash: un asset mancante non deve riaprire
+            // SQLite/ricaricare a ogni frame; viene ritentato solo dopo un nuovo
+            // inserimento/riapertura documento o pulizia della cache negativa.
+            if st.failed_image_assets.borrow().contains(&image.asset_hash) {
+                return;
+            }
+            if cache.is_negative_cached(&image.asset_hash) {
+                st.failed_image_assets
+                    .borrow_mut()
+                    .insert(image.asset_hash.clone());
+                return;
+            }
+            let loaded = if let Some(ref path) = st.file_path {
+                if let Ok(store) = uninote_storage::DocumentStore::open_or_create(path) {
+                    cache.get_or_load_from_store(&image.asset_hash, &store)
+                } else {
+                    None
+                }
             } else {
                 None
+            };
+            if loaded.is_none() {
+                st.failed_image_assets
+                    .borrow_mut()
+                    .insert(image.asset_hash.clone());
             }
-        } else {
-            None
+            loaded
         };
 
         let Some(surface) = surface_opt else {
@@ -3825,8 +4521,8 @@ impl NoteCanvas {
             }
 
             if handled && st.editor.is_active() {
-                // Ogni tasto riaccende il caret e riavvia il ciclo di blink.
-                st.editor.caret_visible = true;
+                // AC-23: ogni tasto riaccende il caret e RIAVVIA davvero il timer di blink.
+                st.restart_caret_blink(&area_clone);
             }
             drop(st);
 
@@ -3881,12 +4577,7 @@ impl NoteCanvas {
                 let now_ns = app_start.elapsed().as_nanos() as u64;
 
                 let mut st = state_clone.borrow_mut();
-                let suppress = st
-                    .palm_engine
-                    .should_suppress_raw_touch(is_down, slot, now_ns);
-                if is_up {
-                    st.palm_engine.on_touch_release(slot);
-                }
+                let suppress = st.handle_capture_touch_event(is_down, is_up, slot, now_ns);
                 let suppressed_count = st.palm_engine.suppressed_touch_events;
                 let palm_state = st.palm_engine.current_state();
                 drop(st);
@@ -4039,6 +4730,7 @@ impl NoteCanvas {
                 let mut builder =
                     StrokeBuilder::with_config(id, style, st.pipeline_mode, st.stroke_config);
                 builder.process_sample(sample);
+                st.active_builder_tool = Some(st.active_tool);
                 st.active_builder = Some(builder);
 
                 let palm_state = st.palm_engine.current_state();
@@ -4191,6 +4883,7 @@ impl NoteCanvas {
                             st.stroke_config,
                         );
                         builder.process_sample(sample.clone());
+                        st.active_builder_tool = Some(st.active_tool);
                         st.active_builder = Some(builder);
                         st.active_device = Some(DeviceKind::Stylus);
                         st.last_sample_time = Some(now);
@@ -4447,32 +5140,15 @@ impl NoteCanvas {
                     false
                 };
 
-                // 2. Clic destro sopra un'immagine (se non era già selezionata)
+                // 2. Clic destro sopra un'immagine (topmost per z/layer, S13)
                 let mut hit_image = false;
                 if !hit_selection {
-                    let page_idx = match st.document.format {
-                        DocumentFormat::Whiteboard => 0,
-                        DocumentFormat::Notebook => st
-                            .document
-                            .find_page_index_at_y(doc_y)
-                            .unwrap_or(0)
-                            .min(st.document.pages.len().saturating_sub(1)),
-                    };
-                    let mut found_image = None;
-                    if let Some(page) = st.document.pages.get(page_idx) {
-                        for it in page.items.iter().rev() {
-                            if let ItemKind::Image(ref img) = it.kind {
-                                if img.bbox.contains_point(doc_x, doc_y) {
-                                    found_image = Some((it.id, it.bounding_box()));
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    if let Some((it_id, it_bbox)) = found_image {
+                    if let Some((page_idx, it_id, it_bbox)) =
+                        Self::topmost_image_at(&st, (doc_x, doc_y))
+                    {
                         st.selection.page_index = Some(page_idx);
                         st.selection.selected_ids = vec![it_id];
-                        st.selection.bbox = it_bbox;
+                        st.selection.bbox = Some(it_bbox);
                         st.active_tool = ActiveTool::Select;
                         hit_image = true;
                     }
@@ -4480,6 +5156,7 @@ impl NoteCanvas {
 
                 if hit_selection || hit_image {
                     st.mouse_pan_start = None;
+                    st.mouse_pan_viewport_start = None;
                     drop(st);
                     area.queue_draw();
                     if hit_image {
@@ -4490,17 +5167,27 @@ impl NoteCanvas {
                 }
 
                 st.mouse_pan_start = Some((start_x, start_y));
+                st.mouse_pan_viewport_start = Some((st.viewport.offset_x, st.viewport.offset_y));
                 return;
             }
 
             if current_btn == gdk::BUTTON_MIDDLE {
                 st.mouse_pan_start = Some((start_x, start_y));
+                st.mouse_pan_viewport_start = Some((st.viewport.offset_x, st.viewport.offset_y));
                 return;
             }
 
             if current_btn == gdk::BUTTON_PRIMARY {
                 st.active_device = Some(DeviceKind::Mouse);
                 st.mouse_drag_start = Some((start_x, start_y));
+                // AC-20: il drag di disegno primario rivendica la sequenza così il
+                // GestureLongPress non può coesistere con un tratto mouse in corso.
+                if !matches!(
+                    st.active_tool,
+                    ActiveTool::Select | ActiveTool::Text | ActiveTool::MathUnderlay
+                ) {
+                    gesture.set_state(gtk4::EventSequenceState::Claimed);
+                }
                 let (doc_x, doc_y) = st.viewport.screen_to_document((start_x, start_y));
                 let now_ns = app_start.elapsed().as_nanos() as u64;
 
@@ -4573,6 +5260,7 @@ impl NoteCanvas {
                     let mut builder =
                         StrokeBuilder::with_config(id, style, st.pipeline_mode, st.stroke_config);
                     builder.process_sample(sample);
+                    st.active_builder_tool = Some(st.active_tool);
                     st.active_builder = Some(builder);
 
                     drop(st);
@@ -4607,10 +5295,7 @@ impl NoteCanvas {
             let st = &mut *st_guard;
 
             if current_btn == gdk::BUTTON_SECONDARY || current_btn == gdk::BUTTON_MIDDLE {
-                if let Some((sx, sy)) = st.mouse_pan_start {
-                    st.viewport.offset_x += offset_x;
-                    st.viewport.offset_y += offset_y;
-                    st.mouse_pan_start = Some((sx + offset_x, sy + offset_y));
+                if st.apply_mouse_pan_drag(offset_x, offset_y) {
                     drop(st_guard);
                     area.queue_draw();
                 }
@@ -4730,6 +5415,7 @@ impl NoteCanvas {
 
             let mut st = state.borrow_mut();
             st.mouse_pan_start = None;
+            st.mouse_pan_viewport_start = None;
 
             if st.active_device != Some(DeviceKind::Mouse) {
                 st.mouse_drag_start = None;
@@ -4805,8 +5491,14 @@ impl NoteCanvas {
                 return;
             }
 
-            let (doc_x, doc_y, hit_layer) = {
+            let hit = {
                 let st = state_click.borrow();
+                // AC-22: il doppio clic non deve attivare l'editor con strumenti di disegno
+                // (Penna/Evidenziatore/Linea/Forme/Gomma/Laser) né riaprire un editor già attivo.
+                if st.editor.is_active() || !NoteCanvas::double_click_activates_text(st.active_tool)
+                {
+                    return;
+                }
                 let (doc_x, doc_y) = st.viewport.screen_to_document((x, y));
                 let page_idx = match st.document.format {
                     DocumentFormat::Whiteboard => 0,
@@ -4816,18 +5508,11 @@ impl NoteCanvas {
                         .unwrap_or(0)
                         .min(st.document.pages.len().saturating_sub(1)),
                 };
-                let hit_layer = st.document.pages.get(page_idx).and_then(|page| {
-                    page.items.iter().rev().find_map(|it| match &it.kind {
-                        ItemKind::Text(t) if t.bbox.normalized().contains_point(doc_x, doc_y) => {
-                            Some(t.layer)
-                        }
-                        _ => None,
-                    })
-                });
-                (doc_x, doc_y, hit_layer)
+                find_topmost_text_at(&st.document, page_idx, (doc_x, doc_y), None)
+                    .map(|(_, text)| (doc_x, doc_y, text.layer))
             };
 
-            if let Some(layer) = hit_layer {
+            if let Some((doc_x, doc_y, layer)) = hit {
                 canvas_click.activate_inline_editor((doc_x, doc_y), layer);
             }
         });
@@ -4843,6 +5528,14 @@ impl NoteCanvas {
 
         long_press.connect_pressed(move |_gesture, x, y| {
             let mut st = state.borrow_mut();
+            // AC-20: filtra long-press a strumento Selezione, fuori da penna/drag/pan attivi.
+            if !st.should_trigger_long_press() {
+                return;
+            }
+            if st.active_builder.is_some() {
+                let origin_tool = st.active_tool;
+                st.finish_active_builder_with_tool(origin_tool);
+            }
             let (doc_x, doc_y) = st.viewport.screen_to_document((x, y));
 
             let hit_selection = if st.selection.has_selection() {
@@ -4860,29 +5553,12 @@ impl NoteCanvas {
 
             let mut hit_image = false;
             if !hit_selection {
-                let page_idx = match st.document.format {
-                    DocumentFormat::Whiteboard => 0,
-                    DocumentFormat::Notebook => st
-                        .document
-                        .find_page_index_at_y(doc_y)
-                        .unwrap_or(0)
-                        .min(st.document.pages.len().saturating_sub(1)),
-                };
-                let mut found_image = None;
-                if let Some(page) = st.document.pages.get(page_idx) {
-                    for it in page.items.iter().rev() {
-                        if let ItemKind::Image(ref img) = it.kind {
-                            if img.bbox.contains_point(doc_x, doc_y) {
-                                found_image = Some((it.id, it.bounding_box()));
-                                break;
-                            }
-                        }
-                    }
-                }
-                if let Some((it_id, it_bbox)) = found_image {
+                if let Some((page_idx, it_id, it_bbox)) =
+                    Self::topmost_image_at(&st, (doc_x, doc_y))
+                {
                     st.selection.page_index = Some(page_idx);
                     st.selection.selected_ids = vec![it_id];
-                    st.selection.bbox = it_bbox;
+                    st.selection.bbox = Some(it_bbox);
                     st.active_tool = ActiveTool::Select;
                     hit_image = true;
                 }
@@ -5120,7 +5796,15 @@ impl NoteCanvas {
                 .unwrap_or(0)
                 .min(st.document.pages.len().saturating_sub(1))
         };
-        if let Some(page) = st.document.pages.get_mut(page_idx) {
+        let eraser_mode = st.eraser_mode;
+
+        let page_id;
+        let mut erased: Vec<Item> = Vec::new();
+        let mut to_slice: Vec<(Item, Vec<Stroke>)> = Vec::new();
+        {
+            let Some(page) = st.document.pages.get_mut(page_idx) else {
+                return;
+            };
             // Auto-reidratazione difensiva se l'indice spaziale è vuoto ma ci sono elementi
             if page.spatial_index.is_empty() && !page.items.is_empty() {
                 page.rebuild_spatial_index();
@@ -5140,149 +5824,151 @@ impl NoteCanvas {
                 return;
             }
 
-            // 2. Controllo geometrico puntuale dettagliato ESCLUSIVAMENTE sui candidati (K << N)
-            let page_id = page.id;
+            // 2. Controllo geometrico puntuale dettagliato ESCLUSIVAMENTE sui candidati (K << N):
+            // niente scansione lineare di page.items né HashSet per chiamata (AC-27).
+            page_id = page.id;
+            let mut fallback_map: Option<HashMap<ItemId, usize>> = None;
 
-            match st.eraser_mode {
+            match eraser_mode {
                 EraserMode::WholeStroke => {
-                    let mut erased = Vec::new();
-
-                    if candidates.len() == 1 {
-                        let target_id = candidates[0].item_id;
-                        if let Some(item) = page.items.iter().find(|it| it.id == target_id) {
+                    for spatial_item in &candidates {
+                        if let Some(item) =
+                            resolve_spatial_item(page, spatial_item, &mut fallback_map)
+                        {
                             if let ItemKind::Stroke(ref s) = item.kind {
                                 if s.intersects_point(doc_pt, radius) {
                                     erased.push(item.clone());
                                 }
                             }
                         }
-                    } else {
-                        let candidate_ids: std::collections::HashSet<u64> =
-                            candidates.iter().map(|c| c.item_id).collect();
-                        for item in &page.items {
-                            if candidate_ids.contains(&item.id) {
-                                if let ItemKind::Stroke(ref s) = item.kind {
-                                    if s.intersects_point(doc_pt, radius) {
-                                        erased.push(item.clone());
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // 3. Esecuzione comando atomico EraseItems (aggiorna history, document e spatial_index)
-                    if !erased.is_empty() {
-                        st.history.execute(
-                            DocCommand::EraseItems {
-                                page_id,
-                                erased_items: erased,
-                            },
-                            &mut st.document,
-                        );
-                        if !st.history.is_batch_active() {
-                            st.persist_changes();
-                        }
                     }
                 }
                 EraserMode::Segment => {
-                    let candidate_ids: std::collections::HashSet<u64> =
-                        candidates.iter().map(|c| c.item_id).collect();
-                    let mut to_slice = Vec::new();
+                    for spatial_item in &candidates {
+                        let Some(item) =
+                            resolve_spatial_item(page, spatial_item, &mut fallback_map)
+                        else {
+                            continue;
+                        };
+                        let ItemKind::Stroke(ref s) = item.kind else {
+                            continue;
+                        };
+                        let stroke_half_w =
+                            (s.points.iter().map(|p| p.width).fold(0.0_f64, f64::max) / 2.0)
+                                .max(s.style.base_width / 2.0);
+                        let eff_cut_radius = radius + stroke_half_w;
 
-                    for item in &page.items {
-                        if candidate_ids.contains(&item.id) {
-                            if let ItemKind::Stroke(ref s) = item.kind {
-                                let stroke_half_w =
-                                    (s.points.iter().map(|p| p.width).fold(0.0_f64, f64::max)
-                                        / 2.0)
-                                        .max(s.style.base_width / 2.0);
-                                let eff_cut_radius = radius + stroke_half_w;
+                        // Verifica se il cerchio della gomma interseca la linea mediana (anche curvata)
+                        // o include un estremo del tratto, prevenendo tagli accidentali da halo grazing.
+                        let r_sq = radius * radius;
+                        let any_pt_inside = s.points.iter().any(|p| {
+                            let dx = p.x - doc_pt.0;
+                            let dy = p.y - doc_pt.1;
+                            dx * dx + dy * dy <= r_sq
+                        });
 
-                                // Verifica se il cerchio della gomma interseca la linea mediana (anche curvata)
-                                // o include un estremo del tratto, prevenendo tagli accidentali da halo grazing.
-                                let r_sq = radius * radius;
-                                let any_pt_inside = s.points.iter().any(|p| {
-                                    let dx = p.x - doc_pt.0;
-                                    let dy = p.y - doc_pt.1;
-                                    dx * dx + dy * dy <= r_sq
+                        let hits_centerline = if any_pt_inside {
+                            true
+                        } else {
+                            let segs = s.bezier_segments();
+                            if !segs.is_empty() {
+                                segs.iter().any(|seg| {
+                                    !uninote_stroke::slice::find_bezier_circle_intersections(
+                                        seg, doc_pt, radius,
+                                    )
+                                    .is_empty()
+                                })
+                            } else {
+                                s.intersects_centerline(doc_pt, radius)
+                            }
+                        };
+
+                        if hits_centerline {
+                            let fragments = s.slice_with_circle(doc_pt, eff_cut_radius);
+                            let is_unchanged = fragments.len() == 1
+                                && fragments[0].id == s.id
+                                && fragments[0].points.len() == s.points.len()
+                                && fragments[0].points.iter().zip(&s.points).all(|(p1, p2)| {
+                                    (p1.x - p2.x).abs() < 1e-4 && (p1.y - p2.y).abs() < 1e-4
                                 });
-
-                                let hits_centerline = if any_pt_inside {
-                                    true
-                                } else {
-                                    let segs = s.bezier_segments();
-                                    if !segs.is_empty() {
-                                        segs.iter().any(|seg| {
-                                            !uninote_stroke::slice::find_bezier_circle_intersections(
-                                                seg, doc_pt, radius,
-                                            )
-                                            .is_empty()
-                                        })
-                                    } else {
-                                        s.intersects_centerline(doc_pt, radius)
-                                    }
-                                };
-
-                                if hits_centerline {
-                                    let fragments = s.slice_with_circle(doc_pt, eff_cut_radius);
-                                    let is_unchanged = fragments.len() == 1
-                                        && fragments[0].id == s.id
-                                        && fragments[0].points.len() == s.points.len()
-                                        && fragments[0].points.iter().zip(&s.points).all(
-                                            |(p1, p2)| {
-                                                (p1.x - p2.x).abs() < 1e-4
-                                                    && (p1.y - p2.y).abs() < 1e-4
-                                            },
-                                        );
-                                    if !is_unchanged {
-                                        to_slice.push((item.clone(), fragments));
-                                    }
-                                }
+                            if !is_unchanged {
+                                to_slice.push((item.clone(), fragments));
                             }
                         }
                     }
+                }
+            }
+        }
 
-                    if !to_slice.is_empty() {
-                        for (orig_item, fragments) in to_slice {
-                            let mut new_items = Vec::with_capacity(fragments.len());
-                            for mut frag in fragments {
-                                let new_id = st.alloc_item_id();
-                                frag.id = new_id;
-                                new_items.push(Item {
-                                    id: new_id,
-                                    z_index: orig_item.z_index,
-                                    kind: ItemKind::Stroke(frag),
-                                });
-                            }
-                            st.history.execute(
-                                DocCommand::SliceStroke {
-                                    page_id,
-                                    original_stroke: orig_item,
-                                    new_strokes: new_items,
-                                },
-                                &mut st.document,
-                            );
+        match eraser_mode {
+            EraserMode::WholeStroke => {
+                // 3. Esecuzione comando atomico EraseItems (aggiorna history, document e spatial_index)
+                if !erased.is_empty() {
+                    st.history.execute(
+                        DocCommand::EraseItems {
+                            page_id,
+                            erased_items: erased,
+                        },
+                        &mut st.document,
+                    );
+                    if !st.history.is_batch_active() {
+                        st.persist_changes();
+                    }
+                }
+            }
+            EraserMode::Segment => {
+                if !to_slice.is_empty() {
+                    // Alloca tutti gli ItemId dei frammenti PRIMA di eseguire i comandi:
+                    // la cache per revisione di alloc_item_id evita scansioni O(N) ripetute.
+                    let mut commands = Vec::with_capacity(to_slice.len());
+                    for (orig_item, fragments) in to_slice {
+                        let mut new_items = Vec::with_capacity(fragments.len());
+                        for mut frag in fragments {
+                            let new_id = st.alloc_item_id();
+                            frag.id = new_id;
+                            new_items.push(Item {
+                                id: new_id,
+                                z_index: orig_item.z_index,
+                                kind: ItemKind::Stroke(frag),
+                            });
                         }
-                        if !st.history.is_batch_active() {
-                            st.persist_changes();
-                        }
+                        commands.push(DocCommand::SliceStroke {
+                            page_id,
+                            original_stroke: orig_item,
+                            new_strokes: new_items,
+                        });
+                    }
+                    for cmd in commands {
+                        st.history.execute(cmd, &mut st.document);
+                    }
+                    if !st.history.is_batch_active() {
+                        st.persist_changes();
                     }
                 }
             }
         }
     }
-
     /// Salva un tratto appena completato nella pagina corrispondente del documento.
-    fn commit_finished_stroke(st: &mut CanvasState, mut stroke: Stroke) {
+    fn commit_finished_stroke(st: &mut CanvasState, stroke: Stroke) {
+        let tool = st.active_builder_tool.take().unwrap_or(st.active_tool);
+        Self::commit_finished_stroke_with_tool(st, stroke, tool);
+    }
+
+    /// Variante con strumento di partenza esplicito (AC-14) e z-index massimo + 1 (AC-09).
+    fn commit_finished_stroke_with_tool(
+        st: &mut CanvasState,
+        mut stroke: Stroke,
+        tool: ActiveTool,
+    ) {
         if stroke.points.is_empty() || st.document.pages.is_empty() {
             return;
         }
 
-        if st.active_tool == ActiveTool::Line {
+        if tool == ActiveTool::Line {
             if let Some(snapped) = uninote_stroke::shape::snap_line_orthogonal(&stroke) {
                 stroke = snapped;
             }
-        } else if st.active_tool == ActiveTool::Shapes {
+        } else if tool == ActiveTool::Shapes {
             if let Some(recognized) = uninote_stroke::shape::recognize_shape(&stroke) {
                 stroke = recognized;
             }
@@ -5295,15 +5981,37 @@ impl NoteCanvas {
             st.document.find_page_index_at_y(first_pt.y).unwrap_or(0)
         };
         let page_id = st.document.pages[page_idx].id;
-
-        st.history.execute(
-            DocCommand::AddStroke {
-                page_id,
-                stroke,
-                item_id: None,
-            },
-            &mut st.document,
-        );
+        let max_z = st.document.pages[page_idx]
+            .items
+            .iter()
+            .map(|it| it.z_index)
+            .max()
+            .unwrap_or(0);
+        let desired_z = max_z.saturating_add(1);
+        // AddStroke di core assegna items.len()+1: dopo cancellazioni può collidere o
+        // finire sotto item con z maggiore. Allochiamo l'id e correggiamo lo z in un
+        // unico Batch atomico quando necessario (AC-09).
+        let old_z = st.document.pages[page_idx].items.len() as u64 + 1;
+        let new_id = st.alloc_item_id();
+        let add_cmd = DocCommand::AddStroke {
+            page_id,
+            stroke,
+            item_id: Some(new_id),
+        };
+        let cmd = if old_z != desired_z {
+            DocCommand::Batch {
+                commands: vec![
+                    add_cmd,
+                    DocCommand::ReorderItemsZIndex {
+                        page_id,
+                        changes: vec![(new_id, old_z, desired_z)],
+                    },
+                ],
+            }
+        } else {
+            add_cmd
+        };
+        st.history.execute(cmd, &mut st.document);
         st.persist_changes();
     }
 
@@ -5616,11 +6324,88 @@ impl NoteCanvas {
         st.persist_changes();
     }
 
+    /// Verifica se la selezione corrente contiene esattamente una casella di testo.
+    fn selection_is_single_text(st: &CanvasState) -> bool {
+        let (Some(page_index), [item_id]) = (
+            st.selection.page_index,
+            st.selection.selected_ids.as_slice(),
+        ) else {
+            return false;
+        };
+        st.document
+            .pages
+            .get(page_index)
+            .and_then(|page| page.items.iter().find(|it| it.id == *item_id))
+            .is_some_and(|it| matches!(it.kind, ItemKind::Text(_)))
+    }
+
+    /// Trova l'immagine topmost sotto il punto rispettando ordine z/layer e indice
+    /// spaziale (AC-22/S13). Restituisce `None` se sopra l'immagine c'è un altro item.
+    fn topmost_image_at(st: &CanvasState, doc_pt: (f64, f64)) -> Option<(usize, ItemId, Rect)> {
+        if st.document.pages.is_empty() || !doc_pt.0.is_finite() || !doc_pt.1.is_finite() {
+            return None;
+        }
+        let page_idx = if st.document.format == DocumentFormat::Whiteboard {
+            0
+        } else {
+            st.document
+                .find_page_index_at_y(doc_pt.1)
+                .unwrap_or(0)
+                .min(st.document.pages.len().saturating_sub(1))
+        };
+        let item = uninote_scene::pick_topmost_at(&st.document, page_idx, doc_pt)?;
+        match &item.kind {
+            ItemKind::Image(img) if img.bbox.normalized().contains_point(doc_pt.0, doc_pt.1) => {
+                Some((page_idx, item.id, img.bbox.normalized()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Filtra dalla selezione gli item non selezionabili (segnatamente il testo Underlay,
+    /// isolato nel layer di fondo) e ricalcola il bbox unione (AC-17).
+    fn filter_selectable_selection(
+        page: &uninote_core::model::Page,
+        selected_ids: Vec<ItemId>,
+    ) -> (Vec<ItemId>, Option<Rect>) {
+        if selected_ids.is_empty() {
+            return (Vec::new(), None);
+        }
+        let id_set: HashSet<ItemId> = selected_ids.into_iter().collect();
+        let mut filtered_ids = Vec::new();
+        let mut bbox: Option<Rect> = None;
+        for item in &page.items {
+            if !id_set.contains(&item.id) {
+                continue;
+            }
+            if let ItemKind::Text(text) = &item.kind {
+                if text.is_underlay() {
+                    continue;
+                }
+            }
+            filtered_ids.push(item.id);
+            if let Some(item_bbox) = item.bounding_box() {
+                bbox = Some(match bbox {
+                    Some(existing) => existing.union(&item_bbox),
+                    None => item_bbox,
+                });
+            }
+        }
+        (filtered_ids, bbox)
+    }
+
     /// Gestisce l'inizio del contatto (Down) per lo strumento di selezione.
     pub fn handle_selection_down(st: &mut CanvasState, doc_pt: (f64, f64), is_shift: bool) {
         let hit_res = st.selection.hit_test(doc_pt, &st.viewport);
         match hit_res {
             SelectionHitTestResult::Handle(handle_id) => {
+                // AC-18: per una singola casella di testo le maniglie mediane verticali
+                // non sono trascinabili (l'altezza deriva dal reflow): ignorale.
+                if Self::selection_is_single_text(st)
+                    && matches!(handle_id, HandleId::TopMiddle | HandleId::BottomMiddle)
+                {
+                    return;
+                }
                 if let Some(ref bbox) = st.selection.bbox {
                     let (ox, oy) = handle_id.anchor_point(bbox);
                     st.selection.is_dragging = true;
@@ -5638,42 +6423,9 @@ impl NoteCanvas {
                 st.selection.drag_offset = (0.0, 0.0);
             }
             SelectionHitTestResult::None => {
-                // Se il tocco/click avviene direttamente su un'immagine, selezionala al volo e prepara il trascinamento
-                let mut clicked_image: Option<(usize, ItemId, Rect)> = None;
-                if !st.document.pages.is_empty() {
-                    let est_idx = if st.document.format == DocumentFormat::Whiteboard {
-                        0
-                    } else {
-                        st.document
-                            .find_page_index_at_y(doc_pt.1)
-                            .unwrap_or(0)
-                            .min(st.document.pages.len().saturating_sub(1))
-                    };
-
-                    let mut candidate_pages = vec![est_idx];
-                    for idx in 0..st.document.pages.len() {
-                        if idx != est_idx {
-                            candidate_pages.push(idx);
-                        }
-                    }
-
-                    for page_idx in candidate_pages {
-                        if let Some(page) = st.document.pages.get(page_idx) {
-                            for item in page.items.iter().rev() {
-                                if let ItemKind::Image(ref img) = item.kind {
-                                    if img.bbox.normalized().contains_point(doc_pt.0, doc_pt.1) {
-                                        clicked_image =
-                                            Some((page_idx, item.id, img.bbox.normalized()));
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        if clicked_image.is_some() {
-                            break;
-                        }
-                    }
-                }
+                // S13: seleziona l'immagine topmost per `(layer, z_index, id)` tramite
+                // indice spaziale, non l'ultima inserita in scansione lineare.
+                let clicked_image = Self::topmost_image_at(st, doc_pt);
 
                 if let Some((page_idx, img_id, img_bbox)) = clicked_image {
                     st.selection.clear();
@@ -5716,18 +6468,23 @@ impl NoteCanvas {
                 SelectionDragKind::ScaleHandle(handle) => {
                     // Ridimensionamento con reflow dinamico per una singola casella di testo:
                     // niente deformazione di matrice, altezza ricalcolata da Pango.
-                    if !Self::update_text_resize_preview(st, handle, doc_pt) {
-                        if let Some(ref bbox) = st.selection.bbox {
-                            st.selection.lock_aspect_ratio = !is_shift;
-                            let (anchor, factors) = SelectionState::compute_scale_factors(
-                                handle,
-                                bbox,
-                                doc_pt,
-                                st.selection.lock_aspect_ratio,
-                            );
-                            st.selection.scale_anchor = anchor;
-                            st.selection.scale_factors = factors;
-                        }
+                    if Self::update_text_resize_preview(st, handle, doc_pt) {
+                        // anteprima reflow aggiornata
+                    } else if Self::selection_is_single_text(st)
+                        && matches!(handle, HandleId::TopMiddle | HandleId::BottomMiddle)
+                    {
+                        // AC-18: maniglia verticale su testo singolo ignorata (niente scala matrice).
+                        st.selection.scale_factors = (1.0, 1.0);
+                    } else if let Some(ref bbox) = st.selection.bbox {
+                        st.selection.lock_aspect_ratio = !is_shift;
+                        let (anchor, factors) = SelectionState::compute_scale_factors(
+                            handle,
+                            bbox,
+                            doc_pt,
+                            st.selection.lock_aspect_ratio,
+                        );
+                        st.selection.scale_anchor = anchor;
+                        st.selection.scale_factors = factors;
                     }
                 }
                 SelectionDragKind::None => {}
@@ -5868,8 +6625,8 @@ impl NoteCanvas {
                 };
                 let page = &st.document.pages[page_idx];
 
-                let (selected_ids, bbox) =
-                    crate::selection::AppSelectionEngine::select_lasso(page, &poly);
+                let (raw_ids, _) = crate::selection::AppSelectionEngine::select_lasso(page, &poly);
+                let (selected_ids, bbox) = Self::filter_selectable_selection(page, raw_ids);
                 if !selected_ids.is_empty() {
                     st.selection.page_index = Some(page_idx);
                     st.selection.selected_ids = selected_ids;
@@ -5906,8 +6663,8 @@ impl NoteCanvas {
                 };
                 let page = &st.document.pages[page_idx];
 
-                let (selected_ids, bbox) =
-                    crate::selection::AppSelectionEngine::select_rect(page, &rect);
+                let (raw_ids, _) = crate::selection::AppSelectionEngine::select_rect(page, &rect);
+                let (selected_ids, bbox) = Self::filter_selectable_selection(page, raw_ids);
                 if !selected_ids.is_empty() {
                     st.selection.page_index = Some(page_idx);
                     st.selection.selected_ids = selected_ids;
@@ -6231,13 +6988,41 @@ impl NoteCanvas {
         zoom: f64,
         base_laser_width: f64,
     ) {
+        let mut scratch = Vec::new();
+        Self::draw_laser_trail_with_scratch(
+            cr,
+            trail,
+            now_ns,
+            zoom,
+            base_laser_width,
+            &mut scratch,
+        );
+    }
+
+    /// Variante che riusa il buffer scratch fornito dal chiamante (zero allocazioni per frame).
+    pub fn draw_laser_trail_with_scratch(
+        cr: &gtk4::cairo::Context,
+        trail: &LaserTrail,
+        now_ns: u64,
+        zoom: f64,
+        base_laser_width: f64,
+        segs: &mut Vec<LaserBezierSeg>,
+    ) {
         if trail.points.is_empty() {
             return;
         }
 
         const LIFESPAN_NS: u64 = 1_200_000_000;
-        let points = &trail.points;
+        // Salta in O(log P) i punti già scaduti: la scia è ordinata per timestamp crescente.
+        let start_idx = match now_ns.checked_sub(LIFESPAN_NS) {
+            Some(cutoff) => trail.points.partition_point(|p| p.timestamp_ns <= cutoff),
+            None => 0,
+        };
+        let points = &trail.points[start_idx..];
         let n = points.len();
+        if n == 0 {
+            return;
+        }
 
         let core_width = (base_laser_width / zoom).clamp(1.2, 32.0);
 
@@ -6268,15 +7053,10 @@ impl NoteCanvas {
         }
 
         // Calcola in anticipo i punti di controllo di Bézier cubica centripeta per tutti i segmenti (continuità C^1 fluida)
-        struct BezierSeg {
-            p0: (f64, f64),
-            cp1: (f64, f64),
-            cp2: (f64, f64),
-            p1: (f64, f64),
-            alpha: f64,
+        segs.clear();
+        if segs.capacity() < n - 1 {
+            segs.reserve(n - 1 - segs.capacity());
         }
-
-        let mut segs = Vec::with_capacity(n - 1);
         for i in 0..(n - 1) {
             let p_i = (points[i].x, points[i].y);
             let p_ip1 = (points[i + 1].x, points[i + 1].y);
@@ -6312,7 +7092,7 @@ impl NoteCanvas {
                 p_ip1.1 - (p_next.1 - p_i.1) / 6.0,
             );
 
-            segs.push(BezierSeg {
+            segs.push(LaserBezierSeg {
                 p0: p_i,
                 cp1,
                 cp2,
@@ -6336,7 +7116,7 @@ impl NoteCanvas {
 
         for &(width, r, g, b, alpha_mult) in &layers {
             cr.set_line_width(width);
-            for seg in &segs {
+            for seg in segs.iter() {
                 if seg.alpha <= 0.01 {
                     continue;
                 }

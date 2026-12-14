@@ -3,9 +3,10 @@
 //! Fornisce strutture leggere ad alte prestazioni per accelerare culling del viewport (120 FPS),
 //! cancellazione con gomma (O(log N + K)) e pre-filtraggio per strumenti di selezione.
 
-use crate::model::Item;
+use crate::model::{Item, ItemId};
 use rstar::{RTree, RTreeObject, AABB};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use uninote_stroke::Rect;
 
 /// Converte un `Rect` di `uninote_stroke` in un `AABB<[f64; 2]>` di `rstar`.
@@ -82,18 +83,14 @@ impl RTreeObject for SpatialItem {
 #[derive(Debug, Clone)]
 pub struct PageSpatialIndex {
     tree: RTree<SpatialItem>,
+    /// Lookup esatto `ItemId -> SpatialItem` per rimozione O(1) e confronto O(N)
+    /// senza scansioni lineari né allocazioni/ordinamenti.
+    by_id: HashMap<ItemId, SpatialItem>,
 }
 
 impl PartialEq for PageSpatialIndex {
     fn eq(&self, other: &Self) -> bool {
-        if self.len() != other.len() {
-            return false;
-        }
-        let mut self_items: Vec<SpatialItem> = self.tree.iter().copied().collect();
-        let mut other_items: Vec<SpatialItem> = other.tree.iter().copied().collect();
-        self_items.sort_unstable_by_key(|it| (it.item_id, it.z_index));
-        other_items.sort_unstable_by_key(|it| (it.item_id, it.z_index));
-        self_items == other_items
+        self.tree.size() == other.tree.size() && self.by_id == other.by_id
     }
 }
 
@@ -106,62 +103,63 @@ impl Default for PageSpatialIndex {
 impl PageSpatialIndex {
     /// Crea un indice spaziale vuoto.
     pub fn empty() -> Self {
-        Self { tree: RTree::new() }
+        Self {
+            tree: RTree::new(),
+            by_id: HashMap::new(),
+        }
     }
 
     /// Costruisce l'indice bilanciato ottimale tramite algoritmo OMT (Overlap-Minimizing Top-Down)
     /// su tutti gli elementi della pagina aventi un bounding box calcolabile.
     pub fn bulk_load(items: &[Item]) -> Self {
         let mut entries = Vec::with_capacity(items.len());
+        let mut by_id = HashMap::with_capacity(items.len());
         for item in items {
             if let Some(bbox) = item.bounding_box() {
-                entries.push(SpatialItem::from_rect(item.id, item.z_index, &bbox));
+                let entry = SpatialItem::from_rect(item.id, item.z_index, &bbox);
+                entries.push(entry);
+                by_id.insert(item.id, entry);
             }
         }
         Self {
             tree: RTree::bulk_load(entries),
+            by_id,
         }
     }
 
     /// Inserisce un elemento nell'indice spaziale in tempo O(log N).
+    /// Se lo stesso `ItemId` è già indicizzato, la vecchia entry viene sostituita.
     pub fn insert(&mut self, item: &Item) {
         if let Some(bbox) = item.bounding_box() {
+            if let Some(existing) = self.by_id.remove(&item.id) {
+                self.tree.remove(&existing);
+            }
             let entry = SpatialItem::from_rect(item.id, item.z_index, &bbox);
             self.tree.insert(entry);
+            self.by_id.insert(item.id, entry);
         }
     }
 
-    /// Rimuove un elemento dall'indice spaziale identificato da `item_id` e dal suo `bbox`.
-    /// Restituisce `true` se l'elemento è stato rimosso, `false` altrimenti.
-    pub fn remove(&mut self, item_id: u64, bbox: &Rect) -> bool {
-        let query_env = rect_to_aabb(bbox);
-        let target = self
-            .tree
-            .locate_in_envelope_intersecting(query_env)
-            .find(|it| it.item_id == item_id)
-            .copied()
-            .or_else(|| self.tree.iter().find(|it| it.item_id == item_id).copied());
+    /// Rimuove un elemento dall'indice spaziale identificato da `item_id`.
+    /// Il parametro `bbox` è mantenuto per compatibilità API, ma la rimozione è
+    /// basata sulla mappa esatta per `ItemId` (O(log N), indipendente da bbox stantii).
+    pub fn remove(&mut self, item_id: u64, _bbox: &Rect) -> bool {
+        self.remove_by_id(item_id)
+    }
 
-        if let Some(target_item) = target {
+    /// Rimuove un elemento dall'indice in base al solo `ItemId`.
+    pub fn remove_by_id(&mut self, item_id: u64) -> bool {
+        if let Some(target_item) = self.by_id.remove(&item_id) {
             self.tree.remove(&target_item).is_some()
         } else {
             false
         }
     }
 
-    /// Rimuove un `Item` dall'indice spaziale estraendo automaticamente il suo bounding box.
-    /// Include fallback lineare se il bounding box è nullo o degenere.
+    /// Rimuove un `Item` dall'indice spaziale. Funziona anche se il bounding box
+    /// corrente è `None` o diverso da quello indicizzato.
     pub fn remove_item(&mut self, item: &Item) -> bool {
-        if let Some(bbox) = item.bounding_box() {
-            self.remove(item.id, &bbox)
-        } else {
-            let target = self.tree.iter().find(|it| it.item_id == item.id).copied();
-            if let Some(target_item) = target {
-                self.tree.remove(&target_item).is_some()
-            } else {
-                false
-            }
-        }
+        self.remove_by_id(item.id)
     }
 
     /// Query spaziale su un inviluppo rettangolare (min_x, min_y, max_x, max_y).
@@ -232,5 +230,6 @@ impl PageSpatialIndex {
     /// Svuota completamente l'indice spaziale.
     pub fn clear(&mut self) {
         self.tree = RTree::new();
+        self.by_id.clear();
     }
 }

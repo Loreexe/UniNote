@@ -41,14 +41,24 @@ Section "UniNote" SecUniNote
   ; Rigenera loaders.cache con i percorsi assoluti dell'installazione,
   ; così PNG/SVG (formule LaTeX) funzionano anche dopo la copia.
   SetOutPath "$INSTDIR"
-  nsExec::ExecToStack 'cmd /c "set GDK_PIXBUF_MODULEDIR=$INSTDIR\lib\gdk-pixbuf-2.0\2.10.0\loaders&& $INSTDIR\gdk-pixbuf-query-loaders.exe"'
+  nsExec::ExecToStack 'cmd /c "set $\"GDK_PIXBUF_MODULEDIR=$INSTDIR\lib\gdk-pixbuf-2.0\2.10.0\loaders$\" && $\"$INSTDIR\gdk-pixbuf-query-loaders.exe$\""'
   Pop $0
   Pop $1
-  ${If} $0 == "0"
-    FileOpen $2 "$INSTDIR\lib\gdk-pixbuf-2.0\2.10.0\loaders.cache" w
-    FileWrite $2 "$1"
-    FileClose $2
+  ${If} $0 != "0"
+    MessageBox MB_ICONSTOP|MB_OK "Generazione di loaders.cache fallita (codice $0).$\r$\nVerificare l'installazione di UniNote in $INSTDIR."
+    Abort
   ${EndIf}
+  ${If} $1 == ""
+    MessageBox MB_ICONSTOP|MB_OK "gdk-pixbuf-query-loaders non ha restituito alcun contenuto."
+    Abort
+  ${EndIf}
+  FileOpen $2 "$INSTDIR\lib\gdk-pixbuf-2.0\2.10.0\loaders.cache" w
+  ${If} $2 == ""
+    MessageBox MB_ICONSTOP|MB_OK "Impossibile scrivere loaders.cache in $INSTDIR."
+    Abort
+  ${EndIf}
+  FileWrite $2 "$1"
+  FileClose $2
 
   ; Collegamenti
   CreateShortcut "$DESKTOP\UniNote.lnk" "$INSTDIR\${APP_EXE}"

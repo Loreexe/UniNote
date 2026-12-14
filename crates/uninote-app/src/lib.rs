@@ -22,8 +22,9 @@ pub use canvas::{ActiveTool, NoteCanvas};
 pub use clipboard::{
     clear_clipboard, deserialize_clipboard, get_app_clipboard, get_clipboard_data,
     init_system_clipboard_sync, read_clipboard_image_async, serialize_clipboard,
-    set_clipboard_data, ClipboardData, ClipboardImage, APP_CLIPBOARD, IMAGE_MIME_TYPES,
-    MIME_TEXT_PLAIN, MIME_UNINOTE_SELECTION,
+    set_clipboard_data, validate_clipboard_data, ClipboardData, ClipboardImage, APP_CLIPBOARD,
+    IMAGE_MIME_TYPES, MAX_CLIPBOARD_IMAGE_BYTES, MAX_CLIPBOARD_IMAGE_PIXELS, MAX_CLIPBOARD_ITEMS,
+    MAX_CLIPBOARD_JSON_BYTES, MAX_PASTE_COUNT, MIME_TEXT_PLAIN, MIME_UNINOTE_SELECTION,
 };
 
 pub use dashboard::{
@@ -49,15 +50,20 @@ pub use settings::{
 pub use window::UniNoteWindow;
 
 /// Inizializza il provider CSS globale per tutte le finestre dell'applicazione.
+///
+/// Idempotente: il foglio di stile viene registrato una sola volta per display/processo.
 pub fn init_application_style() {
-    let css_provider = gtk4::CssProvider::new();
-    css_provider.load_from_data(include_str!("style.css"));
+    static STYLE_INSTALLED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     if let Some(display) = gtk4::gdk::Display::default() {
-        gtk4::style_context_add_provider_for_display(
-            &display,
-            &css_provider,
-            gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
-        );
+        STYLE_INSTALLED.get_or_init(|| {
+            let css_provider = gtk4::CssProvider::new();
+            css_provider.load_from_data(include_str!("style.css"));
+            gtk4::style_context_add_provider_for_display(
+                &display,
+                &css_provider,
+                gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            );
+        });
     }
 }
 

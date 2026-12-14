@@ -7,23 +7,75 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Tag di rilascio (es. v0.4.7)'
+        description: 'Tag di rilascio esistente (es. v0.7.4)'
         required: true
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
 
 jobs:
-  build-tarball:
-    name: Build Standalone Tarball (Linux x86_64)
+  verify-version:
+    name: Verify release metadata and quality gate
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.inputs.tag_name || github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify version metadata matches release tag
+        env:
+          RAW_TAG: ${{ github.event.inputs.tag_name || github.ref }}
+        run: bash scripts/check_version_consistency.sh "${RAW_TAG}"
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libgtk-4-dev \
+            libadwaita-1-dev \
+            libcairo2-dev \
+            libpoppler-glib-dev \
+            libsqlite3-dev \
+            librsvg2-common \
+            xvfb
+
+      - name: Setup Rust toolchain (stable)
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: release-verify
+
+      - name: Check code formatting (cargo fmt)
+        run: cargo fmt --all --check
+
+      - name: Run strict linter (cargo clippy)
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Run test suite with virtual display (cargo test)
+        run: xvfb-run --auto-servernum cargo test --locked --workspace -- --test-threads=1
+
+  build-tarball:
+    name: Build Standalone Tarball (Linux x86_64)
+    needs: verify-version
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.inputs.tag_name || github.ref }}
+          persist-credentials: false
 
       - name: Install system dependencies
         run: |
@@ -36,22 +88,30 @@ jobs:
             libsqlite3-dev \
             librsvg2-common
 
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Setup Rust toolchain (stable)
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: release-tarball
 
       - name: Build release binary
-        run: cargo build --release -p uninote-app
+        run: cargo build --release --locked -p uninote-app
 
       - name: Assemble standalone distribution tarball
         run: |
           VERSION="${{ github.event.inputs.tag_name || github.ref_name }}"
+          VERSION="${VERSION#refs/tags/}"
           VERSION="${VERSION#v}"
           DIST_NAME="uninote-v${VERSION}-linux-x86_64"
           mkdir -p "staging/${DIST_NAME}/bin" "staging/${DIST_NAME}/share"
-          
+
           # Binario
           cp target/release/uninote "staging/${DIST_NAME}/bin/"
-          
+
           # Risorse XDG
           cp -r data/icons "staging/${DIST_NAME}/share/"
           mkdir -p "staging/${DIST_NAME}/share/applications" "staging/${DIST_NAME}/share/metainfo" "staging/${DIST_NAME}/share/mime/packages"
@@ -60,14 +120,40 @@ jobs:
           cp data/org.uninote.UniNote.xml "staging/${DIST_NAME}/share/mime/packages/"
           cp LICENSE "staging/${DIST_NAME}/"
           cp README.md "staging/${DIST_NAME}/"
-          
+
           # Script di installazione automatica
           cat << 'EOF' > "staging/${DIST_NAME}/install.sh"
           #!/usr/bin/env bash
-          set -e
+          set -euo pipefail
           PREFIX="${PREFIX:-/usr/local}"
+          cd "$(dirname "$0")"
+
+          echo "Verifica dipendenze runtime di UniNote..."
+          if command -v ldd >/dev/null 2>&1; then
+              missing="$(ldd bin/uninote 2>/dev/null | awk '/not found/ {print $1}' || true)"
+              if [ -n "${missing}" ]; then
+                  echo "ERRORE: librerie runtime mancanti:" >&2
+                  echo "${missing}" | sed 's/^/  - /' >&2
+                  echo "Requisiti: GTK 4, Libadwaita, Poppler-GLib, librsvg e Cairo (>= GTK 4.10)." >&2
+                  echo "Esempi: Debian/Ubuntu 'sudo apt install libgtk-4-1 libadwaita-1-0 libpoppler-glib8 librsvg2-2';" >&2
+                  echo "        Fedora 'sudo dnf install gtk4 libadwaita poppler-glib librsvg2';" >&2
+                  echo "        Arch 'sudo pacman -S gtk4 libadwaita poppler-glib librsvg'." >&2
+                  echo "Impostare UNINOTE_SKIP_DEPS=1 per forzare l'installazione." >&2
+                  if [ "${UNINOTE_SKIP_DEPS:-0}" != "1" ]; then
+                      exit 1
+                  fi
+              else
+                  for lib in libgtk-4 libadwaita-1 libpoppler-glib librsvg-2; do
+                      if ! ldd bin/uninote 2>/dev/null | grep -q "${lib}"; then
+                          echo "AVVISO: ${lib} non risulta tra le dipendenze dirette di bin/uninote." >&2
+                      fi
+                  done
+              fi
+          fi
+
           echo "Installazione di UniNote in ${PREFIX}..."
           install -Dm755 bin/uninote "${PREFIX}/bin/uninote"
+          install -Dm644 LICENSE "${PREFIX}/share/licenses/uninote/LICENSE"
           mkdir -p "${PREFIX}/share"
           cp -r share/* "${PREFIX}/share/"
           if command -v update-desktop-database >/dev/null 2>&1; then
@@ -82,48 +168,56 @@ jobs:
           echo "UniNote installato con successo!"
           EOF
           chmod +x "staging/${DIST_NAME}/install.sh"
-          
+
           tar -czf "${DIST_NAME}.tar.gz" -C staging "${DIST_NAME}"
           sha256sum "${DIST_NAME}.tar.gz" > "${DIST_NAME}.tar.gz.sha256"
 
       - name: Upload Standalone Tarball Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: standalone-tarball
           path: uninote-v*.tar.gz*
 
   build-flatpak:
     name: Build Flatpak Bundle (.flatpak)
+    needs: verify-version
     runs-on: ubuntu-latest
     container:
-      image: bilelmoussaoui/flatpak-github-actions:gnome-47
+      image: bilelmoussaoui/flatpak-github-actions:gnome-47@sha256:1bcc94399a82b7102820ac91037971fa61577c1cda1ffac0145ad12ce606e8c4
       options: --privileged
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.inputs.tag_name || github.ref }}
+          persist-credentials: false
 
       - name: Build Flatpak
-        uses: flatpak/flatpak-github-actions/flatpak-builder@v6
+        uses: flatpak/flatpak-github-actions/flatpak-builder@79327416609af08178ad73b352877e51450790b3 # v6
         with:
           bundle: org.uninote.UniNote.flatpak
           manifest-path: packaging/flatpak/org.uninote.UniNote.yaml
-          cache-key: flatpak-builder-${{ github.sha }}
+          cache-key: flatpak-builder-${{ hashFiles('packaging/flatpak/org.uninote.UniNote.yaml', 'packaging/flatpak/cargo-sources.json', 'Cargo.lock') }}
+          repository-url: https://flathub.org/repo/flathub.flatpakrepo
 
       - name: Upload Flatpak Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: flatpak-bundle
           path: org.uninote.UniNote.flatpak
 
   build-arch:
     name: Build Arch Package (.pkg.tar.zst)
+    needs: verify-version
     runs-on: ubuntu-latest
     container:
-      image: archlinux:base-devel
-      options: --privileged
+      image: archlinux:base-devel@sha256:4ae23828f35c51930f5c86bb48832100e371907cd9762bd1a1ff5dcee6dae062
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.inputs.tag_name || github.ref }}
+          persist-credentials: false
 
       - name: Install build dependencies
         run: |
@@ -137,7 +231,7 @@ jobs:
 
       - name: Verify version metadata matches release tag
         env:
-          RAW_TAG: ${{ github.event.inputs.tag_name || github.ref_name }}
+          RAW_TAG: ${{ github.event.inputs.tag_name || github.ref }}
         run: bash scripts/check_version_consistency.sh "${RAW_TAG}"
 
       - name: Build package with makepkg
@@ -165,7 +259,7 @@ jobs:
           cp /home/builder/build/*.pkg.tar.zst "$GITHUB_WORKSPACE/"
 
       - name: Upload Arch Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: arch-package
           path: "*.pkg.tar.zst"
@@ -173,16 +267,20 @@ jobs:
 
   create-release:
     name: Publish GitHub Release
-    needs: [build-tarball, build-flatpak, build-arch]
+    needs: [verify-version, build-tarball, build-flatpak, build-arch]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: ${{ github.event.inputs.tag_name || github.ref }}
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: release-assets/
 
@@ -193,8 +291,9 @@ jobs:
           ls -la dist/
 
       - name: Compose release body
+        id: body
         env:
-          RAW_TAG: ${{ github.event.inputs.tag_name || github.ref_name }}
+          RAW_TAG: ${{ github.event.inputs.tag_name || github.ref }}
         run: |
           set -euo pipefail
           TAG="${RAW_TAG#refs/tags/}"
@@ -257,14 +356,26 @@ jobs:
               echo "**Changelog Dettagliato dei Commit:** https://github.com/Loreexe/UniNote/commits/v${TAG}"
             } > release-body.md
           fi
+
+          HEADING="$(head -n 1 release-body.md || true)"
+          HEADING_PREFIX="## 🚀 "
+          if [ "${HEADING#"${HEADING_PREFIX}"}" != "${HEADING}" ]; then
+            RELEASE_NAME="${HEADING#"${HEADING_PREFIX}"}"
+          else
+            RELEASE_NAME="UniNote v${TAG} — Release"
+          fi
+          if [ "${RELEASE_NAME#UniNote}" = "${RELEASE_NAME}" ]; then
+            RELEASE_NAME="UniNote v${TAG} — ${RELEASE_NAME}"
+          fi
+          echo "release_name=${RELEASE_NAME}" >> "${GITHUB_OUTPUT}"
           echo "Anteprima del corpo release:"
           head -n 10 release-body.md
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: ${{ github.event.inputs.tag_name || github.ref_name }}
-          name: UniNote ${{ github.event.inputs.tag_name || github.ref_name }}
+          name: ${{ steps.body.outputs.release_name }}
           body_path: release-body.md
           draft: false
           prerelease: false

@@ -4,11 +4,85 @@
 //! in Pango Markup e individua i blocchi matematici LaTeX (`$$...$$` e `$inline$`)
 //! per il disegno vettoriale composito su contesti Cairo.
 
-use crate::math_renderer::render_latex_styled;
+use crate::math_renderer::{measure_latex, render_latex_styled, MathRendered};
 use gtk4::cairo;
 use gtk4::pango;
 use std::borrow::Cow;
+use std::cell::RefCell;
 use uninote_core::model::{TextItem, TextLayer};
+
+thread_local! {
+    /// Superficie e contesto Cairo riutilizzati per le misure Pango (1x1 trasparente).
+    static MEASURE_CONTEXT: RefCell<Option<(cairo::ImageSurface, cairo::Context)>> =
+        const { RefCell::new(None) };
+}
+
+/// Esegue una misura Pango riutilizzando il contesto Cairo del thread corrente.
+fn with_measure_context<R>(f: impl FnOnce(&cairo::Context) -> R) -> Option<R> {
+    MEASURE_CONTEXT.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 1, 1).ok()?;
+            let cr = cairo::Context::new(&surface).ok()?;
+            *slot = Some((surface, cr));
+        }
+        let (_, cr) = slot.as_ref()?;
+        Some(f(cr))
+    })
+}
+
+/// Normalizza un colore RGBA in [0,1], proteggendo Cairo da valori non finiti.
+fn sanitize_rgba(color: [f64; 4]) -> [f64; 4] {
+    let mut out = [0.0f64; 4];
+    for (slot, value) in out.iter_mut().zip(color.iter()) {
+        if value.is_finite() {
+            *slot = value.clamp(0.0, 1.0);
+        }
+    }
+    out
+}
+
+/// Sanitizza un colore opzionale (sfondo/bordo): valori non finiti vengono scartati.
+fn sanitize_optional_rgba(color: [f64; 4]) -> Option<[f64; 4]> {
+    if color.iter().any(|channel| !channel.is_finite()) {
+        None
+    } else {
+        Some(sanitize_rgba(color))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ErrorPalette {
+    primary_rgb: [f64; 3],
+    detail_rgb: [f64; 3],
+}
+
+/// Palette d'errore coerente col tema/colore del testo: rossa scura su sfondi chiari,
+/// rossa chiara su sfondi scuri, derivata dalla luminanza del colore passato.
+fn error_palette(color: [f64; 4]) -> ErrorPalette {
+    let safe = sanitize_rgba(color);
+    let luminance = 0.2126 * safe[0] + 0.7152 * safe[1] + 0.0722 * safe[2];
+    if luminance >= 0.5 {
+        ErrorPalette {
+            primary_rgb: [1.0, 0.52, 0.48],
+            detail_rgb: [0.72, 0.74, 0.79],
+        }
+    } else {
+        ErrorPalette {
+            primary_rgb: [0.72, 0.12, 0.12],
+            detail_rgb: [0.40, 0.40, 0.44],
+        }
+    }
+}
+
+fn rgb_hex(rgb: [f64; 3]) -> String {
+    format!(
+        "#{:02X}{:02X}{:02X}",
+        (rgb[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (rgb[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (rgb[2].clamp(0.0, 1.0) * 255.0).round() as u8
+    )
+}
 
 /// Padding interno orizzontale e verticale del riquadro testo in punti.
 ///
@@ -509,67 +583,68 @@ pub fn parse_text_blocks(raw_text: &str, base_font_size: f64) -> Vec<ParsedBlock
         14.0
     };
     let mut blocks = Vec::new();
-    let lines: Vec<&str> = raw_text.lines().collect();
-    let mut idx = 0;
-
-    if lines.is_empty() {
-        if !raw_text.is_empty() {
-            blocks.push(ParsedBlock::Paragraph {
-                spans: vec![InlineSpan::Text(String::new())],
-                font_size: safe_base_size,
-                is_heading: false,
-            });
-        }
+    // Un documento di soli spazi/newline non produce blocchi (compatibilità).
+    if !raw_text.chars().any(|c| !c.is_whitespace()) {
         return blocks;
     }
+    // `split('\n')` conserva la riga vuota finale dopo un newline terminale.
+    let lines: Vec<&str> = raw_text
+        .split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .collect();
+    let mut idx = 0;
 
     while idx < lines.len() {
-        let line = lines[idx].trim();
+        let raw_line = lines[idx];
+        let line = raw_line.trim();
 
         // 1. Blocco Display Math: $$ ... $$
-        if let Some(stripped_start) = line.strip_prefix("$$") {
-            if let Some(inner) = stripped_start.strip_suffix("$$") {
-                // Formula su singola riga: $$formula$$
-                let latex = inner.trim();
-                if !latex.is_empty() {
-                    blocks.push(ParsedBlock::MathDisplay {
-                        latex: latex.to_string(),
-                    });
-                }
-                idx += 1;
-                continue;
-            } else {
-                // Formula multilinea: raccoglie fino al closing $$
-                let mut math_lines = Vec::new();
-                let first = stripped_start.trim();
-                if !first.is_empty() {
-                    math_lines.push(first);
-                }
-                idx += 1;
-                while idx < lines.len() {
-                    let next_line = lines[idx].trim();
-                    if let Some(inner) = next_line.strip_suffix("$$") {
-                        let last = inner.trim();
-                        if !last.is_empty() {
-                            math_lines.push(last);
-                        }
-                        idx += 1;
-                        break;
-                    } else {
-                        math_lines.push(next_line);
-                        idx += 1;
+        if let Some(after_open) = line.strip_prefix("$$") {
+            let mut handled_display = false;
+            if let Some(close_rel) = after_open.find("$$") {
+                let inner = &after_open[..close_rel];
+                let trailing = &after_open[close_rel + 2..];
+                if trailing.trim().is_empty() {
+                    // Formula su singola riga: $$formula$$
+                    let latex = inner.trim();
+                    if !latex.is_empty() {
+                        blocks.push(ParsedBlock::MathDisplay {
+                            latex: latex.to_string(),
+                        });
                     }
+                    idx += 1;
+                    handled_display = true;
                 }
-                let full_latex = math_lines.join("\n");
-                if !full_latex.is_empty() {
-                    blocks.push(ParsedBlock::MathDisplay { latex: full_latex });
+                // Altrimenti (`$$x$$ testo`) non è display valido: fallback a paragrafo.
+            } else {
+                // Possibile formula multilinea: cerca una riga di chiusura composta da `$$`.
+                let close_idx = ((idx + 1)..lines.len()).find(|&j| lines[j].trim() == "$$");
+                if let Some(close_idx) = close_idx {
+                    let mut math_lines = Vec::new();
+                    let first = after_open.trim();
+                    if !first.is_empty() {
+                        math_lines.push(first);
+                    }
+                    for inner_line in &lines[(idx + 1)..close_idx] {
+                        math_lines.push(inner_line.trim());
+                    }
+                    let full_latex = math_lines.join("\n");
+                    if !full_latex.trim().is_empty() {
+                        blocks.push(ParsedBlock::MathDisplay { latex: full_latex });
+                    }
+                    idx = close_idx + 1;
+                    handled_display = true;
                 }
+                // Altrimenti `$$` non chiuso: fallback al paragrafo letterale senza
+                // assorbire le righe successive.
+            }
+            if handled_display {
                 continue;
             }
         }
 
         // 2. Titoli Markdown: #, ##, ### (supportano formule inline nel titolo)
-        if let Some(title) = line.strip_prefix("### ") {
+        if let Some(title) = raw_line.strip_prefix("### ") {
             let spans = tokenize_inline_spans(title);
             blocks.push(ParsedBlock::Paragraph {
                 spans,
@@ -579,7 +654,7 @@ pub fn parse_text_blocks(raw_text: &str, base_font_size: f64) -> Vec<ParsedBlock
             idx += 1;
             continue;
         }
-        if let Some(title) = line.strip_prefix("## ") {
+        if let Some(title) = raw_line.strip_prefix("## ") {
             let spans = tokenize_inline_spans(title);
             blocks.push(ParsedBlock::Paragraph {
                 spans,
@@ -589,7 +664,7 @@ pub fn parse_text_blocks(raw_text: &str, base_font_size: f64) -> Vec<ParsedBlock
             idx += 1;
             continue;
         }
-        if let Some(title) = line.strip_prefix("# ") {
+        if let Some(title) = raw_line.strip_prefix("# ") {
             let spans = tokenize_inline_spans(title);
             blocks.push(ParsedBlock::Paragraph {
                 spans,
@@ -601,8 +676,8 @@ pub fn parse_text_blocks(raw_text: &str, base_font_size: f64) -> Vec<ParsedBlock
         }
 
         // 3. Elenchi puntati: - elemento o * elemento (supportano formule inline)
-        if line.starts_with("- ") || line.starts_with("* ") {
-            let bullet_line = format!("• {}", &line[2..]);
+        if raw_line.starts_with("- ") || raw_line.starts_with("* ") {
+            let bullet_line = format!("• {}", &raw_line[2..]);
             let spans = tokenize_inline_spans(&bullet_line);
             blocks.push(ParsedBlock::Paragraph {
                 spans,
@@ -613,12 +688,19 @@ pub fn parse_text_blocks(raw_text: &str, base_font_size: f64) -> Vec<ParsedBlock
             continue;
         }
 
-        // 4. Paragrafo ordinario
+        // 4. Riga vuota: contribuisce come paragrafo vuoto alla spaziatura verticale.
         if line.is_empty() {
+            blocks.push(ParsedBlock::Paragraph {
+                spans: Vec::new(),
+                font_size: safe_base_size,
+                is_heading: false,
+            });
             idx += 1;
             continue;
         }
-        let spans = tokenize_inline_spans(line);
+
+        // 5. Paragrafo ordinario: preserva gli spazi iniziali/finali della riga.
+        let spans = tokenize_inline_spans(raw_line);
         blocks.push(ParsedBlock::Paragraph {
             spans,
             font_size: safe_base_size,
@@ -628,6 +710,70 @@ pub fn parse_text_blocks(raw_text: &str, base_font_size: f64) -> Vec<ParsedBlock
     }
 
     blocks
+}
+
+/// Disegna una formula già rasterizzata, applicando un eventuale fattore di scala.
+fn paint_rendered_math(
+    cr: &cairo::Context,
+    math: &MathRendered,
+    x: f64,
+    line_baseline_y: f64,
+    scale: f64,
+) -> f64 {
+    let surf_w = math.surface.width() as f64;
+    let surf_h = math.surface.height() as f64;
+    if surf_w <= 0.0 || surf_h <= 0.0 || !scale.is_finite() || scale <= 0.0 {
+        return 0.0;
+    }
+
+    let draw_y = line_baseline_y - math.baseline_pt * scale;
+
+    let _ = cr.save();
+    cr.translate(x, draw_y);
+    cr.scale(
+        (math.width_pt / surf_w) * scale,
+        (math.height_pt / surf_h) * scale,
+    );
+    let _ = cr.set_source_surface(&math.surface, 0.0, 0.0);
+    let pattern = cr.source();
+    pattern.set_filter(cairo::Filter::Bilinear);
+    let _ = cr.paint();
+    let _ = cr.restore();
+
+    math.width_pt * scale
+}
+
+/// Fallback testuale per formule inline malformate, coerente con il colore del testo.
+fn draw_inline_math_fallback(
+    cr: &cairo::Context,
+    latex: &str,
+    x: f64,
+    line_baseline_y: f64,
+    safe_size: f64,
+    color: [f64; 4],
+) -> f64 {
+    let layout = pangocairo::functions::create_layout(cr);
+    let mut desc = pango::FontDescription::new();
+    desc.set_family("monospace");
+    desc.set_size((safe_size * 0.9 * pango::SCALE as f64).round() as i32);
+    layout.set_font_description(Some(&desc));
+    let palette = error_palette(color);
+    layout.set_markup(&format!(
+        "<span foreground=\"{}\">${}$</span>",
+        rgb_hex(palette.primary_rgb),
+        escape_pango(latex)
+    ));
+
+    let baseline_pango = layout.baseline() as f64 / pango::SCALE as f64;
+    let draw_y = line_baseline_y - baseline_pango;
+
+    let _ = cr.save();
+    cr.move_to(x, draw_y);
+    pangocairo::functions::show_layout(cr, &layout);
+    let _ = cr.restore();
+
+    let (w, _) = layout.pixel_size();
+    (w as f64).max(0.0)
 }
 
 /// Disegna una formula inline allineata alla baseline della riga di testo Pango.
@@ -646,48 +792,8 @@ pub fn draw_inline_math(
     };
 
     match render_latex_styled(latex, safe_size, color, false) {
-        Ok(math) => {
-            let surf_w = math.surface.width() as f64;
-            let surf_h = math.surface.height() as f64;
-            if surf_w <= 0.0 || surf_h <= 0.0 {
-                return 0.0;
-            }
-
-            let draw_y = line_baseline_y - math.baseline_pt;
-
-            let _ = cr.save();
-            cr.translate(x, draw_y);
-            cr.scale(math.width_pt / surf_w, math.height_pt / surf_h);
-            let _ = cr.set_source_surface(&math.surface, 0.0, 0.0);
-            let pattern = cr.source();
-            pattern.set_filter(cairo::Filter::Bilinear);
-            let _ = cr.paint();
-            let _ = cr.restore();
-
-            math.width_pt
-        }
-        Err(_) => {
-            let layout = pangocairo::functions::create_layout(cr);
-            let mut desc = pango::FontDescription::new();
-            desc.set_family("monospace");
-            desc.set_size((safe_size * 0.9 * pango::SCALE as f64).round() as i32);
-            layout.set_font_description(Some(&desc));
-            layout.set_markup(&format!(
-                "<span foreground=\"#E05555\">${}$</span>",
-                escape_pango(latex)
-            ));
-
-            let baseline_pango = layout.baseline() as f64 / pango::SCALE as f64;
-            let draw_y = line_baseline_y - baseline_pango;
-
-            let _ = cr.save();
-            cr.move_to(x, draw_y);
-            pangocairo::functions::show_layout(cr, &layout);
-            let _ = cr.restore();
-
-            let (w, _) = layout.pixel_size();
-            (w as f64).max(0.0)
-        }
+        Ok(math) => paint_rendered_math(cr, &math, x, line_baseline_y, 1.0),
+        Err(_) => draw_inline_math_fallback(cr, latex, x, line_baseline_y, safe_size, color),
     }
 }
 
@@ -748,14 +854,17 @@ pub fn draw_display_math(
             actual_h + 16.0
         }
         Err(err_msg) => {
+            let palette = error_palette(color);
             let layout = pangocairo::functions::create_layout(cr);
             let mut desc = pango::FontDescription::new();
             desc.set_family("monospace");
             desc.set_size((safe_size * 0.85 * pango::SCALE as f64).round() as i32);
             layout.set_font_description(Some(&desc));
             layout.set_markup(&format!(
-                "<span foreground=\"#E05555\">$$ {} $$</span>\n<span size=\"smaller\" foreground=\"#888888\">{}</span>",
+                "<span foreground=\"{}\">$$ {} $$</span>\n<span size=\"smaller\" foreground=\"{}\">{}</span>",
+                rgb_hex(palette.primary_rgb),
                 escape_pango(latex),
+                rgb_hex(palette.detail_rgb),
                 escape_pango(&err_msg)
             ));
             layout.set_width((safe_available_w * pango::SCALE as f64).round() as i32);
@@ -770,18 +879,19 @@ pub fn draw_display_math(
             let card_w = (w + 12.0).max(4.0);
             let card_h = (h + 8.0).max(4.0);
             let corner_r = 4.0f64.min(card_w * 0.25).min(card_h * 0.25);
+            let primary = palette.primary_rgb;
 
             let _ = cr.save();
-            cr.set_source_rgba(0.9, 0.2, 0.2, 0.08);
+            cr.set_source_rgba(primary[0], primary[1], primary[2], 0.08);
             draw_rounded_rect(cr, draw_x - 6.0, draw_y - 4.0, card_w, card_h, corner_r);
             let _ = cr.fill();
-            cr.set_source_rgba(0.9, 0.2, 0.2, 0.35);
+            cr.set_source_rgba(primary[0], primary[1], primary[2], 0.35);
             cr.set_line_width(1.0);
             draw_rounded_rect(cr, draw_x - 6.0, draw_y - 4.0, card_w, card_h, corner_r);
             let _ = cr.stroke();
 
             cr.move_to(draw_x, draw_y);
-            cr.set_source_rgba(0.9, 0.2, 0.2, 1.0);
+            cr.set_source_rgba(primary[0], primary[1], primary[2], 1.0);
             pangocairo::functions::show_layout(cr, &layout);
             let _ = cr.restore();
 
@@ -815,6 +925,25 @@ fn active_pango_close_tags(open_tags: &[String]) -> String {
         }
     }
     close
+}
+
+/// Decodifica le entità XML/Pango note per il campo `plain_text` dei token.
+fn decode_xml_entity(entity: &str) -> Option<String> {
+    match entity {
+        "&amp;" => return Some("&".to_string()),
+        "&lt;" => return Some("<".to_string()),
+        "&gt;" => return Some(">".to_string()),
+        "&quot;" => return Some("\"".to_string()),
+        "&apos;" => return Some("'".to_string()),
+        _ => {}
+    }
+    let body = entity.strip_prefix("&#")?.strip_suffix(';')?;
+    let code = if let Some(hex) = body.strip_prefix('x').or_else(|| body.strip_prefix('X')) {
+        u32::from_str_radix(hex, 16).ok()?
+    } else {
+        body.parse::<u32>().ok()?
+    };
+    char::from_u32(code).map(|c| c.to_string())
 }
 
 /// Token per frammenti di testo Pango con markup bilanciato per singola parola o carattere.
@@ -868,7 +997,11 @@ pub fn split_markup_tokens(markup: &str, by_char: bool) -> Vec<MarkupWordToken> 
                 if semi_offset <= 10 {
                     let ent_str = &markup[i..=i + semi_offset];
                     cur_markup.push(ent_str.to_string());
-                    cur_plain.push_str(ent_str);
+                    if let Some(decoded) = decode_xml_entity(ent_str) {
+                        cur_plain.push_str(&decoded);
+                    } else {
+                        cur_plain.push_str(ent_str);
+                    }
                     i += semi_offset + 1;
                     if by_char {
                         let full_markup = format!(
@@ -939,7 +1072,11 @@ pub fn split_markup_tokens(markup: &str, by_char: bool) -> Vec<MarkupWordToken> 
 
 enum SpanTokenKind<'a> {
     Text(String),
-    Math(&'a str),
+    Math {
+        latex: &'a str,
+        rendered: Option<MathRendered>,
+        scale: f64,
+    },
 }
 
 struct SpanToken<'a> {
@@ -1024,6 +1161,15 @@ fn render_or_measure_paragraph_spans(
         .max(default_baseline)
         .max(safe_font_size * 1.35);
 
+    let error_palette_colors = error_palette(cfg.color);
+    let fallback_markup = |latex: &str| {
+        format!(
+            "<span foreground=\"{}\">${}$</span>",
+            rgb_hex(error_palette_colors.primary_rgb),
+            escape_pango(latex)
+        )
+    };
+
     let mut tokens: Vec<SpanToken> = Vec::new();
     for span in spans {
         match span {
@@ -1045,13 +1191,39 @@ fn render_or_measure_paragraph_spans(
                 }
             }
             InlineSpan::Math(latex) => {
-                match render_latex_styled(latex, safe_font_size, cfg.color, false) {
-                    Ok(math) => {
+                let measured = if cfg.draw {
+                    render_latex_styled(latex, safe_font_size, cfg.color, false)
+                        .map(|math| (math.width_pt, math.height_pt, math.baseline_pt, Some(math)))
+                } else {
+                    measure_latex(latex, safe_font_size, false).map(|metrics| {
+                        (
+                            metrics.width_pt,
+                            metrics.height_pt,
+                            metrics.baseline_pt,
+                            None,
+                        )
+                    })
+                };
+                match measured {
+                    Ok((width, height, baseline, rendered)) => {
+                        let fit = if !width.is_finite() || width <= 0.0 {
+                            1.0
+                        } else if width > cfg.max_text_w {
+                            cfg.max_text_w / width
+                        } else {
+                            1.0
+                        };
                         tokens.push(SpanToken {
-                            kind: SpanTokenKind::Math(latex.as_str()),
-                            width: math.width_pt,
-                            height: math.height_pt,
-                            baseline: math.baseline_pt,
+                            kind: SpanTokenKind::Math {
+                                latex: latex.as_str(),
+                                rendered,
+                                scale: fit,
+                            },
+                            width: width * fit,
+                            // L'altezza di riga resta quella naturale della formula per preservare
+                            // la monotonicità del layout al restringersi della larghezza.
+                            height,
+                            baseline,
                         });
                     }
                     Err(_) => {
@@ -1060,14 +1232,15 @@ fn render_or_measure_paragraph_spans(
                         fb_desc.set_family("monospace");
                         fb_desc.set_size((safe_font_size * 0.9 * pango::SCALE as f64) as i32);
                         fb_layout.set_font_description(Some(&fb_desc));
-                        fb_layout.set_markup(&format!(
-                            "<span foreground=\"#E05555\">${}$</span>",
-                            escape_pango(latex)
-                        ));
+                        fb_layout.set_markup(&fallback_markup(latex));
                         let (w, h) = fb_layout.pixel_size();
                         let base_pt = fb_layout.baseline() as f64 / pango::SCALE as f64;
                         tokens.push(SpanToken {
-                            kind: SpanTokenKind::Math(latex.as_str()),
+                            kind: SpanTokenKind::Math {
+                                latex: latex.as_str(),
+                                rendered: None,
+                                scale: 1.0,
+                            },
                             width: w as f64,
                             height: h as f64,
                             baseline: base_pt,
@@ -1091,27 +1264,42 @@ fn render_or_measure_paragraph_spans(
                 lines.push(std::mem::take(&mut current_line));
                 current_line_w = 0.0;
             }
-            if tok.width <= cfg.max_text_w || !matches!(tok.kind, SpanTokenKind::Text(_)) {
+            if tok.width <= cfg.max_text_w {
                 current_line_w = tok.width;
                 current_line.push(tok);
-            } else if let SpanTokenKind::Text(word) = tok.kind {
-                let char_tokens = split_markup_tokens(&word, true);
-                for char_tok in char_tokens {
-                    layout.set_markup(&char_tok.markup);
-                    let (cw, ch) = layout.pixel_size();
-                    let c_base = layout.baseline() as f64 / pango::SCALE as f64;
-                    let c_tok = SpanToken {
-                        kind: SpanTokenKind::Text(char_tok.markup),
-                        width: cw as f64,
-                        height: ch as f64,
-                        baseline: c_base,
-                    };
-                    if current_line_w > 0.0 && current_line_w + c_tok.width > cfg.max_text_w {
-                        lines.push(std::mem::take(&mut current_line));
-                        current_line_w = 0.0;
+            } else {
+                match tok.kind {
+                    SpanTokenKind::Text(word) => {
+                        let char_tokens = split_markup_tokens(&word, true);
+                        for char_tok in char_tokens {
+                            layout.set_markup(&char_tok.markup);
+                            let (cw, ch) = layout.pixel_size();
+                            let c_base = layout.baseline() as f64 / pango::SCALE as f64;
+                            let c_tok = SpanToken {
+                                kind: SpanTokenKind::Text(char_tok.markup),
+                                width: cw as f64,
+                                height: ch as f64,
+                                baseline: c_base,
+                            };
+                            if current_line_w > 0.0 && current_line_w + c_tok.width > cfg.max_text_w
+                            {
+                                lines.push(std::mem::take(&mut current_line));
+                                current_line_w = 0.0;
+                            }
+                            current_line_w += c_tok.width;
+                            current_line.push(c_tok);
+                        }
                     }
-                    current_line_w += c_tok.width;
-                    current_line.push(c_tok);
+                    kind @ SpanTokenKind::Math { .. } => {
+                        // Fallback formula più largo del box: resta su una riga dedicata.
+                        current_line_w = tok.width;
+                        current_line.push(SpanToken {
+                            kind,
+                            width: tok.width,
+                            height: tok.height,
+                            baseline: tok.baseline,
+                        });
+                    }
                 }
             }
         }
@@ -1147,15 +1335,23 @@ fn render_or_measure_paragraph_spans(
                         pangocairo::functions::show_layout(cr, &layout);
                         cur_x += tok.width;
                     }
-                    SpanTokenKind::Math(latex) => {
-                        let adv = draw_inline_math(
-                            cr,
-                            latex,
-                            cur_x,
-                            line_baseline_y,
-                            safe_font_size,
-                            cfg.color,
-                        );
+                    SpanTokenKind::Math {
+                        latex,
+                        rendered,
+                        scale,
+                    } => {
+                        let adv = if let Some(math) = rendered {
+                            paint_rendered_math(cr, &math, cur_x, line_baseline_y, scale)
+                        } else {
+                            draw_inline_math_fallback(
+                                cr,
+                                latex,
+                                cur_x,
+                                line_baseline_y,
+                                safe_font_size,
+                                cfg.color,
+                            )
+                        };
                         cur_x += adv;
                     }
                 }
@@ -1186,28 +1382,29 @@ pub fn bare_math_candidate(text: &str) -> Option<&str> {
         return None;
     }
 
-    if trimmed.starts_with('\\') {
-        return Some(trimmed);
-    }
-
-    let has_math_operator = trimmed.chars().any(|c| {
-        matches!(
-            c,
-            '^' | '_' | '=' | '+' | '-' | '*' | '/' | '<' | '>' | '|' | '{' | '}' | '(' | ')'
-        )
-    });
+    // Un comando LaTeX esplicito è già indizio di formula, ma non bypassa il
+    // controllo di prosa: `\frac{1}{2} e poi testo` deve restare testo.
+    let contains_latex_command = trimmed.contains('\\');
+    let has_math_operator = contains_latex_command
+        || trimmed.chars().any(|c| {
+            matches!(
+                c,
+                '^' | '_' | '=' | '+' | '-' | '*' | '/' | '<' | '>' | '|' | '{' | '}' | '(' | ')'
+            )
+        });
     if !has_math_operator {
         return None;
     }
 
     // Le parole di prosa hanno normalmente più di tre lettere: una formula usa
-    // variabili brevi e comandi LaTeX. "Oggi ho 2 esami" resta testo.
+    // variabili brevi e comandi LaTeX. Il controllo ignora la punteggiatura di
+    // contorno (`Ciao!`, `Nota:`, `bene-detto`) e i token con comandi LaTeX.
     let looks_like_prose = trimmed.split_whitespace().any(|word| {
+        if word.contains('\\') {
+            return false;
+        }
         let letters = word.chars().filter(|c| c.is_alphabetic()).count();
         letters > 3
-            && word
-                .chars()
-                .all(|c| c.is_alphabetic() || c == '\'' || c == '’')
     });
     if looks_like_prose {
         return None;
@@ -1228,24 +1425,22 @@ pub fn measure_plain_text_height(raw_text: &str, font_size: f64, width: f64) -> 
         return 28.0;
     }
     let max_text_w = text_item_content_width(width);
-    let surface = match cairo::ImageSurface::create(cairo::Format::ARgb32, 1, 1) {
-        Ok(s) => s,
-        Err(_) => return (base_size * 1.4 + 2.0 * TEXT_ITEM_PADDING_PT).max(28.0),
-    };
-    let cr = match cairo::Context::new(&surface) {
-        Ok(c) => c,
-        Err(_) => return (base_size * 1.4 + 2.0 * TEXT_ITEM_PADDING_PT).max(28.0),
-    };
-    let layout = pangocairo::functions::create_layout(&cr);
-    let mut desc = pango::FontDescription::new();
-    desc.set_family("sans-serif");
-    desc.set_size((base_size * pango::SCALE as f64).round() as i32);
-    layout.set_font_description(Some(&desc));
-    layout.set_text(raw_text);
-    layout.set_width((max_text_w * pango::SCALE as f64).round() as i32);
-    layout.set_wrap(pango::WrapMode::WordChar);
-    let (_, h) = layout.pixel_size();
-    (h as f64 + 2.0 * TEXT_ITEM_PADDING_PT).max(28.0)
+    let measured = with_measure_context(|cr| {
+        let layout = pangocairo::functions::create_layout(cr);
+        let mut desc = pango::FontDescription::new();
+        desc.set_family("sans-serif");
+        desc.set_size((base_size * pango::SCALE as f64).round() as i32);
+        layout.set_font_description(Some(&desc));
+        layout.set_text(raw_text);
+        layout.set_width((max_text_w * pango::SCALE as f64).round() as i32);
+        layout.set_wrap(pango::WrapMode::WordChar);
+        let (_, h) = layout.pixel_size();
+        h as f64
+    });
+    match measured {
+        Some(h) => (h + 2.0 * TEXT_ITEM_PADDING_PT).max(28.0),
+        None => (base_size * 1.4 + 2.0 * TEXT_ITEM_PADDING_PT).max(28.0),
+    }
 }
 
 /// Calcola l'altezza naturale in punti tipografici di un `TextItem` dato il testo grezzo,
@@ -1284,14 +1479,9 @@ pub fn measure_text_item_height_for_layer(
 
     if layer == TextLayer::Underlay {
         if let Some(latex) = bare_math_candidate(raw_text) {
-            if let Ok(math) = render_latex_styled(latex, base_size, [0.0, 0.0, 0.0, 1.0], true) {
+            if let Ok(math) = measure_latex(latex, base_size, true) {
                 if math.height_pt.is_finite() && math.height_pt > 0.0 && math.width_pt > 0.0 {
-                    let scale = if math.width_pt > max_text_w {
-                        max_text_w / math.width_pt
-                    } else {
-                        1.0
-                    };
-                    return (math.height_pt * scale + 16.0).max(28.0);
+                    return (math.height_pt + 16.0).max(28.0);
                 }
             }
         }
@@ -1302,94 +1492,86 @@ pub fn measure_text_item_height_for_layer(
         return 28.0;
     }
 
-    let surface = match cairo::ImageSurface::create(cairo::Format::ARgb32, 1, 1) {
-        Ok(s) => s,
-        Err(_) => return (blocks.len() as f64 * (base_size * 1.4 + 6.0) + 16.0).max(28.0),
-    };
-    let cr = match cairo::Context::new(&surface) {
-        Ok(c) => c,
-        Err(_) => return (blocks.len() as f64 * (base_size * 1.4 + 6.0) + 16.0).max(28.0),
-    };
+    let measured = with_measure_context(|cr| {
+        let mut total_h = 8.0;
 
-    let mut total_h = 8.0;
-
-    for block in blocks {
-        match block {
-            ParsedBlock::MathDisplay { latex } => {
-                match render_latex_styled(&latex, base_size, [0.0, 0.0, 0.0, 1.0], true) {
+        for block in &blocks {
+            match block {
+                ParsedBlock::MathDisplay { latex } => match measure_latex(latex, base_size, true) {
                     Ok(math) => {
-                        let scale = if math.width_pt > max_text_w {
-                            max_text_w / math.width_pt
-                        } else {
-                            1.0
-                        };
-                        let actual_h = math.height_pt * scale;
-                        total_h += actual_h + 16.0;
+                        total_h += math.height_pt + 16.0;
                     }
                     Err(err_msg) => {
-                        let layout = pangocairo::functions::create_layout(&cr);
+                        let palette = error_palette([0.0, 0.0, 0.0, 1.0]);
+                        let layout = pangocairo::functions::create_layout(cr);
                         let mut desc = pango::FontDescription::new();
                         desc.set_family("monospace");
                         desc.set_size((base_size * 0.85 * pango::SCALE as f64).round() as i32);
                         layout.set_font_description(Some(&desc));
                         layout.set_markup(&format!(
-                            "<span foreground=\"#E05555\">$$ {} $$</span>\n<span size=\"smaller\" foreground=\"#888888\">{}</span>",
-                            escape_pango(&latex),
-                            escape_pango(&err_msg)
-                        ));
+                                "<span foreground=\"{}\">$$ {} $$</span>\n<span size=\"smaller\" foreground=\"{}\">{}</span>",
+                                rgb_hex(palette.primary_rgb),
+                                escape_pango(latex),
+                                rgb_hex(palette.detail_rgb),
+                                escape_pango(&err_msg)
+                            ));
                         layout.set_width((max_text_w * pango::SCALE as f64).round() as i32);
                         layout.set_wrap(pango::WrapMode::WordChar);
                         let (_, h) = layout.pixel_size();
                         total_h += (h as f64) + 24.0;
                     }
-                }
-            }
-            ParsedBlock::Paragraph {
-                spans,
-                font_size: block_font_size,
-                is_heading,
-            } => {
-                let cfg = ParagraphRenderConfig {
+                },
+                ParsedBlock::Paragraph {
+                    spans,
                     font_size: block_font_size,
                     is_heading,
-                    margin_x: 0.0,
-                    start_y: 0.0,
-                    max_text_w,
-                    color: [0.0, 0.0, 0.0, 1.0],
-                    draw: false,
-                };
-                let h = render_or_measure_paragraph_spans(&cr, &spans, &cfg);
-                total_h += h + 6.0;
-            }
-            ParsedBlock::Markup {
-                text,
-                font_size: block_font_size,
-                is_heading,
-            } => {
-                let safe_block_size = if block_font_size.is_finite() && block_font_size > 0.0 {
-                    block_font_size.clamp(4.0, 288.0)
-                } else {
-                    base_size
-                };
-                let layout = pangocairo::functions::create_layout(&cr);
-                let mut desc = pango::FontDescription::new();
-                desc.set_family("sans-serif");
-                desc.set_size((safe_block_size * pango::SCALE as f64).round() as i32);
-                if is_heading {
-                    desc.set_weight(pango::Weight::Bold);
+                } => {
+                    let cfg = ParagraphRenderConfig {
+                        font_size: *block_font_size,
+                        is_heading: *is_heading,
+                        margin_x: 0.0,
+                        start_y: 0.0,
+                        max_text_w,
+                        color: [0.0, 0.0, 0.0, 1.0],
+                        draw: false,
+                    };
+                    let h = render_or_measure_paragraph_spans(cr, spans, &cfg);
+                    total_h += h + 6.0;
                 }
-                layout.set_font_description(Some(&desc));
-                layout.set_markup(&text);
-                layout.set_width((max_text_w * pango::SCALE as f64).round() as i32);
-                layout.set_wrap(pango::WrapMode::WordChar);
+                ParsedBlock::Markup {
+                    text,
+                    font_size: block_font_size,
+                    is_heading,
+                } => {
+                    let safe_block_size = if block_font_size.is_finite() && *block_font_size > 0.0 {
+                        block_font_size.clamp(4.0, 288.0)
+                    } else {
+                        base_size
+                    };
+                    let layout = pangocairo::functions::create_layout(cr);
+                    let mut desc = pango::FontDescription::new();
+                    desc.set_family("sans-serif");
+                    desc.set_size((safe_block_size * pango::SCALE as f64).round() as i32);
+                    if *is_heading {
+                        desc.set_weight(pango::Weight::Bold);
+                    }
+                    layout.set_font_description(Some(&desc));
+                    layout.set_markup(text);
+                    layout.set_width((max_text_w * pango::SCALE as f64).round() as i32);
+                    layout.set_wrap(pango::WrapMode::WordChar);
 
-                let (_, h) = layout.pixel_size();
-                total_h += (h as f64) + 6.0;
+                    let (_, h) = layout.pixel_size();
+                    total_h += (h as f64) + 6.0;
+                }
             }
         }
-    }
+        total_h
+    });
 
-    total_h.max(28.0)
+    match measured {
+        Some(total_h) => total_h.max(28.0),
+        None => (blocks.len() as f64 * (base_size * 1.4 + 6.0) + 16.0).max(28.0),
+    }
 }
 
 /// Colore del testo automatico per il tema chiaro/scuro dell'app.
@@ -1470,14 +1652,14 @@ pub fn draw_text_item(cr: &cairo::Context, item: &TextItem, is_dark: bool) {
 
     let (margin_x, max_text_w, mut cur_y) = match item.layer {
         TextLayer::Normal => {
-            // Disegno sfondo e bordo per caselle normali se presenti
-            if let Some(fill) = item.background_fill {
+            // Disegno sfondo e bordo per caselle normali se presenti (colori sanitizzati)
+            if let Some(fill) = item.background_fill.and_then(sanitize_optional_rgba) {
                 cr.set_source_rgba(fill[0], fill[1], fill[2], fill[3]);
                 let r = 8.0f64.min(width * 0.1).min(height * 0.1);
                 draw_rounded_rect(cr, bbox.min_x, bbox.min_y, width, height, r);
                 let _ = cr.fill();
             }
-            if let Some(border) = item.border_color {
+            if let Some(border) = item.border_color.and_then(sanitize_optional_rgba) {
                 cr.set_source_rgba(border[0], border[1], border[2], border[3]);
                 cr.set_line_width(1.0);
                 let r = 8.0f64.min(width * 0.1).min(height * 0.1);

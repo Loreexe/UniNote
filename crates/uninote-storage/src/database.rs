@@ -1,7 +1,8 @@
 use crate::schema;
+use rusqlite::types::ValueRef;
 use rusqlite::{ffi, params, Connection, Error, Result, TransactionBehavior};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::Path;
 use uninote_core::{
@@ -11,6 +12,11 @@ use uninote_stroke::Stroke;
 use uuid::Uuid;
 
 /// Metadati serializzati in JSON per sfondi PDF salvati nella colonna `background_extra`.
+///
+/// `source_path` è una dipendenza esterna al file `.uninote`: i percorsi relativi vengono
+/// risolti rispetto alla working directory al momento del salvataggio, mentre i percorsi
+/// assoluti (inclusi quelli in stile Windows) sono preservati verbatim. Il backup portabile
+/// copia il database SQLite ma non incorpora il contenuto del PDF esterno.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PdfPageStorageMeta {
     pub source_path: String,
@@ -23,6 +29,37 @@ pub struct PdfPageStorageMeta {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct RuledPageStorageMeta {
     margin_left: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct PageRow {
+    id: String,
+    page_index: i64,
+    width: f64,
+    height: f64,
+    background_type: String,
+    background_spacing: f64,
+    background_extra: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct ItemRow {
+    id: i64,
+    page_id: String,
+    z_index: i64,
+    item_type: String,
+    bounding_box: String,
+    data_json: String,
+}
+
+struct RawPage {
+    id: Uuid,
+    index: usize,
+    width: f64,
+    height: f64,
+    bg_type: String,
+    bg_spacing: f64,
+    bg_extra: String,
 }
 
 fn storage_error(message: impl Into<String>) -> Error {
@@ -103,7 +140,11 @@ fn validate_stroke(stroke: &Stroke) -> Result<()> {
 
 fn validate_image(image: &ImageItem) -> Result<()> {
     validate_rect(&image.bbox, "image.bbox")?;
-    ensure_finite(image.opacity, "image.opacity")
+    ensure_finite(image.opacity, "image.opacity")?;
+    if image.asset_hash.trim().is_empty() {
+        return Err(storage_error("Asset hash immagine vuoto"));
+    }
+    Ok(())
 }
 
 fn validate_text(text: &TextItem) -> Result<()> {
@@ -134,6 +175,56 @@ fn serialize_json_buf<T: Serialize>(buf: &mut Vec<u8>, value: &T, context: &str)
     buf.clear();
     serde_json::to_writer(&mut *buf, value)
         .map_err(|e| storage_error(format!("Errore di serializzazione {context}: {e}")))
+}
+
+fn looks_absolute_pdf_path(path: &str) -> bool {
+    if Path::new(path).is_absolute() {
+        return true;
+    }
+    let bytes = path.as_bytes();
+    let windows_drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/');
+    windows_drive || path.starts_with("\\\\")
+}
+
+fn normalize_pdf_source_path(source_path: &str) -> Result<String> {
+    if source_path.trim().is_empty() {
+        return Err(storage_error("Percorso PDF vuoto"));
+    }
+    if source_path.contains('\0') {
+        return Err(storage_error("Percorso PDF contiene un byte NUL"));
+    }
+    if looks_absolute_pdf_path(source_path) {
+        return Ok(source_path.to_string());
+    }
+    let cwd = std::env::current_dir()
+        .map_err(|e| storage_error(format!("Impossibile leggere la directory corrente: {e}")))?;
+    Ok(cwd.join(source_path).to_string_lossy().into_owned())
+}
+
+fn normalize_uuid_or_deterministic(raw: &str) -> Uuid {
+    Uuid::parse_str(raw).unwrap_or_else(|_| deterministic_uuid_from_str(raw))
+}
+
+/// UUID deterministico (FNV-1a a 128 bit) per identificativi legacy non canonici: evita
+/// che caricamenti ripetuti dello stesso DB generino UUID casuali diversi.
+fn deterministic_uuid_from_str(input: &str) -> Uuid {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    for &byte in input.as_bytes() {
+        h1 ^= u64::from(byte);
+        h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+        h2 = h2.wrapping_mul(0x0000_0100_0000_01b3);
+        h2 ^= u64::from(byte).rotate_left(7);
+    }
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&h1.to_be_bytes());
+    bytes[8..].copy_from_slice(&h2.to_be_bytes());
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(bytes)
 }
 
 pub struct DocumentStore {
@@ -167,8 +258,19 @@ impl DocumentStore {
         Ok(result == "ok")
     }
 
-    /// Salva un asset binario con deduplicazione automatica per contenuto (INSERT OR IGNORE).
+    /// Salva un asset binario con deduplicazione automatica per contenuto.
+    ///
+    /// Un hash già presente con payload o MIME diversi viene rifiutato esplicitamente invece
+    /// di essere ignorato silenziosamente.
     pub fn save_asset(&self, hash: &str, mime_type: &str, data: &[u8]) -> Result<()> {
+        if hash.trim().is_empty() || hash.contains('\0') {
+            return Err(storage_error("Hash asset non valido: vuoto o con byte NUL"));
+        }
+        if hash.chars().any(|c| c.is_control()) {
+            return Err(storage_error(
+                "Hash asset non valido: contiene caratteri di controllo",
+            ));
+        }
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -176,7 +278,39 @@ impl DocumentStore {
         let mut stmt = self.conn.prepare_cached(
             "INSERT OR IGNORE INTO assets (hash, mime_type, data, created_at) VALUES (?1, ?2, ?3, ?4)",
         )?;
-        stmt.execute(params![hash, mime_type, data, now])?;
+        let inserted = stmt.execute(params![hash, mime_type, data, now])?;
+        if inserted == 0 {
+            let existing: Option<(String, i64)> = {
+                let mut check = self
+                    .conn
+                    .prepare_cached("SELECT mime_type, (data = ?2) FROM assets WHERE hash = ?1")?;
+                let mut rows = check.query(params![hash, data])?;
+                if let Some(row) = rows.next()? {
+                    let existing_mime: String = row.get(0)?;
+                    let same_data: i64 = row.get(1)?;
+                    Some((existing_mime, same_data))
+                } else {
+                    None
+                }
+            };
+            match existing {
+                Some((existing_mime, same_data))
+                    if existing_mime == mime_type && same_data == 1 =>
+                {
+                    return Ok(());
+                }
+                Some((existing_mime, _)) => {
+                    return Err(storage_error(format!(
+                        "Conflitto asset per hash '{hash}': MIME esistente '{existing_mime}', nuovo '{mime_type}' o contenuto diverso"
+                    )));
+                }
+                None => {
+                    return Err(storage_error(format!(
+                        "Inserimento asset '{hash}' ignorato per conflitto sconosciuto"
+                    )));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -211,39 +345,62 @@ impl DocumentStore {
         }
     }
 
-    pub fn save_document(&mut self, doc: &Document) -> Result<()> {
+    /// Rimuove esplicitamente tutti gli asset non referenziati da alcun item immagine.
+    pub fn prune_unused_assets(&mut self) -> Result<usize> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-
-        // Metadata
+        let mut referenced = HashSet::new();
         {
-            let mut meta_stmt =
-                tx.prepare_cached("INSERT OR REPLACE INTO metadata (key, value) VALUES (?1, ?2)")?;
-            meta_stmt.execute(params!["doc_id", doc.id.to_string()])?;
-            meta_stmt.execute(params!["title", &doc.title])?;
-            meta_stmt.execute(params!["version", doc.version.to_string()])?;
-            let format_str = match doc.format {
-                DocumentFormat::Notebook => "notebook",
-                DocumentFormat::Whiteboard => "whiteboard",
-            };
-            meta_stmt.execute(params!["document_format", format_str])?;
+            let mut stmt =
+                tx.prepare_cached("SELECT data_json FROM items WHERE item_type = 'image'")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let data_json = row.get_ref(0)?.as_str()?;
+                if let Ok(image) = serde_json::from_str::<ImageItem>(data_json) {
+                    if !image.asset_hash.is_empty() {
+                        referenced.insert(image.asset_hash);
+                    }
+                }
+            }
+        }
+        let asset_hashes: Vec<String> = {
+            let mut stmt = tx.prepare_cached("SELECT hash FROM assets")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let mut deleted = 0usize;
+        {
+            let mut delete_stmt = tx.prepare_cached("DELETE FROM assets WHERE hash = ?1")?;
+            for hash in asset_hashes {
+                if !referenced.contains(&hash) {
+                    deleted += delete_stmt.execute(params![hash])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(deleted)
+    }
+
+    pub fn save_document(&mut self, doc: &Document) -> Result<()> {
+        // Gli ID item sono PK globali nello schema: validazione esplicita prima di ogni
+        // mutazione, senza generare errori UNIQUE a metà transazione.
+        let mut seen_item_ids = HashSet::new();
+        for page in &doc.pages {
+            for item in &page.items {
+                if !seen_item_ids.insert(item.id) {
+                    return Err(storage_error(format!(
+                        "ItemId duplicato nel documento: {}",
+                        item.id
+                    )));
+                }
+            }
         }
 
-        // Pagine ed elementi
-        tx.execute("DELETE FROM pages", [])?;
-        tx.execute("DELETE FROM items", [])?;
-
-        let mut page_stmt = tx.prepare_cached(
-            "INSERT INTO pages (id, page_index, width, height, background_type, background_spacing, background_extra)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        )?;
-
-        let mut item_stmt = tx.prepare_cached(
-            "INSERT INTO items (id, page_id, z_index, item_type, bounding_box, data_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        )?;
-
+        // Prepara e valida tutte le nuove righe in memoria prima di scrivere sul DB.
+        let mut new_pages: Vec<PageRow> = Vec::with_capacity(doc.pages.len());
+        let mut new_items: Vec<ItemRow> = Vec::new();
+        let mut new_asset_refs: HashSet<String> = HashSet::new();
         let mut page_id_buf = String::with_capacity(36);
         let mut json_buf = Vec::with_capacity(4096);
         let mut bbox_buf = Vec::with_capacity(128);
@@ -275,8 +432,9 @@ impl DocumentStore {
                 } => {
                     ensure_finite(*original_width, "pdf_page.original_width")?;
                     ensure_finite(*original_height, "pdf_page.original_height")?;
+                    let normalized_path = normalize_pdf_source_path(source_path)?;
                     let meta = PdfPageStorageMeta {
-                        source_path: source_path.clone(),
+                        source_path: normalized_path,
                         page_index: *page_index,
                         original_width: *original_width,
                         original_height: *original_height,
@@ -296,16 +454,16 @@ impl DocumentStore {
             }
             page_id_buf.clear();
             let _ = write!(&mut page_id_buf, "{}", page.id);
-
-            page_stmt.execute(params![
-                &page_id_buf,
-                page.index as i64,
-                page.width,
-                page.height,
-                bg_type,
-                bg_spacing,
-                bg_extra,
-            ])?;
+            let page_id_str = page_id_buf.clone();
+            new_pages.push(PageRow {
+                id: page_id_str.clone(),
+                page_index: page.index as i64,
+                width: page.width,
+                height: page.height,
+                background_type: bg_type.to_string(),
+                background_spacing: bg_spacing,
+                background_extra: bg_extra,
+            });
 
             for item in &page.items {
                 let (item_type, bbox_str, item_json) = match &item.kind {
@@ -327,6 +485,15 @@ impl DocumentStore {
                     }
                     ItemKind::Image(image) => {
                         validate_image(image)?;
+                        if image.page_id != page.id {
+                            return Err(storage_error(format!(
+                                "Item {}: page_id immagine non corrisponde alla pagina {}",
+                                item.id, page.id
+                            )));
+                        }
+                        if !image.asset_hash.trim().is_empty() {
+                            new_asset_refs.insert(image.asset_hash.clone());
+                        }
                         serialize_json_buf(&mut bbox_buf, &image.bbox, "image.bbox")?;
                         let b_str = std::str::from_utf8(&bbox_buf)
                             .map_err(|e| storage_error(format!("Bounding box non UTF-8: {e}")))?;
@@ -339,6 +506,12 @@ impl DocumentStore {
                     }
                     ItemKind::Text(text) => {
                         validate_text(text)?;
+                        if text.page_id != page.id {
+                            return Err(storage_error(format!(
+                                "Item {}: page_id testo non corrisponde alla pagina {}",
+                                item.id, page.id
+                            )));
+                        }
                         serialize_json_buf(&mut bbox_buf, &text.bbox, "text.bbox")?;
                         let b_str = std::str::from_utf8(&bbox_buf)
                             .map_err(|e| storage_error(format!("Bounding box non UTF-8: {e}")))?;
@@ -351,19 +524,208 @@ impl DocumentStore {
                     }
                 };
 
-                item_stmt.execute(params![
-                    item.id as i64,
-                    &page_id_buf,
-                    item.z_index as i64,
-                    item_type,
-                    bbox_str,
-                    item_json,
-                ])?;
+                new_items.push(ItemRow {
+                    id: item.id as i64,
+                    page_id: page_id_str.clone(),
+                    z_index: item.z_index as i64,
+                    item_type: item_type.to_string(),
+                    bounding_box: bbox_str.to_string(),
+                    data_json: item_json.to_string(),
+                });
             }
         }
 
-        drop(page_stmt);
-        drop(item_stmt);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        // Validazione referenziale: nessun item immagine può puntare ad un asset assente.
+        if !new_asset_refs.is_empty() {
+            let mut asset_stmt =
+                tx.prepare_cached("SELECT 1 FROM assets WHERE hash = ?1 LIMIT 1")?;
+            for hash in &new_asset_refs {
+                if !asset_stmt.exists(params![hash])? {
+                    return Err(storage_error(format!(
+                        "Asset immagine referenziato non trovato: '{hash}'"
+                    )));
+                }
+            }
+        }
+
+        // Snapshot dello stato esistente per un salvataggio incrementale (solo righe cambiate).
+        let mut existing_meta: HashMap<String, String> = HashMap::new();
+        {
+            let mut stmt = tx.prepare_cached("SELECT key, value FROM metadata")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let key: String = row.get(0)?;
+                let value: String = row.get(1)?;
+                existing_meta.insert(key, value);
+            }
+        }
+
+        let mut existing_pages: HashMap<String, PageRow> = HashMap::new();
+        {
+            let mut stmt = tx.prepare_cached(
+                "SELECT id, page_index, width, height, background_type, background_spacing, background_extra FROM pages",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let page = PageRow {
+                    id: row.get(0)?,
+                    page_index: row.get(1)?,
+                    width: row.get(2)?,
+                    height: row.get(3)?,
+                    background_type: row.get(4)?,
+                    background_spacing: row.get(5)?,
+                    background_extra: row.get(6)?,
+                };
+                existing_pages.insert(page.id.clone(), page);
+            }
+        }
+
+        let mut existing_items: HashMap<i64, ItemRow> = HashMap::new();
+        {
+            let mut stmt = tx.prepare_cached(
+                "SELECT id, page_id, z_index, item_type, bounding_box, data_json FROM items",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let item = ItemRow {
+                    id: row.get(0)?,
+                    page_id: row.get(1)?,
+                    z_index: row.get(2)?,
+                    item_type: row.get(3)?,
+                    bounding_box: row.get(4)?,
+                    data_json: row.get(5)?,
+                };
+                existing_items.insert(item.id, item);
+            }
+        }
+
+        // Asset referenziati dal documento precedente: solo questi possono diventare orfani
+        // per effetto di questo salvataggio (gli asset appena pre-salvati restano intatti).
+        let mut old_asset_refs: HashSet<String> = HashSet::new();
+        for row in existing_items.values() {
+            if row.item_type == "image" {
+                if let Ok(image) = serde_json::from_str::<ImageItem>(&row.data_json) {
+                    if !image.asset_hash.is_empty() {
+                        old_asset_refs.insert(image.asset_hash.clone());
+                    }
+                }
+            }
+        }
+
+        // Metadata: aggiorna solo le chiavi modificate o mancanti.
+        let format_str = match doc.format {
+            DocumentFormat::Notebook => "notebook",
+            DocumentFormat::Whiteboard => "whiteboard",
+        };
+        let desired_meta = [
+            ("doc_id", doc.id.to_string()),
+            ("title", doc.title.clone()),
+            ("version", doc.version.to_string()),
+            ("document_format", format_str.to_string()),
+        ];
+        {
+            let mut meta_stmt = tx.prepare_cached(
+                "INSERT INTO metadata (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            )?;
+            for (key, value) in &desired_meta {
+                if existing_meta.get(*key).map(String::as_str) != Some(value.as_str()) {
+                    meta_stmt.execute(params![key, value])?;
+                }
+            }
+        }
+
+        // Pagine: upsert solo se nuove o modificate.
+        {
+            let mut page_stmt = tx.prepare_cached(
+                "INSERT INTO pages (id, page_index, width, height, background_type, background_spacing, background_extra)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(id) DO UPDATE SET
+                     page_index = excluded.page_index,
+                     width = excluded.width,
+                     height = excluded.height,
+                     background_type = excluded.background_type,
+                     background_spacing = excluded.background_spacing,
+                     background_extra = excluded.background_extra",
+            )?;
+            for page in &new_pages {
+                if existing_pages.get(&page.id) != Some(page) {
+                    page_stmt.execute(params![
+                        &page.id,
+                        page.page_index,
+                        page.width,
+                        page.height,
+                        &page.background_type,
+                        page.background_spacing,
+                        &page.background_extra,
+                    ])?;
+                }
+            }
+        }
+
+        // Item: upsert solo se nuovi o modificati.
+        let mut new_item_ids: HashSet<i64> = HashSet::with_capacity(new_items.len());
+        {
+            let mut item_stmt = tx.prepare_cached(
+                "INSERT INTO items (id, page_id, z_index, item_type, bounding_box, data_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(id) DO UPDATE SET
+                     page_id = excluded.page_id,
+                     z_index = excluded.z_index,
+                     item_type = excluded.item_type,
+                     bounding_box = excluded.bounding_box,
+                     data_json = excluded.data_json",
+            )?;
+            for item in &new_items {
+                new_item_ids.insert(item.id);
+                if existing_items.get(&item.id) != Some(item) {
+                    item_stmt.execute(params![
+                        item.id,
+                        &item.page_id,
+                        item.z_index,
+                        &item.item_type,
+                        &item.bounding_box,
+                        &item.data_json,
+                    ])?;
+                }
+            }
+        }
+
+        // Rimozione delle righe obsolete (prima gli item, poi le pagine: niente cascade inutile).
+        {
+            let mut delete_item_stmt = tx.prepare_cached("DELETE FROM items WHERE id = ?1")?;
+            for id in existing_items.keys() {
+                if !new_item_ids.contains(id) {
+                    delete_item_stmt.execute(params![id])?;
+                }
+            }
+        }
+        {
+            let new_page_ids: HashSet<&str> =
+                new_pages.iter().map(|page| page.id.as_str()).collect();
+            let mut delete_page_stmt = tx.prepare_cached("DELETE FROM pages WHERE id = ?1")?;
+            for id in existing_pages.keys() {
+                if !new_page_ids.contains(id.as_str()) {
+                    delete_page_stmt.execute(params![id])?;
+                }
+            }
+        }
+
+        // Garbage collection degli asset che erano referenziati e non lo sono più.
+        let removed_asset_refs: Vec<&String> = old_asset_refs
+            .iter()
+            .filter(|hash| !new_asset_refs.contains(*hash))
+            .collect();
+        if !removed_asset_refs.is_empty() {
+            let mut delete_asset_stmt = tx.prepare_cached("DELETE FROM assets WHERE hash = ?1")?;
+            for hash in removed_asset_refs {
+                delete_asset_stmt.execute(params![hash])?;
+            }
+        }
 
         tx.commit()?;
         Ok(())
@@ -374,145 +736,198 @@ impl DocumentStore {
         // condividono lo stesso snapshot WAL ed evitano letture tornite con writer concorrenti.
         let tx = self.conn.unchecked_transaction()?;
 
-        let doc_id_str: String = tx
-            .query_row(
-                "SELECT value FROM metadata WHERE key = 'doc_id'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap_or_else(|_| Uuid::new_v4().to_string());
-        let doc_id = Uuid::parse_str(&doc_id_str).unwrap_or_else(|_| Uuid::new_v4());
-
-        let title: String = tx
-            .query_row(
-                "SELECT value FROM metadata WHERE key = 'title'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap_or_else(|_| "Senza titolo".to_string());
-
-        let version_str: String = tx
-            .query_row(
-                "SELECT value FROM metadata WHERE key = 'version'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap_or_else(|_| "1".to_string());
-        let version: u32 = version_str.parse().unwrap_or(1);
-
-        let format: DocumentFormat = tx
-            .query_row(
-                "SELECT value FROM metadata WHERE key = 'document_format'",
-                [],
-                |row| row.get::<_, String>(0),
-            )
-            .map(|s| match s.as_str() {
-                "whiteboard" => DocumentFormat::Whiteboard,
-                _ => DocumentFormat::Notebook,
-            })
-            .unwrap_or(DocumentFormat::Notebook);
-
-        let mut page_stmt = tx.prepare_cached(
-            "SELECT id, page_index, width, height, background_type, background_spacing, background_extra
-             FROM pages ORDER BY page_index ASC",
-        )?;
-
-        let page_rows = page_stmt.query_map([], |row| {
-            let id_str: String = row.get(0)?;
-            let index: i64 = row.get(1)?;
-            let width: f64 = row.get(2)?;
-            let height: f64 = row.get(3)?;
-            let bg_type: String = row.get(4)?;
-            let bg_spacing: f64 = row.get(5)?;
-            let bg_extra: String = row.get(6).unwrap_or_default();
-            Ok((
-                id_str,
-                index as usize,
-                width,
-                height,
-                bg_type,
-                bg_spacing,
-                bg_extra,
-            ))
-        })?;
-
-        let raw_pages: Vec<_> = page_rows.collect::<Result<Vec<_>, _>>()?;
-        drop(page_stmt);
-
-        let mut items_by_page: HashMap<String, Vec<Item>> = HashMap::with_capacity(raw_pages.len());
-        for (id_str, ..) in &raw_pages {
-            items_by_page.insert(id_str.clone(), Vec::new());
-        }
-
-        if !raw_pages.is_empty() {
-            let mut item_stmt = tx.prepare_cached(
-                "SELECT page_id, id, z_index, item_type, data_json FROM items ORDER BY page_id, z_index ASC",
+        // Un'unica query per tutti i metadata; gli errori SQL vengono propagati.
+        let mut doc_id_raw: Option<String> = None;
+        let mut title_raw: Option<String> = None;
+        let mut version_raw: Option<String> = None;
+        let mut format_raw: Option<String> = None;
+        {
+            let mut meta_stmt = tx.prepare_cached(
+                "SELECT key, value FROM metadata
+                 WHERE key IN ('doc_id', 'title', 'version', 'document_format')",
             )?;
-
-            let mut item_rows = item_stmt.query([])?;
-            while let Some(row) = item_rows.next()? {
-                let page_id_str = row.get_ref(0)?.as_str()?;
-                if let Some(items) = items_by_page.get_mut(page_id_str) {
-                    let id: i64 = row.get(1)?;
-                    let z_index: i64 = row.get(2)?;
-                    let item_type = row.get_ref(3)?.as_str()?;
-                    if item_type == "stroke" {
-                        let data_json = row.get_ref(4)?.as_str()?;
-                        if let Ok(mut stroke) = serde_json::from_str::<Stroke>(data_json) {
-                            stroke.ensure_cache();
-                            items.push(Item {
-                                id: id as u64,
-                                z_index: z_index as u64,
-                                kind: ItemKind::Stroke(stroke),
-                            });
+            let mut rows = meta_stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let key: String = row.get(0)?;
+                match row.get_ref(1)? {
+                    ValueRef::Text(bytes) => {
+                        let value = std::str::from_utf8(bytes)
+                            .map_err(|e| {
+                                storage_error(format!("Metadato '{key}' non valid UTF-8: {e}"))
+                            })?
+                            .to_string();
+                        match key.as_str() {
+                            "doc_id" => doc_id_raw = Some(value),
+                            "title" => title_raw = Some(value),
+                            "version" => version_raw = Some(value),
+                            "document_format" => format_raw = Some(value),
+                            _ => {}
                         }
-                    } else if item_type == "image" {
-                        let data_json = row.get_ref(4)?.as_str()?;
-                        if let Ok(image) = serde_json::from_str::<ImageItem>(data_json) {
-                            items.push(Item {
-                                id: id as u64,
-                                z_index: z_index as u64,
-                                kind: ItemKind::Image(image),
-                            });
-                        }
-                    } else if item_type == "text" {
-                        let data_json = row.get_ref(4)?.as_str()?;
-                        if let Ok(text) = serde_json::from_str::<TextItem>(data_json) {
-                            items.push(Item {
-                                id: id as u64,
-                                z_index: z_index as u64,
-                                kind: ItemKind::Text(text),
-                            });
+                    }
+                    ValueRef::Null
+                    | ValueRef::Integer(_)
+                    | ValueRef::Real(_)
+                    | ValueRef::Blob(_) => {
+                        match key.as_str() {
+                            "doc_id" | "title" | "version" => {
+                                return Err(storage_error(format!(
+                                    "Metadato '{key}' con tipo non testuale"
+                                )));
+                            }
+                            // Compatibilità legacy: tipo inatteso su document_format -> Notebook.
+                            "document_format" => {}
+                            _ => {}
                         }
                     }
                 }
             }
         }
 
+        let doc_id = match doc_id_raw {
+            Some(raw) => normalize_uuid_or_deterministic(&raw),
+            None => Uuid::nil(),
+        };
+        let title = title_raw.unwrap_or_else(|| "Senza titolo".to_string());
+        let version = match version_raw {
+            Some(raw) => raw.parse::<u32>().map_err(|e| {
+                storage_error(format!("Metadato 'version' non valido ('{raw}'): {e}"))
+            })?,
+            None => 1,
+        };
+        let format = match format_raw.as_deref() {
+            Some("whiteboard") => DocumentFormat::Whiteboard,
+            _ => DocumentFormat::Notebook,
+        };
+
+        let raw_pages: Vec<RawPage> = {
+            let mut page_stmt = tx.prepare_cached(
+                "SELECT id, page_index, width, height, background_type, background_spacing, background_extra
+                 FROM pages ORDER BY page_index ASC",
+            )?;
+            let page_rows = page_stmt.query_map([], |row| {
+                let id_str: String = row.get(0)?;
+                let index: i64 = row.get(1)?;
+                let width: f64 = row.get(2)?;
+                let height: f64 = row.get(3)?;
+                let bg_type: String = row.get(4)?;
+                let bg_spacing: f64 = row.get(5)?;
+                let bg_extra: String = row.get(6)?;
+                Ok((id_str, index, width, height, bg_type, bg_spacing, bg_extra))
+            })?;
+            let mut pages = Vec::new();
+            for page in page_rows {
+                let (id_str, index, width, height, bg_type, bg_spacing, bg_extra) = page?;
+                let id = normalize_uuid_or_deterministic(&id_str);
+                pages.push(RawPage {
+                    id,
+                    index: index as usize,
+                    width,
+                    height,
+                    bg_type,
+                    bg_spacing,
+                    bg_extra,
+                });
+            }
+            pages
+        };
+
+        let mut items_by_page: HashMap<Uuid, Vec<Item>> = HashMap::with_capacity(raw_pages.len());
+        for page in &raw_pages {
+            items_by_page.insert(page.id, Vec::new());
+        }
+
+        if !raw_pages.is_empty() {
+            let mut item_stmt = tx.prepare_cached(
+                "SELECT i.page_id, i.id, i.z_index, i.item_type, i.data_json
+                 FROM items i
+                 WHERE lower(i.page_id) IN (SELECT lower(id) FROM pages)
+                 ORDER BY i.page_id, i.z_index ASC, i.id ASC",
+            )?;
+
+            let mut item_rows = item_stmt.query([])?;
+            while let Some(row) = item_rows.next()? {
+                let page_id_str = row.get_ref(0)?.as_str()?;
+                let page_id = normalize_uuid_or_deterministic(page_id_str);
+                if let Some(items) = items_by_page.get_mut(&page_id) {
+                    let id: i64 = row.get(1)?;
+                    let z_index: i64 = row.get(2)?;
+                    let item_type = row.get_ref(3)?.as_str()?;
+                    match item_type {
+                        "stroke" => {
+                            let data_json = row.get_ref(4)?.as_str()?;
+                            if let Ok(mut stroke) = serde_json::from_str::<Stroke>(data_json) {
+                                stroke.ensure_cache();
+                                items.push(Item {
+                                    id: id as u64,
+                                    z_index: z_index as u64,
+                                    kind: ItemKind::Stroke(stroke),
+                                });
+                            }
+                        }
+                        "image" => {
+                            let data_json = row.get_ref(4)?.as_str()?;
+                            if let Ok(image) = serde_json::from_str::<ImageItem>(data_json) {
+                                if image.page_id != page_id {
+                                    return Err(storage_error(format!(
+                                        "Item immagine {id} associato a pagina diversa da '{page_id_str}'"
+                                    )));
+                                }
+                                items.push(Item {
+                                    id: id as u64,
+                                    z_index: z_index as u64,
+                                    kind: ItemKind::Image(image),
+                                });
+                            }
+                        }
+                        "text" => {
+                            let data_json = row.get_ref(4)?.as_str()?;
+                            if let Ok(text) = serde_json::from_str::<TextItem>(data_json) {
+                                if text.page_id != page_id {
+                                    return Err(storage_error(format!(
+                                        "Item testo {id} associato a pagina diversa da '{page_id_str}'"
+                                    )));
+                                }
+                                items.push(Item {
+                                    id: id as u64,
+                                    z_index: z_index as u64,
+                                    kind: ItemKind::Text(text),
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        // Ordine deterministico anche per z_index/id che oltrepassano i64::MAX (cast u64).
+        for items in items_by_page.values_mut() {
+            items.sort_by_key(|item| (item.z_index, item.id));
+        }
+
         // Tutte le letture sono concluse: rilascia lo snapshot di lettura.
         tx.commit()?;
 
         let mut pages = Vec::with_capacity(raw_pages.len());
-        for (id_str, index, width, height, bg_type, bg_spacing, bg_extra) in raw_pages {
-            let page_id = Uuid::parse_str(&id_str).unwrap_or_else(|_| Uuid::new_v4());
-            let background = match bg_type.as_str() {
+        for raw in raw_pages {
+            let background = match raw.bg_type.as_str() {
                 "ruled" => {
-                    let margin_left = serde_json::from_str::<RuledPageStorageMeta>(&bg_extra)
+                    let margin_left = serde_json::from_str::<RuledPageStorageMeta>(&raw.bg_extra)
                         .ok()
                         .map(|meta| meta.margin_left)
                         .filter(|value| value.is_finite())
                         .unwrap_or(40.0);
                     PageBackground::Ruled {
-                        line_spacing: bg_spacing,
+                        line_spacing: raw.bg_spacing,
                         margin_left,
                     }
                 }
                 "blank" => PageBackground::Blank,
                 "grid" => PageBackground::Grid {
-                    grid_size: bg_spacing,
+                    grid_size: raw.bg_spacing,
                 },
                 "pdf_page" | "pdf" => {
-                    if let Ok(meta) = serde_json::from_str::<PdfPageStorageMeta>(&bg_extra) {
+                    if let Ok(meta) = serde_json::from_str::<PdfPageStorageMeta>(&raw.bg_extra) {
                         PageBackground::PdfPage {
                             source_path: meta.source_path,
                             page_index: meta.page_index,
@@ -523,34 +938,34 @@ impl DocumentStore {
                         // Fallback di sicurezza se il JSON è mancante o corrotto
                         PageBackground::PdfPage {
                             source_path: String::new(),
-                            page_index: bg_spacing as usize,
-                            original_width: width,
-                            original_height: height,
+                            page_index: raw.bg_spacing as usize,
+                            original_width: raw.width,
+                            original_height: raw.height,
                         }
                     }
                 }
                 _ => {
-                    if bg_type.starts_with('{') {
-                        serde_json::from_str::<PageBackground>(&bg_type).unwrap_or(
+                    if raw.bg_type.starts_with('{') {
+                        serde_json::from_str::<PageBackground>(&raw.bg_type).unwrap_or(
                             PageBackground::Grid {
-                                grid_size: bg_spacing,
+                                grid_size: raw.bg_spacing,
                             },
                         )
                     } else {
                         PageBackground::Grid {
-                            grid_size: bg_spacing,
+                            grid_size: raw.bg_spacing,
                         }
                     }
                 }
             };
 
-            let items = items_by_page.remove(&id_str).unwrap_or_default();
+            let items = items_by_page.remove(&raw.id).unwrap_or_default();
 
             let mut page = Page {
-                id: page_id,
-                index,
-                width,
-                height,
+                id: raw.id,
+                index: raw.index,
+                width: raw.width,
+                height: raw.height,
                 background,
                 items,
                 ..Default::default()

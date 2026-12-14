@@ -1,5 +1,45 @@
 //! Comprehensive Unit and Integration Test Suite for Circular Eraser Bézier Slicing in uninote-stroke.
 
+thread_local! {
+    static TRACKING_ACTIVE: Cell<bool> = const { Cell::new(false) };
+    static THREAD_ALLOCS: Cell<usize> = const { Cell::new(0) };
+    static THREAD_BYTES: Cell<usize> = const { Cell::new(0) };
+}
+
+struct TrackingAlloc;
+
+unsafe impl GlobalAlloc for TrackingAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        TRACKING_ACTIVE.with(|active| {
+            if active.get() {
+                THREAD_ALLOCS.with(|c| c.set(c.get() + 1));
+                THREAD_BYTES.with(|b| b.set(b.get() + layout.size()));
+            }
+        });
+        System.alloc(layout)
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        System.dealloc(ptr, layout);
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: TrackingAlloc = TrackingAlloc;
+
+fn track_allocations<R, F: FnOnce() -> R>(f: F) -> (R, usize, usize) {
+    THREAD_ALLOCS.with(|c| c.set(0));
+    THREAD_BYTES.with(|b| b.set(0));
+    TRACKING_ACTIVE.with(|a| a.set(true));
+    let result = f();
+    TRACKING_ACTIVE.with(|a| a.set(false));
+    let count = THREAD_ALLOCS.with(|c| c.get());
+    let bytes = THREAD_BYTES.with(|b| b.get());
+    (result, count, bytes)
+}
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use uninote_stroke::geometry::CubicBezierSegment;
 use uninote_stroke::slice::{
     extract_bezier_subsegment, find_bezier_circle_intersections, reconstruct_sub_stroke,
@@ -1038,4 +1078,347 @@ fn test_slice_stroke_reproducing_screenshot() {
             );
         }
     }
+}
+
+// =========================================================================
+// 7. Regression tests for stroke-geometry findings (SG-02..SG-12)
+// =========================================================================
+
+#[test]
+fn test_regression_reconstructed_bbox_includes_bezier_curvature() {
+    let loop_seg = CubicBezierSegment {
+        p0: (100.0, 100.0),
+        cp1: (100.0, 200.0),
+        cp2: (200.0, 100.0),
+        p1: (100.0, 100.0),
+        width0: 2.0,
+        width1: 2.0,
+    };
+    let stroke = create_test_stroke(11001, &[(100.0, 100.0), (100.0, 100.0)], 2.0);
+    let sub = reconstruct_sub_stroke(&stroke, std::slice::from_ref(&loop_seg), 0.0, 1.0, 11002)
+        .expect("Il loop deve essere ricostruito");
+    let bbox = sub.cached_bbox.expect("bbox presente");
+    for i in 0..=100 {
+        let t = i as f64 / 100.0;
+        let pt = loop_seg.evaluate(t);
+        assert!(
+            pt.0 >= bbox.min_x && pt.0 <= bbox.max_x && pt.1 >= bbox.min_y && pt.1 <= bbox.max_y,
+            "Punto curva ({}, {}) fuori dalla cached_bbox {:?}",
+            pt.0,
+            pt.1,
+            bbox
+        );
+    }
+    assert!(
+        bbox.max_x >= 144.0,
+        "La bbox deve includere il rigonfiamento della curva"
+    );
+}
+
+#[test]
+fn test_regression_dot_and_long_stroke_use_same_geometric_radius() {
+    let style = StrokeStyle::default();
+    let dot = Stroke {
+        id: 11100,
+        style: style.clone(),
+        points: vec![StrokePoint {
+            x: 100.0,
+            y: 100.0,
+            pressure: 0.7,
+            width: 8.0,
+            timestamp_ns: 1_000,
+        }],
+        raw_samples: vec![InputSample::new(
+            (100.0, 100.0),
+            Some(0.7),
+            1_000,
+            DeviceKind::Stylus,
+            InputPhase::Down,
+        )],
+        is_dot: true,
+        mode: PipelineMode::Baseline,
+        cached_bbox: None,
+        cached_bezier: Vec::new(),
+    };
+    let line = create_test_stroke(11101, &[(0.0, 100.0), (200.0, 100.0)], 8.0);
+    // Distanza centerline 12 > raggio 10: entrambi intatti, nonostante half-width 4.
+    let center = (100.0, 112.0);
+    let radius = 10.0;
+    assert_eq!(dot.slice_with_circle(center, radius).len(), 1);
+    let line_res = line.slice_with_circle(center, radius);
+    assert_eq!(line_res.len(), 1);
+    assert_eq!(line_res[0].id, line.id);
+
+    // Con raggio efficace (già comprensivo di half-width) il dot e il tratto si tagliano allo stesso modo.
+    let eff_r = radius + 4.0;
+    assert!(dot.slice_with_circle(center, eff_r).is_empty());
+    assert_eq!(line.slice_with_circle(center, eff_r).len(), 2);
+}
+
+#[test]
+fn test_regression_multipoint_dot_checks_all_samples() {
+    let mut dot = Stroke {
+        id: 11200,
+        style: StrokeStyle::default(),
+        points: vec![
+            StrokePoint {
+                x: 100.0,
+                y: 100.0,
+                pressure: 0.5,
+                width: 3.0,
+                timestamp_ns: 1,
+            },
+            StrokePoint {
+                x: 101.5,
+                y: 100.0,
+                pressure: 0.5,
+                width: 3.0,
+                timestamp_ns: 2,
+            },
+        ],
+        raw_samples: Vec::new(),
+        is_dot: true,
+        mode: PipelineMode::Baseline,
+        cached_bbox: None,
+        cached_bezier: Vec::new(),
+    };
+    dot.recompute_cache();
+
+    // Il cerchio copre solo il secondo campione del dot.
+    assert!(dot.slice_with_circle((101.5, 100.0), 0.5).is_empty());
+    // Il cerchio copre solo il primo campione del dot.
+    assert!(dot.slice_with_circle((100.0, 100.0), 0.5).is_empty());
+    // Lontano da entrambi: intatto.
+    assert_eq!(dot.slice_with_circle((90.0, 100.0), 1.0).len(), 1);
+}
+
+#[test]
+fn test_regression_raw_samples_with_equal_or_duplicate_timestamps() {
+    for (id, timestamps) in [(11300u64, [0u64, 0, 0]), (11301u64, [1u64, 2, 3])] {
+        let mut stroke =
+            create_test_stroke(11400 + id, &[(0.0, 0.0), (100.0, 0.0), (200.0, 0.0)], 2.0);
+        for (i, p) in stroke.points.iter_mut().enumerate() {
+            p.timestamp_ns = timestamps[i];
+        }
+        stroke.raw_samples = stroke
+            .points
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                InputSample::new(
+                    (p.x, p.y),
+                    Some(p.pressure),
+                    if id == 11301 && i == 2 {
+                        timestamps[1]
+                    } else {
+                        p.timestamp_ns
+                    },
+                    DeviceKind::Stylus,
+                    if id == 11301 && i == 1 {
+                        InputPhase::Down
+                    } else {
+                        InputPhase::Move
+                    },
+                )
+            })
+            .collect();
+
+        let frags = stroke.slice_with_circle((100.0, 0.0), 10.0);
+        assert_eq!(frags.len(), 2);
+        for frag in &frags {
+            assert!(frag.raw_samples.len() >= 2);
+            let n = frag.raw_samples.len();
+            for (i, sample) in frag.raw_samples.iter().enumerate() {
+                let expected_phase = if i == 0 {
+                    InputPhase::Down
+                } else if i + 1 == n {
+                    InputPhase::Up
+                } else {
+                    InputPhase::Move
+                };
+                assert_eq!(
+                    sample.phase, expected_phase,
+                    "Fase errata al campione {} di {}",
+                    i, n
+                );
+                // Ogni raw_sample sintetizzato deve giacere sulla geometria del frammento.
+                let min_d = frag
+                    .points
+                    .windows(2)
+                    .map(|w| {
+                        let dx = w[1].x - w[0].x;
+                        let dy = w[1].y - w[0].y;
+                        let l2 = dx * dx + dy * dy;
+                        let t = if l2 > 1e-12 {
+                            (((sample.position.0 - w[0].x) * dx
+                                + (sample.position.1 - w[0].y) * dy)
+                                / l2)
+                                .clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let px = w[0].x + t * dx;
+                        let py = w[0].y + t * dy;
+                        ((sample.position.0 - px).powi(2) + (sample.position.1 - py).powi(2)).sqrt()
+                    })
+                    .fold(f64::MAX, f64::min);
+                assert!(
+                    min_d < 1e-3,
+                    "raw_sample fuori geometria frammento: dist={}",
+                    min_d
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_regression_reconstruct_alignment_widths_and_no_fallback() {
+    // Segmenti allineati (2 segmenti, 3 punti) con curvature e spessori distintivi.
+    let stroke = create_test_stroke(11500, &[(0.0, 0.0), (50.0, 20.0), (100.0, 0.0)], 2.0);
+    let segs = vec![
+        CubicBezierSegment {
+            p0: (0.0, 0.0),
+            cp1: (50.0 / 3.0, 20.0 / 3.0),
+            cp2: (100.0 / 3.0, 40.0 / 3.0),
+            p1: (50.0, 20.0),
+            width0: 1.0,
+            width1: 3.0,
+        },
+        CubicBezierSegment {
+            p0: (50.0, 20.0),
+            cp1: (50.0 + 50.0 / 3.0, 20.0 - 20.0 / 3.0),
+            cp2: (50.0 + 100.0 / 3.0, 20.0 - 40.0 / 3.0),
+            p1: (100.0, 0.0),
+            width0: 3.0,
+            width1: 5.0,
+        },
+    ];
+
+    // t_b = 5e-5 (in [1e-5, 1e-4)): normalizzato sul bordo del segmento senza disallineare i punti.
+    let sub =
+        reconstruct_sub_stroke(&stroke, &segs, 0.0, 1.00005, 11501).expect("sotto-tratto valido");
+    assert_eq!(sub.cached_bezier.len(), sub.points.len().saturating_sub(1));
+    assert_eq!(sub.cached_bezier.len(), 1);
+    assert!(
+        (sub.cached_bezier[0].cp1.0 - segs[0].cp1.0).abs() < 1e-9
+            && (sub.cached_bezier[0].cp1.1 - segs[0].cp1.1).abs() < 1e-9,
+        "La cache non deve essere rigenerata da Catmull-Rom (fallback)"
+    );
+
+    // Larghezza e pressione coerenti con i segmenti e non con i punti originali (width=2).
+    let full =
+        reconstruct_sub_stroke(&stroke, &segs, 0.0, 2.0, 11502).expect("sotto-tratto completo");
+    assert_eq!(full.points.len(), 3);
+    assert_eq!(full.cached_bezier.len(), 2);
+    let expected_widths = [1.0, 3.0, 5.0];
+    for (i, p) in full.points.iter().enumerate() {
+        assert!(
+            (p.width - expected_widths[i]).abs() < 1e-9,
+            "width punto {} = {} attesa {}",
+            i,
+            p.width,
+            expected_widths[i]
+        );
+    }
+    assert!((full.cached_bezier[0].width0 - 1.0).abs() < 1e-9);
+    assert!((full.cached_bezier[0].width1 - 3.0).abs() < 1e-9);
+    assert!((full.cached_bezier[1].width1 - 5.0).abs() < 1e-9);
+}
+
+#[test]
+fn test_regression_nonfinite_segments_and_width_validation() {
+    let mut bad_cp = CubicBezierSegment {
+        p0: (0.0, 0.0),
+        cp1: (f64::NAN, 10.0),
+        cp2: (50.0, 10.0),
+        p1: (100.0, 0.0),
+        width0: 2.0,
+        width1: 2.0,
+    };
+    assert!(find_bezier_circle_intersections(&bad_cp, (50.0, 0.0), 10.0).is_empty());
+    bad_cp.cp1 = (50.0, 10.0);
+    bad_cp.cp2 = (f64::INFINITY, 10.0);
+    assert!(find_bezier_circle_intersections(&bad_cp, (50.0, 0.0), 10.0).is_empty());
+
+    let mut dot = create_test_stroke(11600, &[(100.0, 100.0)], 2.0);
+    dot.is_dot = true;
+    dot.points[0].width = f64::NAN;
+    let res = dot.slice_with_circle((100.0, 100.0), 10.0);
+    assert_eq!(
+        res.len(),
+        1,
+        "Dot con width NaN non deve essere cancellato erroneamente"
+    );
+    assert!(res[0].points.iter().all(|p| p.width.is_nan()));
+
+    let mut line = create_test_stroke(11601, &[(0.0, 0.0), (100.0, 0.0)], 2.0);
+    line.points[0].width = -3.0;
+    let res_line = line.slice_with_circle((50.0, 0.0), 10.0);
+    assert_eq!(res_line.len(), 1);
+
+    let stroke = create_test_stroke(11602, &[(0.0, 0.0), (50.0, 0.0), (100.0, 0.0)], 2.0);
+    let segs = stroke.bezier_segments();
+    let mut bad_points = stroke.clone();
+    bad_points.points[1].width = f64::NAN;
+    assert!(reconstruct_sub_stroke(&bad_points, segs, 0.0, 2.0, 11603).is_none());
+    bad_points.points[1].width = -1.0;
+    assert!(reconstruct_sub_stroke(&bad_points, segs, 0.0, 2.0, 11604).is_none());
+    bad_points.points[1].width = 2.0;
+    bad_points.points[1].pressure = f64::INFINITY;
+    assert!(reconstruct_sub_stroke(&bad_points, segs, 0.0, 2.0, 11605).is_none());
+}
+
+#[test]
+fn test_regression_long_segment_distinct_roots_not_deduplicated() {
+    let stroke = create_test_stroke(11700, &[(0.0, 0.0), (1_000_000.0, 0.0)], 2.0);
+    let seg = &stroke.cached_bezier[0];
+    let roots = find_bezier_circle_intersections(seg, (500_000.0, 0.0), 2.0);
+    assert_eq!(
+        roots.len(),
+        2,
+        "Le due intersezioni fisicamente distinte non devono collassare: {:?}",
+        roots
+    );
+    assert!((roots[0] - 0.499998).abs() < 1e-5);
+    assert!((roots[1] - 0.500002).abs() < 1e-5);
+
+    let frags = stroke.slice_with_circle((500_000.0, 0.0), 2.0);
+    assert_eq!(frags.len(), 2, "Il foro di 4 px deve dividere il tratto");
+    let left_end = frags[0].points.last().unwrap().x;
+    let right_start = frags[1].points.first().unwrap().x;
+    assert!(left_end <= 499_998.5, "left_end={}", left_end);
+    assert!(right_start >= 500_001.5, "right_start={}", right_start);
+    for frag in &frags {
+        for p in &frag.points {
+            let d = ((p.x - 500_000.0).powi(2) + p.y.powi(2)).sqrt();
+            assert!(d >= 2.0 - 0.55, "punto sopravvissuto dentro gomma: d={}", d);
+        }
+    }
+}
+
+#[test]
+fn test_regression_slice_no_intersection_does_not_clone_cached_bezier() {
+    let coords: Vec<(f64, f64)> = (0..50).map(|i| (i as f64 * 4.0, 0.0)).collect();
+    let stroke = create_test_stroke(11800, &coords, 2.0);
+
+    // Il cerchio supera il pre-filtro AABB ma non tocca la curva.
+    let center = (100.0, 2.0);
+    let radius = 1.5;
+
+    let (_, base_allocs, base_bytes) = track_allocations(|| {
+        let cloned = std::hint::black_box(vec![stroke.clone()]);
+        cloned.len()
+    });
+    let (res, allocs, bytes) = track_allocations(|| stroke.slice_with_circle(center, radius));
+    assert_eq!(res.len(), 1);
+    assert_eq!(res[0].id, stroke.id);
+    assert!(
+        allocs <= base_allocs,
+        "Lo slicing senza intersezioni non deve allocare copie temporanee della cache ({allocs} > {base_allocs})"
+    );
+    assert!(
+        bytes <= base_bytes,
+        "Byte allocati extra nello slicing senza intersezioni ({bytes} > {base_bytes})"
+    );
 }

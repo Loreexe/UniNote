@@ -22,6 +22,8 @@ use crate::markdown_renderer::{
 use glib;
 use gtk4::pango;
 use pangocairo;
+use std::cell::RefCell;
+use std::fmt;
 use uninote_core::command::DocCommand;
 use uninote_core::coordinates::{Rect2D, Viewport};
 use uninote_core::model::{Item, ItemId, TextItem, TextLayer, A4_WIDTH_PT};
@@ -67,24 +69,358 @@ fn floor_char_boundary(text: &str, idx: usize) -> usize {
     safe
 }
 
-/// Restituisce la boundary di carattere che precede `idx`, oppure 0.
-fn prev_char_boundary(text: &str, idx: usize) -> usize {
-    let safe = floor_char_boundary(text, idx);
-    text[..safe]
-        .char_indices()
-        .next_back()
-        .map(|(i, _)| i)
-        .unwrap_or(0)
+/// Restituisce true se `c` è un segno combinante o estensione di grapheme cluster.
+fn is_grapheme_extend(c: char) -> bool {
+    let u = c as u32;
+    matches!(
+        u,
+        0x0300..=0x036F
+            | 0x0483..=0x0489
+            | 0x0591..=0x05BD
+            | 0x05BF
+            | 0x05C1..=0x05C2
+            | 0x05C4..=0x05C5
+            | 0x05C7
+            | 0x0610..=0x061A
+            | 0x064B..=0x065F
+            | 0x0670
+            | 0x06D6..=0x06DC
+            | 0x06DF..=0x06E4
+            | 0x06E7..=0x06E8
+            | 0x06EA..=0x06ED
+            | 0x0711
+            | 0x0730..=0x074A
+            | 0x07A6..=0x07B0
+            | 0x07EB..=0x07F3
+            | 0x0816..=0x0819
+            | 0x081B..=0x0823
+            | 0x0825..=0x0827
+            | 0x0829..=0x082D
+            | 0x0859..=0x085B
+            | 0x08D3..=0x0903
+            | 0x093A..=0x093C
+            | 0x0941..=0x094D
+            | 0x0951..=0x0957
+            | 0x0962..=0x0963
+            | 0x0981..=0x0983
+            | 0x09BC
+            | 0x09C1..=0x09C4
+            | 0x09CD
+            | 0x09E2..=0x09E3
+            | 0x0A01..=0x0A03
+            | 0x0A3C
+            | 0x0A41..=0x0A42
+            | 0x0A47..=0x0A48
+            | 0x0A4B..=0x0A4D
+            | 0x0A70..=0x0A71
+            | 0x0A81..=0x0A83
+            | 0x0ABC
+            | 0x0AC1..=0x0AC8
+            | 0x0ACD
+            | 0x0AE2..=0x0AE3
+            | 0x0B01..=0x0B03
+            | 0x0B3C
+            | 0x0B3F
+            | 0x0B41..=0x0B44
+            | 0x0B4D
+            | 0x0B56
+            | 0x0B62..=0x0B63
+            | 0x0B82
+            | 0x0BC0
+            | 0x0BCD
+            | 0x0C00..=0x0C04
+            | 0x0C3E..=0x0C40
+            | 0x0C46..=0x0C48
+            | 0x0C4A..=0x0C4D
+            | 0x0C55..=0x0C56
+            | 0x0C62..=0x0C63
+            | 0x0C81..=0x0C83
+            | 0x0CBC
+            | 0x0CBF
+            | 0x0CC6
+            | 0x0CCC..=0x0CCD
+            | 0x0CE2..=0x0CE3
+            | 0x0D00..=0x0D03
+            | 0x0D3B..=0x0D3C
+            | 0x0D41..=0x0D44
+            | 0x0D4D
+            | 0x0D62..=0x0D63
+            | 0x0D81..=0x0D83
+            | 0x0DCA
+            | 0x0DD2..=0x0DD4
+            | 0x0DD6
+            | 0x0E31
+            | 0x0E34..=0x0E3A
+            | 0x0E47..=0x0E4E
+            | 0x0EB1
+            | 0x0EB4..=0x0EBC
+            | 0x0EC8..=0x0ECD
+            | 0x0F18..=0x0F19
+            | 0x0F35
+            | 0x0F37
+            | 0x0F39
+            | 0x0F71..=0x0F7E
+            | 0x0F80..=0x0F84
+            | 0x0F86..=0x0F87
+            | 0x0F8D..=0x0F97
+            | 0x0F99..=0x0FBC
+            | 0x0FC6
+            | 0x102D..=0x1030
+            | 0x1032..=0x1037
+            | 0x1039..=0x103A
+            | 0x103D..=0x103E
+            | 0x1058..=0x1059
+            | 0x105E..=0x1060
+            | 0x1071..=0x1074
+            | 0x1082
+            | 0x1085..=0x1086
+            | 0x108D
+            | 0x109D
+            | 0x135D..=0x135F
+            | 0x1712..=0x1714
+            | 0x1732..=0x1734
+            | 0x1752..=0x1753
+            | 0x1772..=0x1773
+            | 0x17B4..=0x17B5
+            | 0x17B7..=0x17BD
+            | 0x17C6
+            | 0x17C9..=0x17D3
+            | 0x17DD
+            | 0x180B..=0x180D
+            | 0x1885..=0x1886
+            | 0x18A9
+            | 0x1920..=0x1922
+            | 0x1927..=0x1928
+            | 0x1932
+            | 0x1939..=0x193B
+            | 0x1A17..=0x1A18
+            | 0x1A1B
+            | 0x1A56
+            | 0x1A58..=0x1A5E
+            | 0x1A60
+            | 0x1A62
+            | 0x1A65..=0x1A6C
+            | 0x1A73..=0x1A7C
+            | 0x1A7F
+            | 0x1AB0..=0x1AFF
+            | 0x1B00..=0x1B03
+            | 0x1B34
+            | 0x1B36..=0x1B3A
+            | 0x1B3C
+            | 0x1B42
+            | 0x1B6B..=0x1B73
+            | 0x1B80..=0x1B82
+            | 0x1BA1..=0x1BA2
+            | 0x1BA6..=0x1BA7
+            | 0x1BAA
+            | 0x1BE6
+            | 0x1BE8..=0x1BE9
+            | 0x1BED
+            | 0x1BEF..=0x1BF1
+            | 0x1C2C..=0x1C33
+            | 0x1C36..=0x1C37
+            | 0x1CD0..=0x1CD2
+            | 0x1CD4..=0x1CE0
+            | 0x1CE2..=0x1CE8
+            | 0x1CED
+            | 0x1CF4
+            | 0x1CF8..=0x1CF9
+            | 0x1DC0..=0x1DFF
+            | 0x200C
+            | 0x20D0..=0x20F0
+            | 0x2CEF..=0x2CF1
+            | 0x2D7F
+            | 0x2DE0..=0x2DFF
+            | 0x302A..=0x302F
+            | 0x3099..=0x309A
+            | 0xA66F
+            | 0xA674..=0xA67D
+            | 0xA69E..=0xA69F
+            | 0xA6F0..=0xA6F1
+            | 0xA802
+            | 0xA806
+            | 0xA80B
+            | 0xA825..=0xA826
+            | 0xA8C4..=0xA8C5
+            | 0xA8E0..=0xA8F1
+            | 0xA926..=0xA92D
+            | 0xA947..=0xA951
+            | 0xA980..=0xA982
+            | 0xA9B3
+            | 0xA9B6..=0xA9B9
+            | 0xA9BC
+            | 0xA9E5
+            | 0xAA29..=0xAA2E
+            | 0xAA31..=0xAA32
+            | 0xAA35..=0xAA36
+            | 0xAA43
+            | 0xAA4C
+            | 0xAA7C
+            | 0xAAB0
+            | 0xAAB2..=0xAAB4
+            | 0xAAB7..=0xAAB8
+            | 0xAABE..=0xAABF
+            | 0xAAC1
+            | 0xAAEC..=0xAAED
+            | 0xAAF6
+            | 0xABE5
+            | 0xABE8
+            | 0xABED
+            | 0xFB1E
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+            | 0x101FD
+            | 0x102E0
+            | 0x10376..=0x1037A
+            | 0x10A01..=0x10A03
+            | 0x10A05..=0x10A06
+            | 0x10A0C..=0x10A0F
+            | 0x10A38..=0x10A3A
+            | 0x10A3F
+            | 0x10AE5..=0x10AE6
+            | 0x11001
+            | 0x11038..=0x11046
+            | 0x1107F..=0x11081
+            | 0x110B3..=0x110B6
+            | 0x110B9..=0x110BA
+            | 0x11100..=0x11102
+            | 0x11127..=0x1112B
+            | 0x1112D..=0x11134
+            | 0x11173
+            | 0x11180..=0x11181
+            | 0x111B6..=0x111BE
+            | 0x111CA..=0x111CC
+            | 0x1122F..=0x11231
+            | 0x11234
+            | 0x11236..=0x11237
+            | 0x1123E
+            | 0x112DF
+            | 0x112E3..=0x112EA
+            | 0x11300..=0x11301
+            | 0x1133C
+            | 0x11340
+            | 0x11366..=0x1136C
+            | 0x11370..=0x11374
+            | 0x11438..=0x1143F
+            | 0x11442..=0x11444
+            | 0x11446
+            | 0x114B3..=0x114B8
+            | 0x114BA
+            | 0x114BF..=0x114C0
+            | 0x114C2..=0x114C3
+            | 0x115B2..=0x115B5
+            | 0x115BC..=0x115BD
+            | 0x115BF..=0x115C0
+            | 0x115DC..=0x115DD
+            | 0x11633..=0x1163A
+            | 0x1163D
+            | 0x1163F..=0x11640
+            | 0x116AB
+            | 0x116AD
+            | 0x116B0..=0x116B5
+            | 0x116B7
+            | 0x1171D..=0x1171F
+            | 0x11722..=0x11725
+            | 0x11727..=0x1172B
+            | 0x11C30..=0x11C36
+            | 0x11C38..=0x11C3D
+            | 0x11C3F
+            | 0x11C92..=0x11CA7
+            | 0x11CAA..=0x11CB0
+            | 0x11CB2..=0x11CB3
+            | 0x11CB5..=0x11CB6
+            | 0x16AF0..=0x16AF4
+            | 0x16B30..=0x16B36
+            | 0x16F8F..=0x16F92
+            | 0x1BC9D..=0x1BC9E
+            | 0x1D167..=0x1D169
+            | 0x1D17B..=0x1D182
+            | 0x1D185..=0x1D18B
+            | 0x1D1AA..=0x1D1AD
+            | 0x1D242..=0x1D244
+            | 0x1DA00..=0x1DA36
+            | 0x1DA3B..=0x1DA6C
+            | 0x1DA75
+            | 0x1DA84
+            | 0x1DA9B..=0x1DA9F
+            | 0x1DAA1..=0x1DAAF
+            | 0x1E000..=0x1E006
+            | 0x1E008..=0x1E018
+            | 0x1E01B..=0x1E021
+            | 0x1E023..=0x1E024
+            | 0x1E026..=0x1E02A
+            | 0x1E8D0..=0x1E8D6
+            | 0x1E944..=0x1E94A
+            | 0x1F3FB..=0x1F3FF
+            | 0xE0020..=0xE007F
+            | 0xE0100..=0xE01EF
+    )
 }
 
-/// Restituisce la boundary di carattere che segue `idx`, oppure la fine del buffer.
-fn next_char_boundary(text: &str, idx: usize) -> usize {
-    let safe = floor_char_boundary(text, idx);
-    text[safe..]
-        .chars()
-        .next()
-        .map(|c| safe + c.len_utf8())
-        .unwrap_or(safe)
+fn is_regional_indicator(c: char) -> bool {
+    matches!(c as u32, 0x1F1E6..=0x1F1FF)
+}
+
+/// Restituisce la boundary di grapheme cluster che segue `idx`.
+fn next_grapheme_boundary(text: &str, idx: usize) -> usize {
+    let start = floor_char_boundary(text, idx);
+    if start >= text.len() {
+        return start;
+    }
+    let Some(first) = text[start..].chars().next() else {
+        return start;
+    };
+    let mut end = start + first.len_utf8();
+
+    // CRLF è un singolo cluster.
+    if first == '\r' && text[end..].starts_with('\n') {
+        end += 1;
+    }
+
+    // Le bandiere sono coppie di Regional Indicator.
+    if is_regional_indicator(first) {
+        if let Some(second) = text[end..].chars().next() {
+            if is_regional_indicator(second) {
+                end += second.len_utf8();
+            }
+        }
+    }
+
+    while let Some(c) = text[end..].chars().next() {
+        if c == '\u{200D}' {
+            // ZWJ unisce il glifo successivo nella stessa sequenza emoji.
+            end += c.len_utf8();
+            if let Some(next) = text[end..].chars().next() {
+                end += next.len_utf8();
+            }
+            continue;
+        }
+        if is_grapheme_extend(c) {
+            end += c.len_utf8();
+            continue;
+        }
+        break;
+    }
+    end.min(text.len())
+}
+
+/// Restituisce la boundary di grapheme cluster che precede `idx`, oppure 0.
+fn prev_grapheme_boundary(text: &str, idx: usize) -> usize {
+    let target = floor_char_boundary(text, idx);
+    if target == 0 {
+        return 0;
+    }
+    let mut pos = 0;
+    let mut last = 0;
+    while pos < target {
+        last = pos;
+        let next = next_grapheme_boundary(text, pos);
+        if next >= target || next == pos {
+            return last;
+        }
+        pos = next;
+    }
+    last
 }
 
 /// Verifica che tutti i componenti del rettangolo siano finiti.
@@ -176,11 +512,24 @@ thread_local! {
     static SHARED_FONT_MAP: pango::FontMap = pangocairo::FontMap::new();
 }
 
+struct CachedLayout {
+    buffer: String,
+    width_bits: u64,
+    font_bits: u64,
+    layout: pango::Layout,
+}
+
+struct CachedHeight {
+    buffer: String,
+    width_bits: u64,
+    font_bits: u64,
+    height: f64,
+}
+
 /// Macchina a stati dell'editing testuale inline.
 ///
 /// Tutti i campi sono pubblici perché il canvas li interroga direttamente per il
 /// rendering (cursore, geometria, colore) e per gli aggiornamenti del lampeggio.
-#[derive(Debug)]
 pub struct InlineTextEditor {
     pub is_active: bool,
     pub page_index: usize,
@@ -199,6 +548,36 @@ pub struct InlineTextEditor {
     pub original_text: String,
     pub original_bbox: Rect,
     pub original_z_index: i64,
+    /// z-index da assegnare a una nuova casella Normal (impostato dal canvas con
+    /// `max_z + 1`); se assente resta il default storico 1.
+    pub pending_new_z_index: Option<u64>,
+    layout_cache: RefCell<Option<CachedLayout>>,
+    metrics_cache: RefCell<Option<CachedHeight>>,
+}
+
+impl fmt::Debug for InlineTextEditor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InlineTextEditor")
+            .field("is_active", &self.is_active)
+            .field("page_index", &self.page_index)
+            .field("page_id", &self.page_id)
+            .field("target_item_id", &self.target_item_id)
+            .field("layer", &self.layer)
+            .field("buffer", &self.buffer)
+            .field("cursor_byte_idx", &self.cursor_byte_idx)
+            .field("anchor_doc_x", &self.anchor_doc_x)
+            .field("anchor_doc_y", &self.anchor_doc_y)
+            .field("width", &self.width)
+            .field("font_size", &self.font_size)
+            .field("text_color", &self.text_color)
+            .field("caret_visible", &self.caret_visible)
+            .field("blink_source_id", &self.blink_source_id)
+            .field("original_text", &self.original_text)
+            .field("original_bbox", &self.original_bbox)
+            .field("original_z_index", &self.original_z_index)
+            .field("pending_new_z_index", &self.pending_new_z_index)
+            .finish()
+    }
 }
 
 impl InlineTextEditor {
@@ -222,6 +601,9 @@ impl InlineTextEditor {
             original_text: String::new(),
             original_bbox: Rect::new(0.0, 0.0, 0.0, 0.0),
             original_z_index: 0,
+            pending_new_z_index: None,
+            layout_cache: RefCell::new(None),
+            metrics_cache: RefCell::new(None),
         }
     }
 
@@ -259,6 +641,9 @@ impl InlineTextEditor {
             original_text: String::new(),
             original_bbox: Rect::new(anchor.0, anchor.1, anchor.0 + safe_width, anchor.1),
             original_z_index: 0,
+            pending_new_z_index: None,
+            layout_cache: RefCell::new(None),
+            metrics_cache: RefCell::new(None),
         };
         editor.original_bbox = editor.current_bbox();
         editor
@@ -403,6 +788,9 @@ impl InlineTextEditor {
             original_text: text.to_string(),
             original_bbox: normalized,
             original_z_index: 0,
+            pending_new_z_index: None,
+            layout_cache: RefCell::new(None),
+            metrics_cache: RefCell::new(None),
         };
         if !rect_is_finite(&normalized) {
             editor.original_bbox = editor.current_bbox();
@@ -447,16 +835,16 @@ impl InlineTextEditor {
         if idx == 0 {
             return false;
         }
-        let start = prev_char_boundary(&self.buffer, idx);
+        let start = prev_grapheme_boundary(&self.buffer, idx);
         self.buffer.replace_range(start..idx, "");
         self.cursor_byte_idx = start;
         true
     }
 
-    /// Cancella il carattere successivo al cursore (delete).
+    /// Cancella il grapheme cluster successivo al cursore (delete).
     pub fn delete_next(&mut self) -> bool {
         let idx = self.normalized_cursor();
-        let end = next_char_boundary(&self.buffer, idx);
+        let end = next_grapheme_boundary(&self.buffer, idx);
         if end == idx {
             return false;
         }
@@ -464,20 +852,20 @@ impl InlineTextEditor {
         true
     }
 
-    /// Sposta il cursore di un carattere a sinistra.
+    /// Sposta il cursore di un grapheme cluster a sinistra.
     pub fn move_left(&mut self) -> bool {
         let idx = self.normalized_cursor();
         if idx == 0 {
             return false;
         }
-        self.cursor_byte_idx = prev_char_boundary(&self.buffer, idx);
+        self.cursor_byte_idx = prev_grapheme_boundary(&self.buffer, idx);
         true
     }
 
-    /// Sposta il cursore di un carattere a destra.
+    /// Sposta il cursore di un grapheme cluster a destra.
     pub fn move_right(&mut self) -> bool {
         let idx = self.normalized_cursor();
-        let next = next_char_boundary(&self.buffer, idx);
+        let next = next_grapheme_boundary(&self.buffer, idx);
         if next == idx {
             return false;
         }
@@ -485,22 +873,31 @@ impl InlineTextEditor {
         true
     }
 
-    /// Porta il cursore all'inizio del buffer.
+    /// Porta il cursore all'inizio della riga logica corrente.
     pub fn move_home(&mut self) -> bool {
-        if self.normalized_cursor() == 0 {
+        let cursor = self.normalized_cursor();
+        let line_start = self.buffer[..cursor]
+            .rfind('\n')
+            .map(|pos| pos + 1)
+            .unwrap_or(0);
+        if cursor == line_start {
             return false;
         }
-        self.cursor_byte_idx = 0;
+        self.cursor_byte_idx = line_start;
         true
     }
 
-    /// Porta il cursore in fondo al buffer.
+    /// Porta il cursore alla fine della riga logica corrente.
     pub fn move_end(&mut self) -> bool {
-        let len = self.buffer.len();
-        if self.normalized_cursor() == len {
+        let cursor = self.normalized_cursor();
+        let line_end = self.buffer[cursor..]
+            .find('\n')
+            .map(|pos| cursor + pos)
+            .unwrap_or(self.buffer.len());
+        if cursor == line_end {
             return false;
         }
-        self.cursor_byte_idx = len;
+        self.cursor_byte_idx = line_end;
         true
     }
 
@@ -575,20 +972,45 @@ impl InlineTextEditor {
 
     /// Crea un layout Pango configurato come il rendering di `markdown_renderer`:
     /// font sans-serif alla dimensione corrente, larghezza utile e wrap `WordChar`.
+    ///
+    /// Il layout viene memorizzato in cache e riutilizzato finché buffer, larghezza
+    /// utile e dimensione del font non cambiano.
     pub fn create_layout(&self) -> pango::Layout {
-        SHARED_FONT_MAP.with(|font_map| {
+        let width = self.layout_width_pt();
+        let font_size = self.safe_font_size();
+        let width_bits = width.to_bits();
+        let font_bits = font_size.to_bits();
+        {
+            let cache = self.layout_cache.borrow();
+            if let Some(cached) = cache.as_ref() {
+                if cached.buffer == self.buffer
+                    && cached.width_bits == width_bits
+                    && cached.font_bits == font_bits
+                {
+                    return cached.layout.clone();
+                }
+            }
+        }
+        let layout = SHARED_FONT_MAP.with(|font_map| {
             let context = pango::Context::new();
             context.set_font_map(Some(font_map));
             let layout = pango::Layout::new(&context);
             let mut desc = pango::FontDescription::new();
             desc.set_family("sans-serif");
-            desc.set_size((self.safe_font_size() * pango::SCALE as f64).round() as i32);
+            desc.set_size((font_size * pango::SCALE as f64).round() as i32);
             layout.set_font_description(Some(&desc));
             layout.set_text(&self.buffer);
-            layout.set_width((self.layout_width_pt() * pango::SCALE as f64).round() as i32);
+            layout.set_width((width * pango::SCALE as f64).round() as i32);
             layout.set_wrap(pango::WrapMode::WordChar);
             layout
-        })
+        });
+        *self.layout_cache.borrow_mut() = Some(CachedLayout {
+            buffer: self.buffer.clone(),
+            width_bits,
+            font_bits,
+            layout: layout.clone(),
+        });
+        layout
     }
 
     /// Rettangolo del cursore in coordinate documento, calcolato sul layout corrente.
@@ -702,13 +1124,34 @@ impl InlineTextEditor {
     /// Durante l'editing il testo è mostrato letteralmente (nessuna trasformazione
     /// Markdown/LaTeX), quindi l'altezza segue lo stesso layout Pango del caret.
     pub fn reflow_height(&self) -> f64 {
-        let height =
-            measure_plain_text_height(&self.buffer, self.safe_font_size(), self.safe_width());
-        if height.is_finite() && height > 0.0 {
-            height
+        let width = self.safe_width();
+        let font_size = self.safe_font_size();
+        let width_bits = width.to_bits();
+        let font_bits = font_size.to_bits();
+        {
+            let cache = self.metrics_cache.borrow();
+            if let Some(cached) = cache.as_ref() {
+                if cached.buffer == self.buffer
+                    && cached.width_bits == width_bits
+                    && cached.font_bits == font_bits
+                {
+                    return cached.height;
+                }
+            }
+        }
+        let measured = measure_plain_text_height(&self.buffer, font_size, width);
+        let height = if measured.is_finite() && measured > 0.0 {
+            measured
         } else {
             EMPTY_BUFFER_HEIGHT_PT
-        }
+        };
+        *self.metrics_cache.borrow_mut() = Some(CachedHeight {
+            buffer: self.buffer.clone(),
+            width_bits,
+            font_bits,
+            height,
+        });
+        height
     }
 
     /// Bounding box corrente dell'editor in coordinate documento.
@@ -771,7 +1214,7 @@ impl InlineTextEditor {
             None => self.new_item_z_index() as i64,
         };
         TextItem::with_id(
-            Uuid::new_v4(),
+            Uuid::nil(),
             self.page_id,
             plain_edit_preview_text(&self.buffer),
             self.current_bbox(),
@@ -784,12 +1227,20 @@ impl InlineTextEditor {
         )
     }
 
-    /// z-index di un nuovo elemento: 0 per il layer di fondo, 1 per le caselle normali.
+    /// Imposta lo z-index per una nuova casella `Normal` (es. `max_z + 1` della pagina).
+    ///
+    /// Per il layer `Underlay` resta comunque 0. L'elemento esistente mantiene
+    /// invece `original_z_index`.
+    pub fn set_new_item_z_index(&mut self, z_index: u64) {
+        self.pending_new_z_index = Some(z_index);
+    }
+
+    /// z-index di un nuovo elemento: 0 per il layer di fondo, override o 1 per le caselle normali.
     fn new_item_z_index(&self) -> u64 {
         if self.layer == TextLayer::Underlay {
             0
         } else {
-            1
+            self.pending_new_z_index.unwrap_or(1)
         }
     }
 
@@ -838,7 +1289,7 @@ impl InlineTextEditor {
     /// Il canvas deve controllare questo caso prima di `commit_command` e usare
     /// `DocCommand::EraseItems` con lo snapshot dell'elemento originale.
     pub fn should_prune_on_commit(&self) -> bool {
-        self.target_item_id.is_some() && self.buffer_is_blank()
+        self.target_item_id.is_some() && self.buffer_is_blank() && self.buffer != self.original_text
     }
 
     /// Riporta l'editor allo stato inattivo iniziale.

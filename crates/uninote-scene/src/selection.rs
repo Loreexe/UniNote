@@ -1,221 +1,65 @@
 //! Accelerated application-level selection engine with 2D R-Tree spatial pre-filtering.
 
-use std::collections::HashSet;
-use uninote_core::model::{ItemId, ItemKind, Page};
+use uninote_core::model::{Item, ItemId, ItemKind, Page};
 use uninote_stroke::selection::{
     is_stroke_selected_by_lasso, is_stroke_selected_by_rect, point_in_polygon,
 };
 use uninote_stroke::types::Rect;
 
+use crate::display_list::{spatial_index_is_usable, with_spatial_candidates, PageItemLookup};
+
+#[inline]
+fn rect_is_finite(rect: &Rect) -> bool {
+    rect.min_x.is_finite()
+        && rect.min_y.is_finite()
+        && rect.max_x.is_finite()
+        && rect.max_y.is_finite()
+}
+
 /// Determina se un'immagine è selezionata da un rettangolo di selezione.
 ///
-/// Regola geometrica: l'immagine è selezionata se il rettangolo di selezione la racchiude interamente,
-/// oppure se si intersecano/sovrappongono.
+/// Regola geometrica: l'immagine è selezionata se il rettangolo di selezione la racchiude interamente
+/// oppure se si intersecano/sovrappongono (la sovrapposizione include la sovrapposizione parziale
+/// e il semplice contatto sui bordi).
 pub fn is_image_selected_by_rect(image: &uninote_core::model::ImageItem, rect: &Rect) -> bool {
-    let norm_rect = rect.normalized();
-    let img_bbox = image.bbox.normalized();
-    norm_rect.contains_rect(&img_bbox) || norm_rect.intersects_rect(&img_bbox)
+    is_rect_selected_by_rect(&image.bbox, rect)
 }
 
 /// Determina se un bounding box generico è selezionato da un rettangolo di selezione.
+///
+/// Semantica: sovrapposizione o inclusione (equivalenti a `intersects`). Gli input
+/// non finiti non selezionano nulla.
 pub fn is_rect_selected_by_rect(bbox: &Rect, rect: &Rect) -> bool {
+    if !rect_is_finite(bbox) || !rect_is_finite(rect) {
+        return false;
+    }
     let norm_rect = rect.normalized();
     let norm_b = bbox.normalized();
-    norm_rect.contains_rect(&norm_b) || norm_rect.intersects_rect(&norm_b)
+    norm_rect.intersects_rect(&norm_b)
 }
 
-/// Determina se un bounding box generico è selezionato da un poligono di lazo.
-pub fn is_rect_selected_by_lasso(bbox: &Rect, polygon: &[(f64, f64)]) -> bool {
-    if polygon.len() < 3 {
-        return false;
-    }
-    let norm_b = bbox.normalized();
-    let center_x = (norm_b.min_x + norm_b.max_x) * 0.5;
-    let center_y = (norm_b.min_y + norm_b.max_y) * 0.5;
-
-    if point_in_polygon(center_x, center_y, polygon) {
-        return true;
-    }
-
-    let corners = [
-        (norm_b.min_x, norm_b.min_y),
-        (norm_b.max_x, norm_b.min_y),
-        (norm_b.max_x, norm_b.max_y),
-        (norm_b.min_x, norm_b.max_y),
-    ];
-    for (cx, cy) in corners {
-        if point_in_polygon(cx, cy, polygon) {
-            return true;
-        }
-    }
-
-    for &(px, py) in polygon {
-        if norm_b.contains_point(px, py) {
-            return true;
-        }
-    }
-
-    false
+/// Poligono di lazo pre-validato con AABB precomputato.
+struct LassoShape<'a> {
+    polygon: &'a [(f64, f64)],
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
 }
 
-/// Determina se un'immagine è selezionata da un poligono di lazo.
-///
-/// Regola geometrica: il centro dell'immagine o almeno uno dei 4 vertici cade all'interno del poligono,
-/// oppure almeno uno dei vertici del poligono cade all'interno del bounding box dell'immagine.
-pub fn is_image_selected_by_lasso(
-    image: &uninote_core::model::ImageItem,
-    polygon: &[(f64, f64)],
-) -> bool {
-    if polygon.len() < 3 {
-        return false;
-    }
-    let img_bbox = image.bbox.normalized();
-    let center_x = (img_bbox.min_x + img_bbox.max_x) * 0.5;
-    let center_y = (img_bbox.min_y + img_bbox.max_y) * 0.5;
-
-    if point_in_polygon(center_x, center_y, polygon) {
-        return true;
-    }
-
-    let corners = [
-        (img_bbox.min_x, img_bbox.min_y),
-        (img_bbox.max_x, img_bbox.min_y),
-        (img_bbox.max_x, img_bbox.max_y),
-        (img_bbox.min_x, img_bbox.max_y),
-    ];
-    for (cx, cy) in corners {
-        if point_in_polygon(cx, cy, polygon) {
-            return true;
+impl<'a> LassoShape<'a> {
+    fn new(polygon: &'a [(f64, f64)]) -> Option<Self> {
+        if polygon.len() < 3 {
+            return None;
         }
-    }
-
-    for &(px, py) in polygon {
-        if img_bbox.contains_point(px, py) {
-            return true;
-        }
-    }
-
-    false
-}
-
-/// Unifica una sequenza di bounding box in un singolo AABB opzionale.
-#[inline]
-fn combine_selection_bboxes(bboxes: &[Rect]) -> Option<Rect> {
-    if bboxes.is_empty() {
-        None
-    } else {
-        let mut u = bboxes[0];
-        for b in &bboxes[1..] {
-            u = u.union(b);
-        }
-        Some(u)
-    }
-}
-
-/// Motore di selezione accelerato a livello applicativo con pre-filtraggio spaziale R-Tree.
-pub struct AppSelectionEngine;
-
-impl AppSelectionEngine {
-    /// Selezione rettangolare accelerata tramite pre-filtraggio su `PageSpatialIndex`.
-    pub fn select_rect(page: &Page, rect: &Rect) -> (Vec<ItemId>, Option<Rect>) {
-        let norm_rect = rect.normalized();
-        if norm_rect.width() < 2.0 && norm_rect.height() < 2.0 {
-            return (Vec::new(), None);
-        }
-
-        // Se l'indice spaziale non è vuoto, pre-filtra tramite l'inviluppo rettangolare
-        if !page.spatial_index.is_empty() {
-            let candidates = page.spatial_index.locate_in_envelope(
-                norm_rect.min_x,
-                norm_rect.min_y,
-                norm_rect.max_x,
-                norm_rect.max_y,
-            );
-            if candidates.is_empty() {
-                return (Vec::new(), None);
-            }
-
-            let candidate_set: HashSet<u64> = candidates.iter().map(|c| c.item_id).collect();
-            let mut selected_ids = Vec::new();
-            let mut selected_bboxes = Vec::new();
-
-            for item in &page.items {
-                if !candidate_set.contains(&item.id) {
-                    continue;
-                }
-                match &item.kind {
-                    ItemKind::Stroke(ref s) => {
-                        if is_stroke_selected_by_rect(s, &norm_rect) {
-                            selected_ids.push(item.id);
-                            if let Some(bbox) = s.bounding_box() {
-                                selected_bboxes.push(bbox);
-                            }
-                        }
-                    }
-                    ItemKind::Image(ref img) => {
-                        if is_image_selected_by_rect(img, &norm_rect) {
-                            selected_ids.push(item.id);
-                            selected_bboxes.push(img.bbox.normalized());
-                        }
-                    }
-                    ItemKind::Text(ref text) => {
-                        if is_rect_selected_by_rect(&text.bbox, &norm_rect) {
-                            selected_ids.push(item.id);
-                            selected_bboxes.push(text.bbox.normalized());
-                        }
-                    }
-                }
-            }
-
-            let bbox = combine_selection_bboxes(&selected_bboxes);
-            (selected_ids, bbox)
-        } else {
-            // Fallback trasparente su scansione lineare se l'indice spaziale non è popolato
-            let mut selected_ids = Vec::new();
-            let mut selected_bboxes = Vec::new();
-
-            for item in &page.items {
-                match &item.kind {
-                    ItemKind::Stroke(ref s) => {
-                        if is_stroke_selected_by_rect(s, &norm_rect) {
-                            selected_ids.push(item.id);
-                            if let Some(bbox) = s.bounding_box() {
-                                selected_bboxes.push(bbox);
-                            }
-                        }
-                    }
-                    ItemKind::Image(ref img) => {
-                        if is_image_selected_by_rect(img, &norm_rect) {
-                            selected_ids.push(item.id);
-                            selected_bboxes.push(img.bbox.normalized());
-                        }
-                    }
-                    ItemKind::Text(ref text) => {
-                        if is_rect_selected_by_rect(&text.bbox, &norm_rect) {
-                            selected_ids.push(item.id);
-                            selected_bboxes.push(text.bbox.normalized());
-                        }
-                    }
-                }
-            }
-
-            let bbox = combine_selection_bboxes(&selected_bboxes);
-            (selected_ids, bbox)
-        }
-    }
-
-    /// Selezione lazo accelerata tramite pre-filtraggio AABB su `PageSpatialIndex`.
-    pub fn select_lasso(page: &Page, poly: &[(f64, f64)]) -> (Vec<ItemId>, Option<Rect>) {
-        if poly.len() < 3 {
-            return (Vec::new(), None);
-        }
-
-        // Calcola AABB del poligono lazo
         let mut min_x = f64::INFINITY;
         let mut min_y = f64::INFINITY;
         let mut max_x = f64::NEG_INFINITY;
         let mut max_y = f64::NEG_INFINITY;
-        for &(px, py) in poly {
+        for &(px, py) in polygon {
+            if !px.is_finite() || !py.is_finite() {
+                return None;
+            }
             if px < min_x {
                 min_x = px;
             }
@@ -229,86 +73,227 @@ impl AppSelectionEngine {
                 max_y = py;
             }
         }
-
         if !min_x.is_finite() || !min_y.is_finite() || !max_x.is_finite() || !max_y.is_finite() {
+            return None;
+        }
+        Some(Self {
+            polygon,
+            min_x,
+            min_y,
+            max_x,
+            max_y,
+        })
+    }
+
+    #[inline]
+    fn aabb(&self) -> Rect {
+        Rect::new(self.min_x, self.min_y, self.max_x, self.max_y)
+    }
+}
+
+#[inline]
+fn orientation(a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> f64 {
+    (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
+}
+
+#[inline]
+fn on_segment(a: (f64, f64), b: (f64, f64), p: (f64, f64)) -> bool {
+    p.0 >= a.0.min(b.0) && p.0 <= a.0.max(b.0) && p.1 >= a.1.min(b.1) && p.1 <= a.1.max(b.1)
+}
+
+/// Verifica l'intersezione tra due segmenti (inclusi estremi e casi collineari).
+fn segments_intersect(a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64)) -> bool {
+    let o1 = orientation(a, b, c);
+    let o2 = orientation(a, b, d);
+    let o3 = orientation(c, d, a);
+    let o4 = orientation(c, d, b);
+
+    if ((o1 > 0.0 && o2 < 0.0) || (o1 < 0.0 && o2 > 0.0))
+        && ((o3 > 0.0 && o4 < 0.0) || (o3 < 0.0 && o4 > 0.0))
+    {
+        return true;
+    }
+    (o1 == 0.0 && on_segment(a, b, c))
+        || (o2 == 0.0 && on_segment(a, b, d))
+        || (o3 == 0.0 && on_segment(c, d, a))
+        || (o4 == 0.0 && on_segment(c, d, b))
+}
+
+/// Verifica se un rettangolo normalizzato e un lazo si intersecano o si sovrappongono.
+fn lasso_selects_rect(shape: &LassoShape<'_>, norm_b: Rect) -> bool {
+    if !rect_is_finite(&norm_b) {
+        return false;
+    }
+    // Pre-filtro AABB poligono-bbox.
+    if shape.max_x < norm_b.min_x
+        || shape.min_x > norm_b.max_x
+        || shape.max_y < norm_b.min_y
+        || shape.min_y > norm_b.max_y
+    {
+        return false;
+    }
+
+    let polygon = shape.polygon;
+    let center_x = (norm_b.min_x + norm_b.max_x) * 0.5;
+    let center_y = (norm_b.min_y + norm_b.max_y) * 0.5;
+    if point_in_polygon(center_x, center_y, polygon) {
+        return true;
+    }
+
+    let corners = [
+        (norm_b.min_x, norm_b.min_y),
+        (norm_b.max_x, norm_b.min_y),
+        (norm_b.max_x, norm_b.max_y),
+        (norm_b.min_x, norm_b.max_y),
+    ];
+    for &(cx, cy) in &corners {
+        if point_in_polygon(cx, cy, polygon) {
+            return true;
+        }
+    }
+
+    for &(px, py) in polygon {
+        if px >= norm_b.min_x && px <= norm_b.max_x && py >= norm_b.min_y && py <= norm_b.max_y {
+            return true;
+        }
+    }
+
+    // Intersezione lato-rettangolo: copre il caso di lazo sottile che attraversa
+    // il bbox senza includere centro/angoli/vertici.
+    let edges = [
+        (corners[0], corners[1]),
+        (corners[1], corners[2]),
+        (corners[2], corners[3]),
+        (corners[3], corners[0]),
+    ];
+    let n = polygon.len();
+    let mut prev = polygon[n - 1];
+    for &cur in polygon {
+        for &(e0, e1) in &edges {
+            if segments_intersect(prev, cur, e0, e1) {
+                return true;
+            }
+        }
+        prev = cur;
+    }
+
+    false
+}
+
+/// Determina se un bounding box generico è selezionato da un poligono di lazo.
+///
+/// Regola geometrica: centro o almeno un vertice del bbox nel poligono, oppure
+/// almeno un vertice del poligono nel bbox, oppure intersezione tra un lato del
+/// poligono e un lato del bbox.
+pub fn is_rect_selected_by_lasso(bbox: &Rect, polygon: &[(f64, f64)]) -> bool {
+    let Some(shape) = LassoShape::new(polygon) else {
+        return false;
+    };
+    lasso_selects_rect(&shape, bbox.normalized())
+}
+
+/// Determina se un'immagine è selezionata da un poligono di lazo.
+///
+/// Delega alla stessa regola geometrica usata per i bounding box generici.
+pub fn is_image_selected_by_lasso(
+    image: &uninote_core::model::ImageItem,
+    polygon: &[(f64, f64)],
+) -> bool {
+    is_rect_selected_by_lasso(&image.bbox, polygon)
+}
+
+/// Esegue una selezione sugli elementi candidati (indice spaziale o fallback lineare),
+/// accumulando direttamente l'unione dei bounding box senza allocazioni intermedie.
+fn select_with<F>(page: &Page, query: Rect, mut select_bbox: F) -> (Vec<ItemId>, Option<Rect>)
+where
+    F: FnMut(&Item) -> Option<Rect>,
+{
+    let use_index = spatial_index_is_usable(page);
+    with_spatial_candidates(page, query, use_index, |candidates| {
+        let lookup = PageItemLookup::new(page);
+        let mut selected_ids = Vec::new();
+        let mut union_bbox: Option<Rect> = None;
+        for spatial in candidates {
+            let Some(item) = lookup.resolve(spatial) else {
+                continue;
+            };
+            if let Some(bbox) = select_bbox(item) {
+                selected_ids.push(item.id);
+                let bbox = bbox.normalized();
+                union_bbox = Some(match union_bbox {
+                    Some(u) => u.union(&bbox),
+                    None => bbox,
+                });
+            }
+        }
+        (selected_ids, union_bbox)
+    })
+}
+
+/// Motore di selezione accelerato a livello applicativo con pre-filtraggio spaziale R-Tree.
+pub struct AppSelectionEngine;
+
+impl AppSelectionEngine {
+    /// Selezione rettangolare accelerata tramite pre-filtraggio su `PageSpatialIndex`.
+    pub fn select_rect(page: &Page, rect: &Rect) -> (Vec<ItemId>, Option<Rect>) {
+        let norm_rect = rect.normalized();
+        if norm_rect.width() < 2.0 && norm_rect.height() < 2.0 {
             return (Vec::new(), None);
         }
 
-        if !page.spatial_index.is_empty() {
-            let candidates = page
-                .spatial_index
-                .locate_in_envelope(min_x, min_y, max_x, max_y);
-            if candidates.is_empty() {
-                return (Vec::new(), None);
-            }
-
-            let candidate_set: HashSet<u64> = candidates.iter().map(|c| c.item_id).collect();
-            let mut selected_ids = Vec::new();
-            let mut selected_bboxes = Vec::new();
-
-            for item in &page.items {
-                if !candidate_set.contains(&item.id) {
-                    continue;
-                }
-                match &item.kind {
-                    ItemKind::Stroke(ref s) => {
-                        if is_stroke_selected_by_lasso(s, poly) {
-                            selected_ids.push(item.id);
-                            if let Some(bbox) = s.bounding_box() {
-                                selected_bboxes.push(bbox);
-                            }
-                        }
-                    }
-                    ItemKind::Image(ref img) => {
-                        if is_image_selected_by_lasso(img, poly) {
-                            selected_ids.push(item.id);
-                            selected_bboxes.push(img.bbox.normalized());
-                        }
-                    }
-                    ItemKind::Text(ref text) => {
-                        if is_rect_selected_by_lasso(&text.bbox, poly) {
-                            selected_ids.push(item.id);
-                            selected_bboxes.push(text.bbox.normalized());
-                        }
-                    }
+        select_with(page, norm_rect, |item| match &item.kind {
+            ItemKind::Stroke(s) => {
+                if is_stroke_selected_by_rect(s, &norm_rect) {
+                    s.bounding_box()
+                } else {
+                    None
                 }
             }
-
-            let bbox = combine_selection_bboxes(&selected_bboxes);
-            (selected_ids, bbox)
-        } else {
-            // Fallback trasparente su scansione lineare se l'indice spaziale non è popolato
-            let mut selected_ids = Vec::new();
-            let mut selected_bboxes = Vec::new();
-
-            for item in &page.items {
-                match &item.kind {
-                    ItemKind::Stroke(ref s) => {
-                        if is_stroke_selected_by_lasso(s, poly) {
-                            selected_ids.push(item.id);
-                            if let Some(bbox) = s.bounding_box() {
-                                selected_bboxes.push(bbox);
-                            }
-                        }
-                    }
-                    ItemKind::Image(ref img) => {
-                        if is_image_selected_by_lasso(img, poly) {
-                            selected_ids.push(item.id);
-                            selected_bboxes.push(img.bbox.normalized());
-                        }
-                    }
-                    ItemKind::Text(ref text) => {
-                        if is_rect_selected_by_lasso(&text.bbox, poly) {
-                            selected_ids.push(item.id);
-                            selected_bboxes.push(text.bbox.normalized());
-                        }
-                    }
+            ItemKind::Image(img) => {
+                if is_image_selected_by_rect(img, &norm_rect) {
+                    Some(img.bbox.normalized())
+                } else {
+                    None
                 }
             }
+            ItemKind::Text(text) => {
+                if is_rect_selected_by_rect(&text.bbox, &norm_rect) {
+                    Some(text.bbox.normalized())
+                } else {
+                    None
+                }
+            }
+        })
+    }
 
-            let bbox = combine_selection_bboxes(&selected_bboxes);
-            (selected_ids, bbox)
-        }
+    /// Selezione lazo accelerata tramite pre-filtraggio AABB su `PageSpatialIndex`.
+    pub fn select_lasso(page: &Page, poly: &[(f64, f64)]) -> (Vec<ItemId>, Option<Rect>) {
+        let Some(shape) = LassoShape::new(poly) else {
+            return (Vec::new(), None);
+        };
+        select_with(page, shape.aabb(), |item| match &item.kind {
+            ItemKind::Stroke(s) => {
+                if is_stroke_selected_by_lasso(s, poly) {
+                    s.bounding_box()
+                } else {
+                    None
+                }
+            }
+            ItemKind::Image(img) => {
+                if lasso_selects_rect(&shape, img.bbox.normalized()) {
+                    Some(img.bbox.normalized())
+                } else {
+                    None
+                }
+            }
+            ItemKind::Text(text) => {
+                if lasso_selects_rect(&shape, text.bbox.normalized()) {
+                    Some(text.bbox.normalized())
+                } else {
+                    None
+                }
+            }
+        })
     }
 }
 
@@ -363,7 +348,13 @@ impl HandleId {
     }
 
     /// Calcola la coordinata del punto perno fisso (anchor) in coordinate documento dato l'AABB.
+    ///
+    /// Il bounding box viene normalizzato; per bbox non finite restituisce un perno neutro
+    /// finito `(0.0, 0.0)`.
     pub fn anchor_point(&self, bbox: &Rect) -> (f64, f64) {
+        let Some(bbox) = finite_normalized_rect(bbox) else {
+            return (0.0, 0.0);
+        };
         let mid_x = (bbox.min_x + bbox.max_x) / 2.0;
         let mid_y = (bbox.min_y + bbox.max_y) / 2.0;
         match self {
@@ -379,7 +370,12 @@ impl HandleId {
     }
 
     /// Calcola la posizione della maniglia in coordinate documento dato l'AABB.
+    ///
+    /// Il bounding box viene normalizzato; per bbox non finite restituisce `(0.0, 0.0)`.
     pub fn position(&self, bbox: &Rect) -> (f64, f64) {
+        let Some(bbox) = finite_normalized_rect(bbox) else {
+            return (0.0, 0.0);
+        };
         let mid_x = (bbox.min_x + bbox.max_x) / 2.0;
         let mid_y = (bbox.min_y + bbox.max_y) / 2.0;
         match self {
@@ -392,6 +388,16 @@ impl HandleId {
             HandleId::BottomLeft => (bbox.min_x, bbox.max_y),
             HandleId::LeftMiddle => (bbox.min_x, mid_y),
         }
+    }
+}
+
+/// Normalizza un rettangolo solo se tutte le coordinate sono finite.
+#[inline]
+fn finite_normalized_rect(bbox: &Rect) -> Option<Rect> {
+    if rect_is_finite(bbox) {
+        Some(bbox.normalized())
+    } else {
+        None
     }
 }
 
@@ -426,31 +432,64 @@ pub fn compute_scale_factors(
     cur_doc_pt: (f64, f64),
     lock_aspect: bool,
 ) -> ((f64, f64), (f64, f64)) {
-    let (ox, oy) = handle.anchor_point(bbox);
-    let (p0_x, p0_y) = handle.position(bbox);
+    let Some(bbox) = finite_normalized_rect(bbox) else {
+        return ((0.0, 0.0), (1.0, 1.0));
+    };
+
+    let (ox, oy) = handle.anchor_point(&bbox);
+    if !ox.is_finite() || !oy.is_finite() {
+        return ((0.0, 0.0), (1.0, 1.0));
+    }
+    if !cur_doc_pt.0.is_finite() || !cur_doc_pt.1.is_finite() {
+        return ((ox, oy), (1.0, 1.0));
+    }
+
+    let (p0_x, p0_y) = handle.position(&bbox);
     let v0_x = p0_x - ox;
     let v0_y = p0_y - oy;
     let v_x = cur_doc_pt.0 - ox;
     let v_y = cur_doc_pt.1 - oy;
 
-    let w0 = (bbox.max_x - bbox.min_x).abs().max(1e-4);
-    let h0 = (bbox.max_y - bbox.min_y).abs().max(1e-4);
+    // Dimensioni reali della bbox (già normalizzata). Gli assi con dimensione
+    // trascurabile vengono considerati degeneri: non si applica `MIN_DIMENSION / eps`
+    // né si propaga un fattore enorme all'altro asse con `lock_aspect`.
+    const DEGENERATE_EPS: f64 = 1e-4;
+    let w0 = bbox.max_x - bbox.min_x;
+    let h0 = bbox.max_y - bbox.min_y;
+    let w_degenerate = w0 <= DEGENERATE_EPS;
+    let h_degenerate = h0 <= DEGENERATE_EPS;
 
     let (mut sx, mut sy) = match handle {
         HandleId::LeftMiddle => {
-            let factor = (bbox.max_x - cur_doc_pt.0) / w0;
+            let factor = if w_degenerate {
+                1.0
+            } else {
+                (bbox.max_x - cur_doc_pt.0) / w0
+            };
             (factor, 1.0)
         }
         HandleId::RightMiddle => {
-            let factor = (cur_doc_pt.0 - bbox.min_x) / w0;
+            let factor = if w_degenerate {
+                1.0
+            } else {
+                (cur_doc_pt.0 - bbox.min_x) / w0
+            };
             (factor, 1.0)
         }
         HandleId::TopMiddle => {
-            let factor = (bbox.max_y - cur_doc_pt.1) / h0;
+            let factor = if h_degenerate {
+                1.0
+            } else {
+                (bbox.max_y - cur_doc_pt.1) / h0
+            };
             (1.0, factor)
         }
         HandleId::BottomMiddle => {
-            let factor = (cur_doc_pt.1 - bbox.min_y) / h0;
+            let factor = if h_degenerate {
+                1.0
+            } else {
+                (cur_doc_pt.1 - bbox.min_y) / h0
+            };
             (1.0, factor)
         }
         HandleId::TopLeft | HandleId::TopRight | HandleId::BottomRight | HandleId::BottomLeft => {
@@ -460,8 +499,16 @@ pub fn compute_scale_factors(
                 let uniform_scale = if len_sq > 1e-6 { dot / len_sq } else { 1.0 };
                 (uniform_scale, uniform_scale)
             } else {
-                let factor_x = if v0_x.abs() > 1e-4 { v_x / v0_x } else { 1.0 };
-                let factor_y = if v0_y.abs() > 1e-4 { v_y / v0_y } else { 1.0 };
+                let factor_x = if v0_x.abs() > DEGENERATE_EPS {
+                    v_x / v0_x
+                } else {
+                    1.0
+                };
+                let factor_y = if v0_y.abs() > DEGENERATE_EPS {
+                    v_y / v0_y
+                } else {
+                    1.0
+                };
                 (factor_x, factor_y)
             }
         }
@@ -480,7 +527,7 @@ pub fn compute_scale_factors(
     match handle {
         HandleId::LeftMiddle | HandleId::RightMiddle => {
             sx = sx.max(MIN_SCALE);
-            if w0 * sx < MIN_DIMENSION {
+            if !w_degenerate && w0 * sx < MIN_DIMENSION {
                 sx = MIN_DIMENSION / w0;
             }
             sy = 1.0;
@@ -488,17 +535,17 @@ pub fn compute_scale_factors(
         HandleId::TopMiddle | HandleId::BottomMiddle => {
             sx = 1.0;
             sy = sy.max(MIN_SCALE);
-            if h0 * sy < MIN_DIMENSION {
+            if !h_degenerate && h0 * sy < MIN_DIMENSION {
                 sy = MIN_DIMENSION / h0;
             }
         }
         HandleId::TopLeft | HandleId::TopRight | HandleId::BottomRight | HandleId::BottomLeft => {
             sx = sx.max(MIN_SCALE);
             sy = sy.max(MIN_SCALE);
-            if w0 * sx < MIN_DIMENSION {
+            if !w_degenerate && w0 * sx < MIN_DIMENSION {
                 sx = MIN_DIMENSION / w0;
             }
-            if h0 * sy < MIN_DIMENSION {
+            if !h_degenerate && h0 * sy < MIN_DIMENSION {
                 sy = MIN_DIMENSION / h0;
             }
             if lock_aspect {

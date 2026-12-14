@@ -1,12 +1,19 @@
 #!/usr/bin/env python3
 """
 Script di generazione deterministica degli asset del logo e delle icone FreeDesktop/XDG di UniNote.
-Genera le icone SVG scalabili, simboliche e i formati PNG raster (16, 32, 48, 64, 128, 256, 512),
-oltre agli asset ufficiali per GitHub (avatar e social preview card 1280x640).
+Genera le icone SVG scalabili, simboliche, i formati PNG raster (16, 32, 48, 64, 128, 256, 512),
+l'icona Windows multi-size (.ico) e gli asset ufficiali per GitHub (avatar e social preview card).
+
+Dipendenze: Python 3 con il binding Cairo (`python3-cairo` su Debian/Ubuntu/Arch,
+`pycairo` su PyPI). Le icone sono già versionate nel repository: questo script serve solo
+per rigenerarle esplicitamente con `make icons` e non viene eseguito dai target di packaging.
+La copia opzionale degli asset in una cartella esterna si attiva impostando la variabile
+d'ambiente UNINOTE_ICON_ARTIFACT_DIR.
 """
 
 import math
 import os
+import struct
 import shutil
 import cairo
 
@@ -233,6 +240,39 @@ def generate_header_banner(output_path):
 
     surface.write_to_png(output_path)
 
+def generate_ico(output_path, png_paths):
+    """Crea un file ICO multi-risoluzione con entry PNG (formato supportato da Windows Vista+)."""
+    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+    images = []
+    for png_path in png_paths:
+        with open(png_path, "rb") as fh:
+            data = fh.read()
+        if data[:8] != b"\x89PNG\r\n\x1a\n":
+            raise ValueError(f"PNG non valido: {png_path}")
+        width, height = struct.unpack(">II", data[16:24])
+        if width != height or width <= 0 or width > 256:
+            raise ValueError(f"Dimensione icona non supportata per ICO: {width}x{height}")
+        images.append((width, data))
+
+    header = struct.pack("<HHH", 0, 1, len(images))
+    offset = 6 + 16 * len(images)
+    entries = []
+    blobs = []
+    for size, data in images:
+        dim = 0 if size == 256 else size
+        entries.append(
+            struct.pack("<BBBBHHII", dim, dim, 0, 0, 1, 32, len(data), offset)
+        )
+        blobs.append(data)
+        offset += len(data)
+
+    with open(output_path, "wb") as out:
+        out.write(header)
+        for entry in entries:
+            out.write(entry)
+        for blob in blobs:
+            out.write(blob)
+
 def main():
     base_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
     print(f"Generazione icone UniNote in {base_dir}...")
@@ -264,6 +304,15 @@ def main():
             generate_png(res, mime_png)
             print(f"[OK] MimeType PNG {res}x{res}: {mime_png}")
 
+    # Icona Windows multi-risoluzione (.ico) dai PNG appena generati
+    ico_path = os.path.join(base_dir, "data/icons/windows/uninote.ico")
+    ico_sources = [
+        os.path.join(base_dir, f"data/icons/hicolor/{res}x{res}/apps/org.uninote.UniNote.png")
+        for res in [16, 32, 48, 64, 128, 256]
+    ]
+    generate_ico(ico_path, ico_sources)
+    print(f"[OK] Windows ICO: {ico_path}")
+
     # 3. Branding GitHub
     avatar_path = os.path.join(base_dir, "docs/branding/avatar.png")
     generate_png(512, avatar_path)
@@ -277,14 +326,14 @@ def main():
     generate_header_banner(header_path)
     print(f"[OK] Header Banner: {header_path}")
 
-    # Copia nella cartella artefatti per visualizzazione diretta
-    artifact_dir = "/home/cachylore/.gemini/antigravity/brain/88a9d6e4-0f51-46a3-a216-bfa05c324f00"
-    if os.path.isdir(artifact_dir):
+    # Copia opzionale in una cartella artefatti indicata dall'ambiente
+    artifact_dir = os.environ.get("UNINOTE_ICON_ARTIFACT_DIR", "").strip()
+    if artifact_dir and os.path.isdir(artifact_dir):
         shutil.copy(avatar_path, os.path.join(artifact_dir, "avatar.png"))
         shutil.copy(preview_path, os.path.join(artifact_dir, "social_preview.png"))
         shutil.copy(header_path, os.path.join(artifact_dir, "uninote_header.png"))
         shutil.copy(os.path.join(base_dir, "data/icons/hicolor/256x256/apps/org.uninote.UniNote.png"), os.path.join(artifact_dir, "logo_256.png"))
-        print(f"[OK] Asset copiati nell'artefatto per visualizzazione immediata!")
+        print("[OK] Asset copiati nella cartella UNINOTE_ICON_ARTIFACT_DIR.")
 
     print("\nTutti gli asset del logo e delle icone generati con successo!")
 

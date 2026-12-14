@@ -1,8 +1,10 @@
 app-id: org.uninote.UniNote
 runtime: org.gnome.Platform
-runtime-version: '49'
+runtime-version: '47'
 sdk: org.gnome.Sdk
 command: uninote
+cleanup:
+  - /rust-toolchain
 
 build-options:
   env:
@@ -20,7 +22,8 @@ finish-args:
   - --device=dri
   # Default notes directory access in XDG Documents
   - --filesystem=xdg-documents/UniNote:create
-  - --filesystem=xdg-documents/UniNote
+  # Consentito per la verifica aggiornamenti tramite API GitHub (Impostazioni)
+  - --share=network
   # Theming and portals
   - --filesystem=xdg-config/gtk-4.0:ro
   - --talk-name=org.freedesktop.portal.FileChooser
@@ -45,34 +48,33 @@ modules:
         url: https://poppler.freedesktop.org/poppler-24.08.0.tar.xz
         sha256: 97453fbddf0c9a9eafa0ea45ac710d3d49bcf23a62e864585385d3c0b4403174
 
-  # Il runtime GNOME 49 include Rust 1.98.1, ma latex-rust 3.0.3 richiede
-  # rustc >= 1.99. Installiamo una toolchain Rust corrente in /app solo per la
-  # compilazione e la rimuoviamo dal bundle alla fine del modulo uninote.
+  # Il runtime GNOME 47 include una toolchain Rust precedente a quella richiesta
+  # da latex-rust 3.0.3 (rustc >= 1.99). Scarichiamo la toolchain 1.100.1 con
+  # checksum verificato e la rimuoviamo dal bundle tramite cleanup.
   - name: rust-toolchain
     buildsystem: simple
     build-options:
       # Non strippare né comprimere la toolchain: libLLVM.so verrebbe corrotto.
       strip: false
       no-debuginfo: true
-      build-args:
-        - --share=network
     build-commands:
       - mkdir -p /app/rust-toolchain
-      - curl -sSfL https://static.rust-lang.org/dist/rust-1.100.1-x86_64-unknown-linux-gnu.tar.xz -o rust-toolchain.tar.xz
-      - tar -xf rust-toolchain.tar.xz
       - ./rust-1.100.1-x86_64-unknown-linux-gnu/install.sh --prefix=/app/rust-toolchain --disable-ldconfig
+    sources:
+      - type: archive
+        url: https://static.rust-lang.org/dist/rust-1.100.1-x86_64-unknown-linux-gnu.tar.xz
+        sha256: cf0d1dc00dbccc0bc63ec0bdb3da8bafe3e969cb3fbfa36dc5e6205467a50fea
 
   - name: uninote
     buildsystem: simple
     build-options:
       prepend-path: /app/rust-toolchain/bin
-      build-args:
-        - --share=network
       env:
         CARGO_HOME: /run/build/uninote/cargo
+        CARGO_NET_OFFLINE: 'true'
         CARGO_TARGET_DIR: /run/build/uninote/target
     build-commands:
-      - cargo build --release --manifest-path Cargo.toml -p uninote-app
+      - cargo build --release --locked --offline --manifest-path Cargo.toml -p uninote-app
       - install -Dm755 /run/build/uninote/target/release/uninote /app/bin/uninote
       - install -Dm644 data/org.uninote.UniNote.desktop /app/share/applications/org.uninote.UniNote.desktop
       - install -Dm644 data/org.uninote.UniNote.metainfo.xml /app/share/metainfo/org.uninote.UniNote.metainfo.xml
@@ -93,7 +95,17 @@ modules:
           fi
         done
       - install -Dm644 LICENSE /app/share/licenses/org.uninote.UniNote/LICENSE
-      - rm -rf /app/rust-toolchain
     sources:
       - type: dir
         path: ../../
+        skip:
+          - .git
+          - .cargo
+          - .agents
+          - .uninote-wiki
+          - dist
+          - build
+          - target
+          - design
+          - docs
+      - cargo-sources.json

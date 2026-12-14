@@ -148,6 +148,10 @@ impl AcademicDatasetGenerator {
     pub fn generate_notebook(&mut self, scale: AcademicScale) -> Document {
         let total_target = scale.target_strokes();
         let mut doc = Document::new_notebook("Appunti Accademici Universitari");
+        if total_target == 0 {
+            // Invariante: un documento notebook contiene sempre almeno una pagina.
+            return doc;
+        }
         doc.pages.clear();
 
         let mut generated_so_far = 0;

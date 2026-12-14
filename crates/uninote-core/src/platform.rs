@@ -137,9 +137,20 @@ impl RasterImage {
     /// Costruisce un'immagine validando che il buffer contenga esattamente
     /// `width * height * 4` byte.
     pub fn from_rgba(width: u32, height: u32, rgba: Vec<u8>) -> Result<Self, PdfError> {
-        let expected = (width as usize)
-            .checked_mul(height as usize)
-            .and_then(|pixels| pixels.checked_mul(4))
+        if width == 0 || height == 0 {
+            return Err(PdfError::Render(format!(
+                "dimensioni raster non valide: {width}x{height}"
+            )));
+        }
+        let stride = usize::try_from(width)
+            .ok()
+            .and_then(|w| w.checked_mul(4))
+            .ok_or_else(|| PdfError::Render("dimensioni raster troppo grandi".to_string()))?;
+        let expected = stride
+            .checked_mul(
+                usize::try_from(height)
+                    .map_err(|_| PdfError::Render("dimensioni raster troppo grandi".to_string()))?,
+            )
             .ok_or_else(|| PdfError::Render("dimensioni raster troppo grandi".to_string()))?;
         if rgba.len() != expected {
             return Err(PdfError::Render(format!(
@@ -150,7 +161,7 @@ impl RasterImage {
         Ok(Self {
             width,
             height,
-            stride: width as usize * 4,
+            stride,
             rgba,
         })
     }

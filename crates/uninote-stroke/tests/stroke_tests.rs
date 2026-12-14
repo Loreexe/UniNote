@@ -628,23 +628,32 @@ fn test_tail_trimming_on_stroke_finish() {
         InputPhase::Move,
     ));
 
-    // Move con pressione di stacco quasi nulla (p = 0.005) generata in fase di follow-through aereo
-    builder.process_sample(InputSample::new(
+    // Move finale a pressione grezza esattamente alla soglia (0.065): accettato dalla pipeline,
+    // ma il filtro One Euro ha ancora pressione filtrata alta (lag). Il tail trimming deve
+    // usare la pressione grezza e rifilare il punto in finish (SC-08/SC-21).
+    let last_pt = builder.process_sample(InputSample::new(
         (40.0, 10.0),
-        Some(0.005),
+        Some(0.065),
         3_000_000,
         DeviceKind::Stylus,
         InputPhase::Move,
     ));
+    assert!(last_pt.is_some(), "Move a p=0.065 deve essere accettato");
+    assert!(
+        last_pt.unwrap().pressure > 0.1,
+        "La pressione filtrata deve mostrare lag rispetto alla pressione grezza"
+    );
 
-    // Finish deve rifilare via il punto a pressione <= 0.015
+    // Finish deve rifilare via il punto finale usando la pressione grezza (SC-08).
     let stroke = builder.finish();
     assert_eq!(
         stroke.points.len(),
         2,
-        "Il punto di follow-through aereo con p <= 0.015 deve essere rifilato"
+        "Il punto finale a pressione grezza <= soglia deve essere rifilato"
     );
     assert_eq!(stroke.points.last().unwrap().x, 20.0);
+    assert_eq!(stroke.raw_samples.len(), 2);
+    assert_eq!(stroke.raw_samples.last().unwrap().position.0, 20.0);
 }
 
 #[test]

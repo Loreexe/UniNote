@@ -181,14 +181,27 @@ fn test_adversarial_tokenize_fuzz_random_permutations() {
 fn test_adversarial_parse_text_blocks_display_math_edges() {
     let raw_unclosed = "$$\n\\int_0^\\infty e^{-x} dx\nnon chiusa";
     let blocks1 = parse_text_blocks(raw_unclosed, 14.0);
-    assert_eq!(blocks1.len(), 1);
-    match &blocks1[0] {
-        ParsedBlock::MathDisplay { latex } => {
-            assert!(latex.contains(r"\int_0^\infty"));
-            assert!(latex.contains("non chiusa"));
-        }
-        _ => panic!("Expected MathDisplay block"),
-    }
+    assert!(
+        blocks1
+            .iter()
+            .all(|b| !matches!(b, ParsedBlock::MathDisplay { .. })),
+        "Un $$ non chiuso non deve inghiottire il resto del documento come formula"
+    );
+    let text1: String = blocks1
+        .iter()
+        .filter_map(|b| match b {
+            ParsedBlock::Paragraph { spans, .. } => Some(
+                spans
+                    .iter()
+                    .map(|s| s.content().to_string())
+                    .collect::<String>(),
+            ),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text1.contains(r"\int_0^\infty"));
+    assert!(text1.contains("non chiusa"));
 
     let raw_empty_display = "$$$$\nTesto successivo";
     let blocks2 = parse_text_blocks(raw_empty_display, 14.0);

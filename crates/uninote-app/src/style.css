@@ -13,7 +13,6 @@
 @define-color dms_on_primary_container #BFE8FF;
 @define-color dms_accent_mint #79D9A5;
 @define-color dms_accent_coral #FFB4AB;
-@define-color dms_accent_gold #FFD875;
 @define-color dms_text_primary #D9E4EB;
 @define-color dms_text_secondary #8E999F;
 
@@ -106,6 +105,14 @@ window.uninote-settings-window.light-theme list.boxed-list {
 
 .light-theme .dms-dashboard {
     background-color: @dms_surface_light;
+}
+
+.dms-dashboard-brand {
+    padding: 2px 4px;
+}
+
+.dms-dashboard-grid {
+    background-color: transparent;
 }
 
 /* Pillole flottanti (Floating Islands & Docks) */
@@ -1161,34 +1168,6 @@ scale.dms-pill-scale trough {
     color: @dms_text_secondary_light;
 }
 
-.dms-btn-new-folder {
-    min-height: 28px;
-    padding: 2px 8px;
-    border-radius: 6px;
-    font-size: 12px;
-    font-weight: 600;
-    background-color: transparent;
-    color: @dms_primary;
-    border: 1px solid transparent;
-    transition: all 120ms ease-in-out;
-}
-
-.dms-btn-new-folder:hover {
-    background-color: @dms_surface_container_highest;
-    border-color: @dms_outline_variant;
-    color: @dms_primary;
-}
-
-.light-theme .dms-btn-new-folder {
-    color: @dms_primary_light;
-}
-
-.light-theme .dms-btn-new-folder:hover {
-    background-color: @dms_surface_container_high_light;
-    border-color: @dms_outline_variant_light;
-    color: @dms_primary_light;
-}
-
 .dms-sidebar-scroll {
     background-color: transparent;
 }
@@ -1546,6 +1525,12 @@ scale.dms-pill-scale trough {
     box-shadow: 0 1px 4px rgba(23, 33, 38, 0.06);
 }
 
+.light-theme .dms-header-btn-icon:hover {
+    background-color: @dms_surface_container_highest_light;
+    border-color: @dms_outline_variant_light;
+    transform: translateY(-1px);
+}
+
 /* 2. Barra di Ricerca DMS Centrata */
 .dms-search-entry {
     min-height: 36px;
@@ -1724,6 +1709,11 @@ progressbar.dms-pressure-bar text {
     color: @dms_text_primary_light;
 }
 
+.dms-shortcut-entry {
+    min-height: 32px;
+    font-family: monospace;
+}
+
 .dms-dropdown {
     min-height: 36px;
     border-radius: 8px;
@@ -1736,6 +1726,28 @@ progressbar.dms-pressure-bar text {
     background-color: @dms_surface_container_high_light;
     border-color: @dms_outline_light;
     color: @dms_text_primary_light;
+}
+
+/* Messaggi di errore nei dialoghi (creazione/rinomina cartelle e documenti) */
+.dms-dialog-error {
+    color: @dms_accent_coral;
+    font-size: 12.5px;
+    font-weight: 600;
+    padding: 2px 0;
+}
+
+.light-theme .dms-dialog-error {
+    color: #BA1A1A;
+}
+
+.dms-tool-error {
+    color: @dms_accent_coral;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+.light-theme .dms-tool-error {
+    color: #BA1A1A;
 }
 
 .dms-btn-primary {
@@ -1761,6 +1773,11 @@ progressbar.dms-pressure-bar text {
     color: @dms_on_primary_light;
 }
 
+.light-theme .dms-btn-primary:hover {
+    background-color: #007ca7;
+    transform: translateY(-1px);
+}
+
 .dms-btn-secondary {
     min-height: 36px;
     border-radius: 8px;
@@ -1781,6 +1798,11 @@ progressbar.dms-pressure-bar text {
     background-color: @dms_surface_container_high_light;
     border-color: @dms_outline_light;
     color: @dms_text_primary_light;
+}
+
+.light-theme .dms-btn-secondary:hover {
+    background-color: @dms_surface_container_highest_light;
+    border-color: @dms_outline_variant_light;
 }
 
 /* 7. Card Selezione Formato e Carta (CreateDocumentDialog) */
@@ -1871,6 +1893,18 @@ progressbar.dms-pressure-bar text {
     border: 1px solid rgba(121, 217, 165, 0.3);
 }
 
+.dms-format-badge.badge-pdf {
+    background-color: rgba(255, 180, 171, 0.16);
+    color: @dms_accent_coral;
+    border: 1px solid rgba(255, 180, 171, 0.3);
+}
+
+.light-theme .dms-format-badge.badge-pdf {
+    background-color: rgba(186, 26, 26, 0.1);
+    color: #BA1A1A;
+    border-color: rgba(186, 26, 26, 0.25);
+}
+
 .light-theme .dms-format-badge.badge-notebook {
     background-color: rgba(0, 102, 139, 0.12);
     color: @dms_primary_light;
@@ -1895,6 +1929,7 @@ progressbar.dms-pressure-bar text {
 
 .dms-btn-new-folder {
     min-height: 34px;
+    padding: 2px 8px;
     border-radius: 8px;
     background-color: transparent;
     border: 1px dashed @dms_outline_variant;
@@ -1907,6 +1942,7 @@ progressbar.dms-pressure-bar text {
 .dms-btn-new-folder:hover {
     background-color: rgba(109, 210, 255, 0.1);
     border-color: @dms_primary;
+    color: @dms_primary;
 }
 
 .light-theme .dms-btn-new-folder {
@@ -1917,6 +1953,7 @@ progressbar.dms-pressure-bar text {
 .light-theme .dms-btn-new-folder:hover {
     background-color: rgba(0, 102, 139, 0.08);
     border-color: @dms_primary_light;
+    color: @dms_primary_light;
 }
 
 .dms-popover-item {

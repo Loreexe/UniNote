@@ -19,10 +19,14 @@ makedepends=(
     'cargo'
     'git'
 )
+checkdepends=(
+    'xorg-server-xvfb'
+)
 provides=('uninote')
 conflicts=('uninote')
 options=('!lto')
 source=("uninote::git+$url.git#branch=main")
+# Sorgente VCS (git): il checksum del tarball non è applicabile.
 sha256sums=('SKIP')
 
 pkgver() {
@@ -48,7 +52,10 @@ build() {
 
 check() {
     cd uninote
-    cargo test --frozen --workspace
+    # I test GUI richiedono un display virtuale e i budget di performance richiedono
+    # esecuzione serializzata, come nella CI Linux.
+    xvfb-run --auto-servernum cargo test --frozen --workspace -- \
+        --test-threads=1 --skip test_t1_25_wiki_freshness_and_governance_contract
 }
 
 package() {

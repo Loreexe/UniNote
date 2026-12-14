@@ -1,6 +1,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use uninote_stroke::geometry::CubicBezierSegment;
+use uninote_stroke::geometry::{catmull_rom_to_bezier, CubicBezierSegment};
+use uninote_stroke::pipeline::StrokeBuilder;
 use uninote_stroke::types::{
     DeviceKind, InputPhase, InputSample, PipelineMode, Stroke, StrokePoint, StrokeStyle,
 };
@@ -402,4 +403,100 @@ fn test_stroke_translate_preserves_bezier_continuity_and_tangents_10k_cycles() {
             cross
         );
     }
+}
+
+#[test]
+fn test_catmull_rom_c1_tangent_magnitude_with_clamp_active() {
+    // Punti a spigolo che attivano il clamp overshoot (SC-14/SC-21).
+    let pts = vec![
+        StrokePoint {
+            x: 0.0,
+            y: 0.0,
+            pressure: 0.5,
+            width: 2.0,
+            timestamp_ns: 1,
+        },
+        StrokePoint {
+            x: 10.0,
+            y: 0.0,
+            pressure: 0.5,
+            width: 2.0,
+            timestamp_ns: 2,
+        },
+        StrokePoint {
+            x: 10.1,
+            y: 50.0,
+            pressure: 0.5,
+            width: 2.0,
+            timestamp_ns: 3,
+        },
+        StrokePoint {
+            x: 10.2,
+            y: 50.1,
+            pressure: 0.5,
+            width: 2.0,
+            timestamp_ns: 4,
+        },
+    ];
+    let segments = catmull_rom_to_bezier(&pts);
+    assert_eq!(segments.len(), 3);
+    for i in 0..segments.len() - 1 {
+        let a = &segments[i];
+        let b = &segments[i + 1];
+        let incoming = (a.p1.0 - a.cp2.0, a.p1.1 - a.cp2.1);
+        let outgoing = (b.cp1.0 - b.p0.0, b.cp1.1 - b.p0.1);
+        assert!(
+            (incoming.0 - outgoing.0).abs() < 1e-9 && (incoming.1 - outgoing.1).abs() < 1e-9,
+            "C1 vettoriale violata al giunto {i}: incoming={incoming:?} outgoing={outgoing:?}"
+        );
+    }
+}
+
+#[test]
+fn test_live_builder_cache_populated_and_rendering_reads_zero_alloc() {
+    let mut builder =
+        StrokeBuilder::new(77, StrokeStyle::default(), PipelineMode::CatmullRomSpline);
+    builder.process_sample(InputSample::new(
+        (0.0, 0.0),
+        Some(0.5),
+        1_000_000,
+        DeviceKind::Stylus,
+        InputPhase::Down,
+    ));
+    assert!(builder.stroke.cached_bezier.is_empty());
+
+    for i in 1..=40 {
+        let x = i as f64 * 3.0;
+        let y = (i as f64 * 0.3).sin() * 15.0;
+        builder.process_sample(InputSample::new(
+            (x, y),
+            Some(0.6),
+            (i as u64 + 1) * 1_000_000,
+            DeviceKind::Stylus,
+            InputPhase::Move,
+        ));
+        assert_eq!(
+            builder.stroke.cached_bezier.len(),
+            builder.stroke.points.len() - 1,
+            "La cache Bézier live deve essere aggiornata a ogni Move (SC-17)"
+        );
+        assert_eq!(
+            builder.stroke.cached_bezier,
+            catmull_rom_to_bezier(&builder.stroke.points),
+            "La cache incrementale deve coincidere con il ricalcolo canonico"
+        );
+    }
+
+    // Il percorso di rendering live (bezier_segments + bounding_box) non deve allocare.
+    let (reads, allocs, bytes) = track_allocations(|| {
+        let mut count = 0usize;
+        for _ in 0..1_000 {
+            count += builder.stroke.bezier_segments().len();
+            let _ = builder.stroke.bounding_box();
+        }
+        count
+    });
+    assert_eq!(reads, 40 * 1_000);
+    assert_eq!(allocs, 0);
+    assert_eq!(bytes, 0);
 }

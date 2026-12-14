@@ -22,10 +22,10 @@ if ! command -v flatpak-builder >/dev/null 2>&1; then
 fi
 
 # Verifica o installa runtime/sdk GNOME se mancante
-if ! flatpak info org.gnome.Sdk//49 >/dev/null 2>&1 && ! flatpak info --user org.gnome.Sdk//49 >/dev/null 2>&1; then
-    echo "-> Rilevato SDK GNOME 49 mancante. Tentativo di installazione da Flathub..."
-    flatpak install --user -y flathub org.gnome.Platform//49 org.gnome.Sdk//49 || {
-        echo "AVVISO: Impossibile scaricare SDK GNOME 49. Se hai una versione diversa, aggiorna il manifest."
+if ! flatpak info org.gnome.Sdk//47 >/dev/null 2>&1 && ! flatpak info --user org.gnome.Sdk//47 >/dev/null 2>&1; then
+    echo "-> Rilevato SDK GNOME 47 mancante. Tentativo di installazione da Flathub..."
+    flatpak install --user -y flathub org.gnome.Platform//47 org.gnome.Sdk//47 || {
+        echo "AVVISO: Impossibile scaricare SDK GNOME 47. Se hai una versione diversa, aggiorna il manifest."
     }
 fi
 
@@ -37,7 +37,11 @@ flatpak-builder --force-clean --user --disable-rofiles-fuse \
     "${MANIFEST}"
 
 echo "-> Generazione bundle standalone .flatpak..."
-flatpak build-bundle "${REPO_DIR}" "${BUNDLE_FILE}" "${APP_ID}"
+# --runtime-repo rende il bundle autosufficiente: flatpak install recupera il
+# runtime GNOME 47 dal remoto Flathub configurato senza passaggi manuali.
+flatpak build-bundle \
+    --runtime-repo=https://flathub.org/repo/flathub.flatpakrepo \
+    "${REPO_DIR}" "${BUNDLE_FILE}" "${APP_ID}"
 
 echo "=== Bundle Flatpak generato con successo! ==="
 echo "File: ${BUNDLE_FILE}"

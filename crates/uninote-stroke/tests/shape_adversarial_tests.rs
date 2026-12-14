@@ -933,3 +933,163 @@ fn test_high_density_stroke_performance_stress() {
         elapsed
     );
 }
+
+// =========================================================================
+// 7. Regression tests for shape findings (SG-14, SG-20, SG-23)
+// =========================================================================
+
+fn polygon_edge_points(corners: &[(f64, f64)], per_edge: usize) -> Vec<(f64, f64)> {
+    let mut pts = Vec::new();
+    for i in 0..corners.len() {
+        let a = corners[i];
+        let b = corners[(i + 1) % corners.len()];
+        for s in 0..per_edge {
+            let t = s as f64 / per_edge as f64;
+            pts.push((a.0 + t * (b.0 - a.0), a.1 + t * (b.1 - a.1)));
+        }
+    }
+    pts.push(corners[0]);
+    pts
+}
+
+#[test]
+fn test_regression_regular_polygons_not_recognized_as_ellipses() {
+    // Parallelogramma 60°/120° (edge-sampled)
+    let parallelogram = [(50.0, 100.0), (150.0, 100.0), (180.0, 48.0), (80.0, 48.0)];
+    for (name, pts) in [
+        ("parallelogramma", polygon_edge_points(&parallelogram, 10)),
+        (
+            "pentagono",
+            polygon_edge_points(
+                &(0..5)
+                    .map(|i| {
+                        let a = 2.0 * PI * i as f64 / 5.0;
+                        (100.0 + 50.0 * a.cos(), 100.0 + 50.0 * a.sin())
+                    })
+                    .collect::<Vec<_>>(),
+                10,
+            ),
+        ),
+        (
+            "esagono",
+            polygon_edge_points(
+                &(0..6)
+                    .map(|i| {
+                        let a = 2.0 * PI * i as f64 / 6.0;
+                        (100.0 + 50.0 * a.cos(), 100.0 + 50.0 * a.sin())
+                    })
+                    .collect::<Vec<_>>(),
+                10,
+            ),
+        ),
+        (
+            "ottagono",
+            polygon_edge_points(
+                &(0..8)
+                    .map(|i| {
+                        let a = 2.0 * PI * i as f64 / 8.0;
+                        (100.0 + 50.0 * a.cos(), 100.0 + 50.0 * a.sin())
+                    })
+                    .collect::<Vec<_>>(),
+                10,
+            ),
+        ),
+    ] {
+        let shape = recognize_shape(&stroke_from_points(&pts));
+        assert!(
+            shape.is_none(),
+            "{}: poligono regolare non deve essere accettato come forma canonica",
+            name
+        );
+    }
+
+    // Poligoni regolari con soli vertici campionati.
+    for sides in [5usize, 6usize] {
+        let corners: Vec<_> = (0..sides)
+            .map(|i| {
+                let a = 2.0 * PI * i as f64 / sides as f64;
+                (100.0 + 60.0 * a.cos(), 100.0 + 60.0 * a.sin())
+            })
+            .collect();
+        let mut pts = corners.clone();
+        pts.push(corners[0]);
+        assert!(
+            recognize_shape(&stroke_from_points(&pts)).is_none(),
+            "Poligono regolare a {} vertici confuso con una forma curva",
+            sides
+        );
+    }
+}
+
+#[test]
+fn test_regression_small_irregular_shapes_rejected() {
+    // Quadrilatero piccolo ~30x30 con lati ondulati (deviazione ~4 px > 10% lato).
+    let corners: [(f64, f64); 4] = [(0.0, 0.0), (30.0, 0.0), (30.0, 30.0), (0.0, 30.0)];
+    let mut quad = Vec::new();
+    for i in 0..4 {
+        let a = corners[i];
+        let b = corners[(i + 1) % 4];
+        let dx = b.0 - a.0;
+        let dy = b.1 - a.1;
+        let len = (dx * dx + dy * dy).sqrt();
+        let nx = -dy / len;
+        let ny = dx / len;
+        for s in 0..10 {
+            let t = s as f64 / 10.0;
+            let wobble = 4.0 * (PI * t).sin();
+            quad.push((a.0 + t * dx + nx * wobble, a.1 + t * dy + ny * wobble));
+        }
+    }
+    quad.push(corners[0]);
+    assert!(
+        recognize_shape(&stroke_from_points(&quad)).is_none(),
+        "Quadrilatero piccolo irregolare non deve essere sintetizzato come rettangolo"
+    );
+
+    // Triangolo piccolo con un lato fortemente deformato (~4-5 px su lato ~20 px).
+    let tri_corners: [(f64, f64); 3] = [(0.0, 0.0), (30.0, 0.0), (15.0, 24.0)];
+    let mut tri = Vec::new();
+    for i in 0..3 {
+        let a = tri_corners[i];
+        let b = tri_corners[(i + 1) % 3];
+        for s in 0..10 {
+            let t = s as f64 / 10.0;
+            let wobble = if i == 0 { 4.5 * (PI * t).sin() } else { 0.0 };
+            tri.push((a.0 + t * (b.0 - a.0), a.1 + t * (b.1 - a.1) + wobble));
+        }
+    }
+    tri.push(tri_corners[0]);
+    assert!(
+        recognize_shape(&stroke_from_points(&tri)).is_none(),
+        "Triangolo piccolo deformato non deve essere sintetizzato come triangolo perfetto"
+    );
+}
+
+#[test]
+fn test_regression_rdp_iterative_handles_dense_unbalanced_chain() {
+    // Catena chiusa densa con curva molto sbilanciata (split RDP vicino all'estremo):
+    // la versione ricorsiva avrebbe profondità O(N); quella iterativa non deve andare
+    // in stack overflow né superare tempi ragionevoli.
+    let n = 5000usize;
+    let mut pts = Vec::with_capacity(n + 12);
+    for i in 0..n {
+        let t = i as f64 / (n - 1) as f64;
+        let x = t * 100.0;
+        let y = 50.0 * t.powi(80);
+        pts.push((x, y));
+    }
+    // Chiusura con una catena di ritorno semplice.
+    for i in 1..=10 {
+        let t = i as f64 / 10.0;
+        pts.push((100.0 * (1.0 - t), 50.0 * (1.0 - t)));
+    }
+    let stroke = stroke_from_points(&pts);
+    let start = std::time::Instant::now();
+    let _ = recognize_shape(&stroke);
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed.as_millis() < 3000,
+        "Riconoscimento RDP su catena densa troppo lento: {:?}",
+        elapsed
+    );
+}

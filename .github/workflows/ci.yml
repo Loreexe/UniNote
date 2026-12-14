@@ -11,6 +11,9 @@ on:
       - master
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -25,9 +28,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Validate version metadata consistency
         run: bash scripts/check_version_consistency.sh
@@ -42,26 +46,41 @@ jobs:
             libpoppler-glib-dev \
             libsqlite3-dev \
             librsvg2-common \
-            xvfb
+            xvfb \
+            desktop-file-utils \
+            appstream \
+            libxml2-utils \
+            shared-mime-info
+
+      - name: Validate desktop entry, AppStream metainfo and MIME XML
+        run: |
+          desktop-file-validate data/org.uninote.UniNote.desktop
+          appstreamcli validate --no-net data/org.uninote.UniNote.metainfo.xml
+          xmllint --noout data/org.uninote.UniNote.metainfo.xml data/org.uninote.UniNote.xml
+          mime_dir="$(mktemp -d)"
+          mkdir -p "${mime_dir}/packages"
+          cp data/org.uninote.UniNote.xml "${mime_dir}/packages/"
+          update-mime-database "${mime_dir}"
 
       - name: Setup Rust toolchain (stable)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: stable
           components: rustfmt, clippy
 
       - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Check code formatting (cargo fmt)
         run: cargo fmt --all --check
 
       - name: Run strict linter (cargo clippy)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Run test suite with virtual display (cargo test)
         # I test di performance misurano latenze reali: l'esecuzione parallela dei
         # test sullo stesso runner (2 vCPU) falsa i budget, quindi si serializza.
-        run: xvfb-run --auto-servernum cargo test --workspace -- --test-threads=1
+        run: xvfb-run --auto-servernum cargo test --locked --workspace -- --test-threads=1
 
       - name: Dump GTK test diagnostics (on failure)
         if: failure()
@@ -82,36 +101,43 @@ jobs:
 
   windows-core:
     # Validazione multipiattaforma dei crate logici (nessuna dipendenza GTK/Poppler).
-    # La build completa dell'app è nel job `windows-app` (gvsbuild).    name: Windows core crates (x64 + ARM64 check)
+    # La build completa dell'app è nel job `windows-app` (gvsbuild).
+    name: Windows core crates (x64 + ARM64 check)
     runs-on: windows-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Setup Rust toolchain (stable)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: stable
           components: clippy
           targets: aarch64-pc-windows-msvc
 
       - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Run strict linter on core crates
         run: >
-          cargo clippy
+          cargo clippy --locked
           -p uninote-core -p uninote-stroke -p uninote-storage -p uninote-scene
           --all-targets -- -D warnings
 
       - name: Run core crate test suites
         run: >
-          cargo test
+          cargo test --locked
           -p uninote-core -p uninote-stroke -p uninote-storage -p uninote-scene
           -- --test-threads=1
 
       - name: Cross-check pure crates for Windows ARM64
+        # uninote-storage è escluso dal cross-check ARM64 finché il runner non
+        # fornisce la toolchain C nativa ARM64 richiesta da rusqlite bundled;
+        # resta coperto da clippy/test x64 in questo job e dalla CI Linux.
         run: >
-          cargo check
+          cargo check --locked
           --target aarch64-pc-windows-msvc
           -p uninote-core -p uninote-stroke -p uninote-scene
 
@@ -122,18 +148,23 @@ jobs:
     runs-on: windows-latest
     env:
       GVSBUILD_VERSION: "2026.10.0"
+      GVSBUILD_SHA256: "8005b860447e73b10c7f508b1f348e2b6390e01dd61fd5c617b8190a046022fe"
+      PDFIUM_VERSION: "chromium/8206"
+      PDFIUM_SHA256: "6b24b1d1247e2471ef90042546ec8500bffc3d6948b03c367bc148e87dd45489"
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Cache GTK4 runtime
         id: gtk-cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: C:\gtk4
-          key: gvsbuild-${{ env.GVSBUILD_VERSION }}-x64-v1
+          key: gvsbuild-${{ env.GVSBUILD_VERSION }}-x64-v2
 
-      - name: Download and extract GTK4 (gvsbuild)
+      - name: Download, verify and extract GTK4 (gvsbuild)
         if: steps.gtk-cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
@@ -141,6 +172,10 @@ jobs:
           $zip = Join-Path $env:RUNNER_TEMP "gtk4.zip"
           $url = "https://github.com/wingtk/gvsbuild/releases/download/$env:GVSBUILD_VERSION/GTK4_Gvsbuild_$($env:GVSBUILD_VERSION)_x64.zip"
           Invoke-WebRequest -Uri $url -OutFile $zip
+          $actual = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $env:GVSBUILD_SHA256.ToLowerInvariant()) {
+            throw "Checksum SHA-256 gvsbuild non valido: atteso $env:GVSBUILD_SHA256, ottenuto $actual"
+          }
           New-Item -ItemType Directory -Force -Path "C:\gtk4" | Out-Null
           Expand-Archive -Path $zip -DestinationPath "C:\gtk4" -Force
 
@@ -161,22 +196,29 @@ jobs:
         run: choco install pkgconfiglite -y --no-progress
 
       - name: Setup Rust toolchain (stable)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: stable
           components: clippy
 
       - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Clippy app library (Pdfium backend)
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           pkg-config --version
-          cargo clippy -p uninote-app --lib -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw "pkg-config non disponibile" }
+          cargo clippy --locked -p uninote-app --lib -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw "cargo clippy è terminato con $LASTEXITCODE" }
 
       - name: Build app binary
         shell: pwsh
-        run: cargo build -p uninote-app --release
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo build --locked -p uninote-app --release
+          if ($LASTEXITCODE -ne 0) { throw "cargo build è terminato con $LASTEXITCODE" }
 
       - name: Smoke test executable (--version)
         shell: pwsh
@@ -186,20 +228,28 @@ jobs:
           & $exe --version
           if ($LASTEXITCODE -ne 0) { throw "uninote.exe --version è terminato con $LASTEXITCODE" }
 
-      - name: Download Pdfium runtime
+      - name: Download, verify and extract Pdfium runtime
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $tgz = Join-Path $env:RUNNER_TEMP "pdfium-win-x64.tgz"
-          Invoke-WebRequest -Uri "https://github.com/bblanchon/pdfium-binaries/releases/latest/download/pdfium-win-x64.tgz" -OutFile $tgz
+          $url = "https://github.com/bblanchon/pdfium-binaries/releases/download/$env:PDFIUM_VERSION/pdfium-win-x64.tgz"
+          Invoke-WebRequest -Uri $url -OutFile $tgz
+          $actual = (Get-FileHash -Path $tgz -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $env:PDFIUM_SHA256.ToLowerInvariant()) {
+            throw "Checksum SHA-256 Pdfium non valido: atteso $env:PDFIUM_SHA256, ottenuto $actual"
+          }
           $dir = Join-Path $env:RUNNER_TEMP "pdfium"
           Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Force $dir | Out-Null
           tar -xzf $tgz -C $dir
+          if ($LASTEXITCODE -ne 0) { throw "Estrazione Pdfium fallita (exit code $LASTEXITCODE)" }
           $dll = Get-ChildItem $dir -Recurse -Filter "pdfium.dll" | Select-Object -First 1
           if (-not $dll) { throw "pdfium.dll non trovata" }
+          $license = Get-ChildItem $dir -Recurse -Filter "LICENSE" -File | Select-Object -First 1
+          if (-not $license) { throw "LICENSE di Pdfium non trovata nell'archivio" }
           Copy-Item $dll.FullName "target\release\pdfium.dll" -Force
-          Copy-Item (Join-Path $dir "LICENSE") "target\release\pdfium-LICENSE.txt" -Force
+          Copy-Item $license.FullName "target\release\pdfium-LICENSE.txt" -Force
 
       - name: Stage portable runtime
         shell: pwsh
@@ -225,6 +275,19 @@ jobs:
           $total = (Get-ChildItem $pkg -Recurse -File | Measure-Object -Property Length -Sum).Sum
           Write-Host ("Staging runtime: {0:N1} MB" -f ($total / 1MB))
 
+      - name: Smoke test staged runtime (GTK startup)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $exe = (Resolve-Path "package\UniNote\uninote.exe").Path
+          $p = Start-Process -FilePath $exe -PassThru
+          Start-Sleep -Seconds 8
+          if ($p.HasExited) {
+            throw "uninote.exe staged si è chiuso subito durante lo smoke test (exit code $($p.ExitCode))"
+          }
+          Stop-Process -Id $p.Id -Force
+          Write-Host "Smoke test runtime GTK superato: il processo è rimasto attivo."
+
       - name: Install NSIS
         shell: pwsh
         run: choco install nsis -y --no-progress
@@ -241,8 +304,26 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "makensis è terminato con $LASTEXITCODE" }
           Get-ChildItem "dist\windows" | Format-Table Name, Length
 
+      - name: Smoke test NSIS installer (silent install/uninstall)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $setup = Get-ChildItem "dist\windows\UniNote-Setup-*-x64.exe" | Select-Object -First 1
+          if (-not $setup) { throw "Installer NSIS non trovato in dist\windows" }
+          $install = Start-Process -FilePath $setup.FullName -ArgumentList "/S" -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw "Installazione silenziosa fallita (exit code $($install.ExitCode))" }
+          $dir = Join-Path $env:LOCALAPPDATA "UniNote"
+          if (-not (Test-Path (Join-Path $dir "uninote.exe"))) { throw "uninote.exe non installato in $dir" }
+          $cache = Join-Path $dir "lib\gdk-pixbuf-2.0\2.10.0\loaders.cache"
+          if (-not (Test-Path $cache)) { throw "loaders.cache non generato dall'installer in $cache" }
+          $uninstall = Join-Path $dir "uninstall.exe"
+          if (-not (Test-Path $uninstall)) { throw "uninstall.exe non trovato in $dir" }
+          $un = Start-Process -FilePath $uninstall -ArgumentList "/S" -Wait -PassThru
+          if ($un.ExitCode -ne 0) { throw "Disinstallazione silenziosa fallita (exit code $($un.ExitCode))" }
+          Write-Host "Smoke test installer NSIS superato."
+
       - name: Upload Windows installer artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: uninote-windows-x64-installer
           path: dist/windows/UniNote-Setup-*-x64.exe

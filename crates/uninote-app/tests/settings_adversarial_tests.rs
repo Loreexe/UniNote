@@ -8,6 +8,7 @@
 #![allow(clippy::field_reassign_with_default, clippy::manual_range_contains)]
 
 use gtk4::prelude::*;
+use libadwaita::prelude::*;
 use std::cell::RefCell;
 use std::fs;
 use std::path::PathBuf;
@@ -19,7 +20,7 @@ use uninote_app::preferences::{
     AppPreferences, BarrelButtonAction, EraserMode, FullAppSettingsModel, PenSlotConfig,
     PressureCurve, StylusSensitivity, ThemeMode,
 };
-use uninote_app::settings::UniNoteSettingsWindow;
+use uninote_app::settings::{compare_versions, link_row_with_launcher, UniNoteSettingsWindow};
 
 struct GtkTestHarness {
     sender: mpsc::Sender<Box<dyn FnOnce() + Send>>,
@@ -899,9 +900,21 @@ fn test_adv_shortcuts_mutations_persistence_and_reset_helpers() {
         );
     }
 
-    // Edge case: whitespace or empty string returns default
+    // Edge case: stringa vuota/whitespace disattiva esplicitamente la scorciatoia
     modified.set_shortcut("save", "   ");
+    assert_eq!(
+        modified.get_shortcut("save"),
+        "",
+        "Una scorciatoia vuota deve restare disattivata, non ricadere sul default"
+    );
+    modified.reset_shortcut("save");
     assert_eq!(modified.get_shortcut("save"), "<Primary>s");
+
+    // La disattivazione esplicita persiste al round-trip
+    modified.set_shortcut("undo", "");
+    modified.save_atomic(&temp_file).unwrap();
+    let reloaded = FullAppSettingsModel::load_or_default(&temp_file);
+    assert_eq!(reloaded.get_shortcut("undo"), "");
 
     let _ = fs::remove_file(temp_file);
 }
@@ -1047,11 +1060,341 @@ fn test_adv_live_area_widget_hierarchy_inspection() {
             "dms-pressure-bar must be present in settings window hierarchy"
         );
 
-        // 2. Check if live_area (DrawingArea with dms-pressure-test-area) is mounted in widget tree
+        // 2. Check that the live DrawingArea is mounted so it can receive stylus events
         let live_area = find_widget_by_css_recursive(&window_widget, "dms-pressure-test-area");
         assert!(
             live_area.is_some(),
-            "EMPIRICAL FINDING: dms-pressure-test-area (DrawingArea live_area) is NOT mounted in the widget tree! live_box only appended progress_live, leaving live_area orphaned and unable to receive stylus events."
+            "dms-pressure-test-area (DrawingArea live_area) deve essere montata nell'albero widget"
         );
+    });
+}
+
+// ============================================================================
+// 5. REGRESSIONI F-05..F-23 (settings / preferences)
+// ============================================================================
+
+fn collect_all_widgets(root: &gtk4::Widget) -> Vec<gtk4::Widget> {
+    let mut collected = Vec::new();
+    let mut pending = vec![root.clone()];
+    while let Some(widget) = pending.pop() {
+        collected.push(widget.clone());
+        let mut child = widget.first_child();
+        while let Some(current) = child {
+            pending.push(current.clone());
+            child = current.next_sibling();
+        }
+    }
+    collected
+}
+
+fn find_switch_rows_by_title(root: &gtk4::Widget, title: &str) -> Vec<libadwaita::SwitchRow> {
+    collect_all_widgets(root)
+        .into_iter()
+        .filter_map(|widget| widget.downcast::<libadwaita::SwitchRow>().ok())
+        .filter(|row| row.title().as_str() == title)
+        .collect()
+}
+
+fn find_buttons_by_label(root: &gtk4::Widget, label: &str) -> Vec<gtk4::Button> {
+    collect_all_widgets(root)
+        .into_iter()
+        .filter_map(|widget| widget.downcast::<gtk4::Button>().ok())
+        .filter(|button| button.label().map(|l| l.as_str() == label).unwrap_or(false))
+        .collect()
+}
+
+#[test]
+fn test_f18_pressure_curve_nan_returns_finite_zero() {
+    for curve in [
+        PressureCurve::Linear,
+        PressureCurve::Soft,
+        PressureCurve::Hard,
+    ] {
+        let value = curve.apply(f64::NAN);
+        assert!(
+            value.is_finite(),
+            "apply(NaN) deve essere finito per {curve:?}"
+        );
+        assert_eq!(
+            value, 0.0,
+            "apply(NaN) deve normalizzare a 0.0 per {curve:?}"
+        );
+    }
+    for sens in [
+        StylusSensitivity::Soft,
+        StylusSensitivity::Medium,
+        StylusSensitivity::Hard,
+    ] {
+        let value = sens.apply(f64::NAN);
+        assert!(value.is_finite() && (0.0..=1.0).contains(&value));
+    }
+}
+
+#[test]
+fn test_f19_shortcut_conflict_and_disable_helpers() {
+    let mut model = FullAppSettingsModel::default();
+    assert_eq!(
+        model.shortcut_conflict("redo", "<Primary>z"),
+        Some("undo".to_string())
+    );
+    assert_eq!(model.shortcut_conflict("redo", "<Primary>r"), None);
+
+    model.set_shortcut("undo", "");
+    assert_eq!(model.get_shortcut("undo"), "");
+    assert_eq!(model.shortcut_conflict("redo", "<Primary>z"), None);
+
+    model.reset_all_shortcuts();
+    assert_eq!(model.get_shortcut("undo"), "<Primary>z");
+}
+
+#[test]
+fn test_f05_switch_rows_are_released_after_window_drop() {
+    run_on_gtk_thread(|| {
+        let weak_rows = {
+            let settings = Rc::new(RefCell::new(FullAppSettingsModel::default()));
+            let win = UniNoteSettingsWindow::with_settings(settings);
+            let root: gtk4::Widget = win.window().clone().upcast();
+            let rows = find_switch_rows_by_title(&root, "Opzioni Avanzate");
+            assert!(!rows.is_empty());
+            let weak_rows: Vec<_> = rows.iter().map(|row| row.downgrade()).collect();
+            drop(rows);
+            drop(root);
+            win.window().destroy();
+            weak_rows
+        };
+        for weak in weak_rows {
+            assert!(
+                weak.upgrade().is_none(),
+                "Gli SwitchRow registrati in AdvancedState non devono sopravvivere alla finestra"
+            );
+        }
+    });
+}
+
+#[test]
+fn test_f14_two_windows_share_model_and_refresh_external_changes() {
+    run_on_gtk_thread(|| {
+        let settings = Rc::new(RefCell::new(FullAppSettingsModel::default()));
+        let persist = |_m: &FullAppSettingsModel| Ok(());
+        let win_a = Rc::new(UniNoteSettingsWindow::with_settings_and_persister(
+            settings.clone(),
+            persist,
+        ));
+        let win_b = Rc::new(UniNoteSettingsWindow::with_settings_and_persister(
+            settings.clone(),
+            persist,
+        ));
+        let root_a: gtk4::Widget = win_a.window().clone().upcast();
+        let root_b: gtk4::Widget = win_b.window().clone().upcast();
+        let palm_a = find_switch_rows_by_title(&root_a, "Protezione Palmo (Palm Rejection)");
+        let palm_b = find_switch_rows_by_title(&root_b, "Protezione Palmo (Palm Rejection)");
+        assert_eq!(palm_a.len(), 1);
+        assert_eq!(palm_b.len(), 1);
+        palm_a[0].set_active(false);
+        assert!(!settings.borrow().palm_rejection_enabled);
+        assert!(
+            !palm_b[0].is_active(),
+            "La seconda finestra deve riflettere la modifica del modello condiviso"
+        );
+
+        settings.borrow_mut().hud_telemetry_enabled = true;
+        win_b.refresh_from_model();
+        let hud_b = find_switch_rows_by_title(&root_b, "Overlay Telemetria Diagnostica (F12)");
+        assert_eq!(hud_b.len(), 1);
+        assert!(
+            hud_b[0].is_active(),
+            "refresh_from_model deve aggiornare i widget dopo mutazioni esterne"
+        );
+        win_a.window().destroy();
+        win_b.window().destroy();
+    });
+}
+
+#[test]
+fn test_f15_callbacks_no_borrow_panic_and_multiple_listeners() {
+    run_on_gtk_thread(|| {
+        let settings = Rc::new(RefCell::new(FullAppSettingsModel::default()));
+        let win = Rc::new(UniNoteSettingsWindow::with_settings_and_persister(
+            settings.clone(),
+            |_m| Ok(()),
+        ));
+        let first = Rc::new(RefCell::new(0usize));
+        let second = Rc::new(RefCell::new(0usize));
+        let first_c = first.clone();
+        let second_c = second.clone();
+        let settings_cb = settings.clone();
+        let win_cb = Rc::downgrade(&win);
+        win.connect_changed(move |_model| {
+            *first_c.borrow_mut() += 1;
+            // Mutazione reentrante e registrazione listener durante la notifica
+            settings_cb.borrow_mut().hud_telemetry_enabled = true;
+            if let Some(win) = win_cb.upgrade() {
+                win.connect_changed(|_| {});
+            }
+        });
+        win.connect_changed(move |_| {
+            *second_c.borrow_mut() += 1;
+        });
+
+        let root: gtk4::Widget = win.window().clone().upcast();
+        let palm = find_switch_rows_by_title(&root, "Protezione Palmo (Palm Rejection)");
+        palm[0].set_active(false);
+
+        assert_eq!(*first.borrow(), 1, "Il primo listener deve essere invocato");
+        assert_eq!(
+            *second.borrow(),
+            1,
+            "Il secondo listener deve essere invocato"
+        );
+        assert!(settings.borrow().hud_telemetry_enabled);
+        win.window().destroy();
+    });
+}
+
+#[test]
+fn test_f17_link_error_is_shown_in_row_subtitle() {
+    run_on_gtk_thread(|| {
+        let row = link_row_with_launcher(
+            "Collegamento di prova",
+            "Sottotitolo iniziale",
+            "https://example.invalid/doc",
+            "Apri",
+            |_uri| Err("nessun gestore".to_string()),
+        );
+        let root: gtk4::Widget = row.clone().upcast();
+        let buttons = find_buttons_by_label(&root, "Apri");
+        assert_eq!(buttons.len(), 1);
+        buttons[0].emit_clicked();
+        let subtitle = row.subtitle().unwrap_or_default().to_string();
+        assert!(
+            subtitle.contains("https://example.invalid/doc") && subtitle.contains("nessun gestore"),
+            "L'errore di apertura deve comparire nel sottotitolo della riga: {subtitle}"
+        );
+    });
+}
+
+#[test]
+fn test_f16_compare_versions_semver_orderings() {
+    use std::cmp::Ordering;
+    assert_eq!(compare_versions("0.7.0", "v0.7.0"), Some(Ordering::Equal));
+    assert_eq!(compare_versions("0.7.0", "0.7.0"), Some(Ordering::Equal));
+    assert_eq!(compare_versions("0.7.0", "v0.8.0"), Some(Ordering::Less));
+    assert_eq!(compare_versions("1.0.0", "0.9.9"), Some(Ordering::Greater));
+    assert_eq!(compare_versions("v0.7.0", "V0.7"), Some(Ordering::Equal));
+    assert_eq!(
+        compare_versions("0.7.0", "0.7.0+build.5"),
+        Some(Ordering::Equal)
+    );
+    assert_eq!(
+        compare_versions("0.7.0-alpha.1", "0.7.0"),
+        Some(Ordering::Less)
+    );
+    assert_eq!(
+        compare_versions("0.7.0-beta", "0.7.0-alpha"),
+        Some(Ordering::Greater)
+    );
+    assert_eq!(
+        compare_versions("0.7.0-alpha.2", "0.7.0-alpha.10"),
+        Some(Ordering::Less)
+    );
+    assert_eq!(
+        compare_versions("0.7.0-alpha", "0.7.0-alpha.1"),
+        Some(Ordering::Less)
+    );
+    assert_eq!(compare_versions("not-a-version", "0.7.0"), None);
+}
+
+#[test]
+fn test_f19_ui_shortcut_validation_conflict_and_disable() {
+    run_on_gtk_thread(|| {
+        let settings = Rc::new(RefCell::new(FullAppSettingsModel::default()));
+        let win = UniNoteSettingsWindow::with_settings_and_persister(settings.clone(), |_m| Ok(()));
+        let root: gtk4::Widget = win.window().clone().upcast();
+        let entries: Vec<gtk4::Entry> = collect_all_widgets(&root)
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk4::Entry>().ok())
+            .collect();
+        let undo_entry = entries
+            .iter()
+            .find(|e| e.text().as_str() == "<Primary>z")
+            .cloned()
+            .expect("Entry scorciatoia undo");
+
+        undo_entry.set_text("ciao");
+        undo_entry.emit_activate();
+        assert_eq!(settings.borrow().get_shortcut("undo"), "<Primary>z");
+        assert!(undo_entry.has_css_class("error"));
+
+        undo_entry.set_text("<Primary>y");
+        undo_entry.emit_activate();
+        assert_eq!(
+            settings.borrow().get_shortcut("undo"),
+            "<Primary>z",
+            "Una combinazione in conflitto non deve essere salvata"
+        );
+        assert!(undo_entry.has_css_class("error"));
+
+        undo_entry.set_text("");
+        undo_entry.emit_activate();
+        assert_eq!(
+            settings.borrow().get_shortcut("undo"),
+            "",
+            "Svuotare il campo deve disattivare la scorciatoia"
+        );
+        assert!(!undo_entry.has_css_class("error"));
+        win.window().destroy();
+    });
+}
+
+#[test]
+fn test_f20_debounced_save_and_single_reset_notification() {
+    run_on_gtk_thread(|| {
+        let settings = Rc::new(RefCell::new(FullAppSettingsModel::default()));
+        let saves = Rc::new(std::cell::Cell::new(0usize));
+        let saves_cb = saves.clone();
+        let win = Rc::new(UniNoteSettingsWindow::with_settings_and_persister(
+            settings.clone(),
+            move |_m| {
+                saves_cb.set(saves_cb.get() + 1);
+                Ok(())
+            },
+        ));
+        let callbacks = Rc::new(std::cell::Cell::new(0usize));
+        let callbacks_cb = callbacks.clone();
+        win.connect_changed(move |_| callbacks_cb.set(callbacks_cb.get() + 1));
+
+        let root: gtk4::Widget = win.window().clone().upcast();
+        let palm = find_switch_rows_by_title(&root, "Protezione Palmo (Palm Rejection)");
+        palm[0].set_active(false);
+        palm[0].set_active(true);
+        assert_eq!(
+            saves.get(),
+            0,
+            "La persistenza deve essere soggetta a debounce"
+        );
+        win.flush_pending_saves();
+        assert_eq!(
+            saves.get(),
+            1,
+            "Una raffica deve produrre un solo salvataggio"
+        );
+
+        let before_cb = callbacks.get();
+        let reset_buttons = find_buttons_by_label(&root, "↺");
+        assert!(!reset_buttons.is_empty());
+        reset_buttons[0].emit_clicked();
+        assert_eq!(
+            callbacks.get(),
+            before_cb + 1,
+            "Il reset singolo deve notificare una sola volta"
+        );
+        assert_eq!(saves.get(), 1);
+        win.flush_pending_saves();
+        assert_eq!(
+            saves.get(),
+            2,
+            "Il reset deve pianificare un solo salvataggio"
+        );
+        win.window().destroy();
     });
 }

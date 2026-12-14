@@ -16,8 +16,11 @@ use libadwaita::{Application, ApplicationWindow};
 use std::cell::{Cell, RefCell};
 use std::f64::consts::PI;
 use std::rc::Rc;
+use std::time::Duration;
 use uninote_core::{DocumentFormat, PageBackground};
 use uninote_stroke::{PipelineMode, TouchMode};
+
+type PageDockSyncSlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 
 pub struct UniNoteWindow {
     window: ApplicationWindow,
@@ -26,20 +29,123 @@ pub struct UniNoteWindow {
     whiteboard_dock_box: GtkBox,
     stack: gtk4::Stack,
     dashboard: Rc<crate::dashboard::UniNoteDashboard>,
+    sync_page_dock: Rc<dyn Fn()>,
+}
+
+/// Normalizza un colore RGBA in [0,1] proteggendo Cairo da valori non finiti.
+pub fn sanitize_rgba(rgba: (f64, f64, f64, f64)) -> (f64, f64, f64, f64) {
+    let sanitize = |v: f64, fallback: f64| {
+        if v.is_finite() {
+            v.clamp(0.0, 1.0)
+        } else {
+            fallback
+        }
+    };
+    (
+        sanitize(rgba.0, 0.0),
+        sanitize(rgba.1, 0.0),
+        sanitize(rgba.2, 0.0),
+        sanitize(rgba.3, 1.0),
+    )
+}
+
+/// Riconduce un colore esadecimale a `#RRGGBB` sicuro per Pango markup.
+pub fn sanitize_hex_color(hex: &str, fallback_rgba: (f64, f64, f64, f64)) -> String {
+    let trimmed = hex.trim();
+    if trimmed.len() == 7
+        && trimmed.starts_with('#')
+        && trimmed[1..].chars().all(|c| c.is_ascii_hexdigit())
+    {
+        return trimmed.to_ascii_uppercase();
+    }
+    let (r, g, b, _) = sanitize_rgba(fallback_rgba);
+    format!(
+        "#{:02X}{:02X}{:02X}",
+        (r * 255.0).round() as u8,
+        (g * 255.0).round() as u8,
+        (b * 255.0).round() as u8
+    )
+}
+
+/// Clampa lo spessore tratto in un intervallo sicuro per canvas e slider.
+pub fn sanitize_stroke_width(width: f64) -> f64 {
+    if width.is_finite() {
+        width.clamp(0.25, 12.0)
+    } else {
+        2.8
+    }
+}
+
+/// Calcola una coordinata verticale del dock penne sempre visibile entro la finestra.
+pub fn clamp_dock_y(y: f64, window_height: f64, dock_height: f64) -> f64 {
+    let effective_window_h = if window_height.is_finite() && window_height > 0.0 {
+        window_height
+    } else {
+        860.0
+    };
+    let effective_dock_h = if dock_height.is_finite() && dock_height > 0.0 {
+        dock_height
+    } else {
+        0.0
+    };
+    let max_y = (effective_window_h - effective_dock_h - 60.0).max(72.0);
+    if y.is_finite() {
+        y.clamp(72.0, max_y)
+    } else {
+        72.0
+    }
+}
+
+/// Indica se una scorciatoia deve essere gestita dal canvas (editor visibile,
+/// nessun campo editabile focalizzato, nessun editor inline attivo).
+pub fn canvas_shortcuts_enabled(
+    stack_on_editor: bool,
+    editable_focused: bool,
+    inline_editor_active: bool,
+) -> bool {
+    stack_on_editor && !editable_focused && !inline_editor_active
+}
+
+fn schedule_debounced<F: FnOnce() + 'static>(
+    pending: &Rc<RefCell<Option<glib::SourceId>>>,
+    delay: Duration,
+    action: F,
+) {
+    if let Some(id) = pending.borrow_mut().take() {
+        id.remove();
+    }
+    let pending_weak = Rc::downgrade(pending);
+    let id = glib::timeout_add_local_once(delay, move || {
+        if let Some(pending) = pending_weak.upgrade() {
+            *pending.borrow_mut() = None;
+        }
+        action();
+    });
+    *pending.borrow_mut() = Some(id);
+}
+
+fn schedule_pref_save(
+    prefs: &Rc<RefCell<AppPreferences>>,
+    pending: &Rc<RefCell<Option<glib::SourceId>>>,
+) {
+    let prefs = prefs.clone();
+    schedule_debounced(pending, Duration::from_millis(250), move || {
+        let _ = prefs.borrow().save();
+    });
+}
+
+fn append_markup_dot(label: &Label, rgba: (f64, f64, f64, f64), hex: &str) {
+    let safe_hex = sanitize_hex_color(hex, rgba);
+    label.set_markup(&format!(
+        "<span foreground='{}' font_desc='11'>●</span>",
+        safe_hex
+    ));
 }
 
 impl UniNoteWindow {
     pub fn new(app: &Application) -> Self {
-        // 1. Inizializzazione Stile CSS personalizzato DMS / Material You
-        let css_provider = gtk4::CssProvider::new();
-        css_provider.load_from_data(include_str!("style.css"));
-        if let Some(display) = gdk::Display::default() {
-            gtk4::style_context_add_provider_for_display(
-                &display,
-                &css_provider,
-                gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
-            );
-        }
+        // 1. Inizializzazione Stile CSS personalizzato DMS / Material You (provider unico globale)
+        crate::init_application_style();
 
         // Inizializza sincronizzazione clipboard di sistema (GdkClipboard IPC)
         crate::clipboard::init_system_clipboard_sync();
@@ -64,24 +170,53 @@ impl UniNoteWindow {
             .transition_type(gtk4::StackTransitionType::Crossfade)
             .transition_duration(150)
             .build();
+        let sync_page_dock_slot: PageDockSyncSlot = Rc::new(RefCell::new(None));
 
-        // Applica preferenze persistite al canvas all'avvio
-        let initial_stroke_w = prefs.borrow().stroke_width;
+        // Applica preferenze persistite al canvas all'avvio (sanitizzate contro valori
+        // non finiti/out-of-range da preferences.json manomesso).
+        let initial_stroke_w = sanitize_stroke_width(prefs.borrow().stroke_width);
         canvas.set_pen_width(initial_stroke_w);
         let initial_eraser_mode = prefs.borrow().eraser_mode;
         canvas.set_eraser_mode(initial_eraser_mode);
-        let initial_eraser_radius = prefs.borrow().eraser_radius;
+        let initial_eraser_radius = {
+            let r = prefs.borrow().eraser_radius;
+            if r.is_finite() {
+                r.clamp(4.0, 64.0)
+            } else {
+                16.0
+            }
+        };
         canvas.set_eraser_radius(initial_eraser_radius);
-        let initial_laser_width = prefs.borrow().laser_width;
+        let initial_laser_width = {
+            let w = prefs.borrow().laser_width;
+            if w.is_finite() {
+                w.clamp(1.5, 24.0)
+            } else {
+                5.0
+            }
+        };
         canvas.set_laser_width(initial_laser_width);
 
         let initial_slot_idx = prefs.borrow().active_slot_index;
         let initial_hex = if let Some(slot) = prefs.borrow().slots.get(initial_slot_idx) {
-            canvas.set_pen_color(slot.rgba);
-            slot.hex.clone()
+            let rgba = sanitize_rgba(slot.rgba);
+            canvas.set_pen_color(rgba);
+            sanitize_hex_color(&slot.hex, rgba)
         } else {
             "#6DD2FF".to_string()
         };
+
+        // Allinea subito le metriche HUD allo stato reale del canvas.
+        {
+            let state_rc = canvas.state();
+            let st = state_rc.borrow();
+            hud.update_metrics(|m| {
+                m.touch_mode = st.palm_engine.touch_mode();
+                m.pipeline_mode = st.pipeline_mode;
+                m.tip_threshold = st.tip_pressure_threshold;
+                m.page_count = st.document.pages.len().max(1);
+            });
+        }
 
         // Contenitore Overlay a tutto schermo (Full-Bleed)
         let overlay = Overlay::builder().child(canvas.widget()).build();
@@ -490,9 +625,11 @@ impl UniNoteWindow {
         let stroke_prev_clone = stroke_preview.clone();
         let preset_btns_clone = Rc::downgrade(&preset_buttons);
         let prefs_scale = prefs.clone();
+        let save_debounce_stroke = Rc::new(RefCell::new(None));
+        let save_debounce_stroke_cb = save_debounce_stroke.clone();
 
         thick_scale.connect_value_changed(move |scale| {
-            let val = scale.value();
+            let val = sanitize_stroke_width(scale.value());
             if let Some(c_scale) = c_scale.upgrade() {
                 c_scale.set_pen_width(val);
             }
@@ -510,7 +647,7 @@ impl UniNoteWindow {
             }
 
             prefs_scale.borrow_mut().stroke_width = val;
-            let _ = prefs_scale.borrow().save();
+            schedule_pref_save(&prefs_scale, &save_debounce_stroke_cb);
         });
 
         thick_popover.set_child(Some(&thick_pop_box));
@@ -903,9 +1040,11 @@ impl UniNoteWindow {
         let val_lbl_clone = lbl_radius_val.clone();
         let preset_btns_clone = Rc::downgrade(&preset_buttons);
         let prefs_scale = prefs.clone();
+        let save_debounce_eraser = Rc::new(RefCell::new(None));
+        let save_debounce_eraser_cb = save_debounce_eraser.clone();
 
         radius_scale.connect_value_changed(move |scale| {
-            let val = scale.value().round();
+            let val = scale.value().round().clamp(4.0, 64.0);
             if let Some(c_scale) = c_scale.upgrade() {
                 c_scale.set_eraser_radius(val);
             }
@@ -922,7 +1061,7 @@ impl UniNoteWindow {
             }
 
             prefs_scale.borrow_mut().eraser_radius = val;
-            let _ = prefs_scale.borrow().save();
+            schedule_pref_save(&prefs_scale, &save_debounce_eraser_cb);
         });
 
         eraser_popover.set_child(Some(&eraser_pop_box));
@@ -1111,9 +1250,11 @@ impl UniNoteWindow {
         let laser_prev_clone = laser_preview.clone();
         let preset_btns_laser = Rc::downgrade(&laser_preset_buttons);
         let prefs_scale_laser = prefs.clone();
+        let save_debounce_laser = Rc::new(RefCell::new(None));
+        let save_debounce_laser_cb = save_debounce_laser.clone();
 
         laser_scale.connect_value_changed(move |scale| {
-            let val = scale.value();
+            let val = scale.value().clamp(1.5, 24.0);
             if let Some(c_scale_laser) = c_scale_laser.upgrade() {
                 c_scale_laser.set_laser_width(val);
             }
@@ -1131,7 +1272,7 @@ impl UniNoteWindow {
             }
 
             prefs_scale_laser.borrow_mut().laser_width = val;
-            let _ = prefs_scale_laser.borrow().save();
+            schedule_pref_save(&prefs_scale_laser, &save_debounce_laser_cb);
         });
 
         laser_popover.set_child(Some(&laser_pop_box));
@@ -1227,7 +1368,14 @@ impl UniNoteWindow {
             if let Some(ref path) = st.file_path {
                 let path_clone = path.clone();
                 drop(st);
-                let _ = c_save.save_as(path_clone);
+                if let Err(err) = c_save.save_as(path_clone) {
+                    eprintln!("[UniNote] Errore salvataggio documento: {err}");
+                    show_error_dialog(
+                        &win_save,
+                        "Errore salvataggio documento",
+                        &format!("Impossibile salvare il documento: {err}"),
+                    );
+                }
             } else {
                 drop(st);
                 let dialog = FileDialog::builder()
@@ -1236,10 +1384,20 @@ impl UniNoteWindow {
                     .modal(true)
                     .build();
                 let c_ref = c_save.clone();
+                let win_save_err = win_save.downgrade();
                 dialog.save(Some(&win_save), gio::Cancellable::NONE, move |res| {
                     if let Ok(file) = res {
                         if let Some(path) = file.path() {
-                            let _ = c_ref.save_as(path);
+                            if let Err(err) = c_ref.save_as(path) {
+                                eprintln!("[UniNote] Errore salvataggio documento: {err}");
+                                if let Some(win) = win_save_err.upgrade() {
+                                    show_error_dialog(
+                                        &win,
+                                        "Errore salvataggio documento",
+                                        &format!("Impossibile salvare il documento: {err}"),
+                                    );
+                                }
+                            }
                         }
                     }
                 });
@@ -1252,6 +1410,7 @@ impl UniNoteWindow {
         let c_new = Rc::downgrade(&canvas);
         let d_new = Rc::downgrade(&dashboard);
         let win_new = window.downgrade();
+        let sync_new = sync_page_dock_slot.clone();
         let exp_pop_ref2 = export_popover.downgrade();
         card_new.connect_clicked(move |_| {
             if let Some(pop) = exp_pop_ref2.upgrade() {
@@ -1266,8 +1425,20 @@ impl UniNoteWindow {
             let Some(d_new) = d_new.upgrade() else {
                 return;
             };
+            let previous_path = c_new.file_path();
             c_new.new_document();
+            if c_new.file_path() == previous_path {
+                show_error_dialog(
+                    &win_new,
+                    "Errore creazione documento",
+                    "Impossibile creare un nuovo quaderno con autosave. Verifica i permessi della cartella note.",
+                );
+                return;
+            }
             register_recent_from_canvas(&c_new, &d_new);
+            if let Some(sync) = sync_new.borrow().as_ref() {
+                sync();
+            }
             let title = c_new.document_title();
             win_new.set_title(Some(&format!("UniNote — {}", title)));
         });
@@ -1343,6 +1514,7 @@ impl UniNoteWindow {
                 dialog.set_filters(Some(&filters));
 
                 let c_ref = c_pdf.clone();
+                let win_pdf_err = win_pdf.downgrade();
                 dialog.save(Some(&win_pdf), gio::Cancellable::NONE, move |res| {
                     if let Ok(file) = res {
                         if let Some(path) = file.path() {
@@ -1356,6 +1528,16 @@ impl UniNoteWindow {
                                     "Errore durante l'esportazione PDF ({}): {}",
                                     log_label, e
                                 );
+                                if let Some(win) = win_pdf_err.upgrade() {
+                                    show_error_dialog(
+                                        &win,
+                                        "Errore esportazione PDF",
+                                        &format!(
+                                            "Impossibile esportare il PDF ({}): {}",
+                                            log_label, e
+                                        ),
+                                    );
+                                }
                             }
                         }
                     }
@@ -1393,10 +1575,20 @@ impl UniNoteWindow {
                 .modal(true)
                 .build();
             let c_ref = c_port.clone();
+            let win_port_err = win_port.downgrade();
             dialog.save(Some(&win_port), gio::Cancellable::NONE, move |res| {
                 if let Ok(file) = res {
                     if let Some(path) = file.path() {
-                        let _ = c_ref.export_portable_copy(path);
+                        if let Err(err) = c_ref.export_portable_copy(path) {
+                            eprintln!("[UniNote] Errore copia portabile: {err}");
+                            if let Some(win) = win_port_err.upgrade() {
+                                show_error_dialog(
+                                    &win,
+                                    "Errore esportazione copia portabile",
+                                    &format!("Impossibile esportare il pacchetto portabile: {err}"),
+                                );
+                            }
+                        }
                     }
                 }
             });
@@ -1445,8 +1637,8 @@ impl UniNoteWindow {
             .css_classes(["dms-tool-btn-neutral"])
             .build();
         btn_hud_toggle.connect_clicked(move |_| {
-            let vis = hud_ref_toggle.widget().is_visible();
-            hud_ref_toggle.widget().set_visible(!vis);
+            let vis = hud_ref_toggle.is_visible();
+            hud_ref_toggle.set_visible(!vis);
         });
         settings_box.append(&btn_hud_toggle);
 
@@ -1462,7 +1654,12 @@ impl UniNoteWindow {
             "Touch Totalmente Bloccato (OFF)",
         ];
         let dropdown_touch = DropDown::from_strings(&touch_strings);
-        dropdown_touch.set_selected(0);
+        let initial_touch_mode = canvas.state().borrow().palm_engine.touch_mode();
+        dropdown_touch.set_selected(if initial_touch_mode == TouchMode::Off {
+            1
+        } else {
+            0
+        });
         let canvas_touch = Rc::downgrade(&canvas);
         let hud_touch = hud.clone();
         dropdown_touch.connect_selected_notify(move |dd| {
@@ -1478,7 +1675,7 @@ impl UniNoteWindow {
                     .set_touch_mode(mode);
             }
             hud_touch.update_metrics(|m| m.touch_mode = mode);
-            hud_touch.update_view();
+            hud_touch.refresh_view();
         });
         settings_box.append(&dropdown_touch);
 
@@ -1497,7 +1694,21 @@ impl UniNoteWindow {
             "0.020 (Ultra Sensibile)",
         ];
         let dropdown_thresh = DropDown::from_strings(&thresh_strings);
-        dropdown_thresh.set_selected(0);
+        let initial_thresh = canvas.state().borrow().tip_pressure_threshold;
+        let initial_thresh_idx = if (initial_thresh - 0.065).abs() < 0.01 {
+            0
+        } else if (initial_thresh - 0.080).abs() < 0.005 {
+            1
+        } else if (initial_thresh - 0.120).abs() < 0.005 {
+            2
+        } else if (initial_thresh - 0.040).abs() < 0.005 {
+            3
+        } else if (initial_thresh - 0.020).abs() < 0.005 {
+            4
+        } else {
+            0
+        };
+        dropdown_thresh.set_selected(initial_thresh_idx);
         let canvas_thresh = Rc::downgrade(&canvas);
         let hud_thresh = hud.clone();
         dropdown_thresh.connect_selected_notify(move |dd| {
@@ -1512,7 +1723,7 @@ impl UniNoteWindow {
                 canvas_thresh.state().borrow_mut().tip_pressure_threshold = new_thresh;
             }
             hud_thresh.update_metrics(|m| m.tip_threshold = new_thresh);
-            hud_thresh.update_view();
+            hud_thresh.refresh_view();
         });
         settings_box.append(&dropdown_thresh);
 
@@ -1529,7 +1740,12 @@ impl UniNoteWindow {
             "Baseline Diretto",
         ];
         let dropdown_mode = DropDown::from_strings(&mode_strings);
-        dropdown_mode.set_selected(0);
+        let initial_pipeline = canvas.state().borrow().pipeline_mode;
+        dropdown_mode.set_selected(match initial_pipeline {
+            PipelineMode::CatmullRomSpline => 0,
+            PipelineMode::OneEuroFiltered => 1,
+            PipelineMode::Baseline => 2,
+        });
         let canvas_smooth = Rc::downgrade(&canvas);
         let hud_smooth = hud.clone();
         dropdown_mode.connect_selected_notify(move |dd| {
@@ -1543,21 +1759,37 @@ impl UniNoteWindow {
             };
             canvas_smooth.state().borrow_mut().pipeline_mode = new_mode;
             hud_smooth.update_metrics(|m| m.pipeline_mode = new_mode);
-            hud_smooth.update_view();
+            hud_smooth.refresh_view();
             canvas_smooth.widget().queue_draw();
         });
         settings_box.append(&dropdown_mode);
 
-        settings_popover.set_child(Some(&settings_box));
-        let win_settings_ed = window.downgrade();
-        btn_settings.connect_clicked(move |_| {
-            let Some(win_settings_ed) = win_settings_ed.upgrade() else {
+        let btn_full_settings = Button::builder()
+            .label("Tutte le impostazioni...")
+            .css_classes(["dms-tool-btn-neutral"])
+            .build();
+        let win_full_settings = window.downgrade();
+        let pop_full_settings = settings_popover.downgrade();
+        btn_full_settings.connect_clicked(move |_| {
+            if let Some(pop) = pop_full_settings.upgrade() {
+                pop.popdown();
+            }
+            let Some(win_full_settings) = win_full_settings.upgrade() else {
                 return;
             };
             let settings_win = crate::settings::UniNoteSettingsWindow::new();
-            settings_win.set_transient_for(Some(&win_settings_ed));
+            settings_win.set_transient_for(Some(&win_full_settings));
             settings_win.set_modal(true);
             settings_win.present();
+        });
+        settings_box.append(&btn_full_settings);
+
+        settings_popover.set_child(Some(&settings_box));
+        let pop_settings_click = settings_popover.downgrade();
+        btn_settings.connect_clicked(move |_| {
+            if let Some(pop) = pop_settings_click.upgrade() {
+                pop.popup();
+            }
         });
         right_actions_box.append(&btn_settings);
 
@@ -1566,7 +1798,7 @@ impl UniNoteWindow {
         // =========================================================================
         // 4. DOCK PENNE A SINISTRA (x: 22, y: draggable, larghezza 54px)
         // =========================================================================
-        let dock_initial_y = prefs.borrow().dock_y.clamp(72.0, 600.0);
+        let dock_initial_y = clamp_dock_y(prefs.borrow().dock_y, window.height() as f64, 0.0);
         let left_dock = GtkBox::builder()
             .orientation(Orientation::Vertical)
             .spacing(6)
@@ -1576,6 +1808,31 @@ impl UniNoteWindow {
             .margin_top(dock_initial_y as i32)
             .css_classes(["dms-left-dock"])
             .build();
+
+        let reclamp_dock = {
+            let dock = left_dock.clone();
+            let win = window.downgrade();
+            Rc::new(move || {
+                let win_h = win.upgrade().map(|w| w.height() as f64).unwrap_or(0.0);
+                let dock_h = dock.height() as f64;
+                let current = dock.margin_top() as f64;
+                let clamped = clamp_dock_y(current, win_h, dock_h);
+                if (clamped - current).abs() > 0.5 {
+                    dock.set_margin_top(clamped as i32);
+                }
+            })
+        };
+        {
+            let reclamp_timer = reclamp_dock.clone();
+            let win_timer = window.downgrade();
+            glib::timeout_add_local(Duration::from_millis(250), move || {
+                if win_timer.upgrade().is_none() {
+                    return glib::ControlFlow::Break;
+                }
+                reclamp_timer();
+                glib::ControlFlow::Continue
+            });
+        }
 
         // Maniglia dock interattiva con GestureDrag
         let handle_area = GtkBox::builder()
@@ -1615,7 +1872,7 @@ impl UniNoteWindow {
         let dock_update = left_dock.clone();
         gesture_drag.connect_drag_update(move |_, _, offset_y| {
             let init_y = start_top_update.get();
-            let max_y = max_drag_y_update.get();
+            let max_y = max_drag_y_update.get().max(72.0);
             let new_y = (init_y + offset_y).clamp(72.0, max_y);
             dock_update.set_margin_top(new_y as i32);
         });
@@ -1639,6 +1896,9 @@ impl UniNoteWindow {
 
         let slot_buttons: Rc<RefCell<Vec<Button>>> = Rc::new(RefCell::new(Vec::new()));
         let slot_buttons_anchor = slot_buttons.clone();
+        let dynamic_popovers: Rc<RefCell<Vec<glib::WeakRef<Popover>>>> =
+            Rc::new(RefCell::new(Vec::new()));
+        let dynamic_popovers_anchor = dynamic_popovers.clone();
 
         let create_slot_btn = {
             let slot_buttons = slot_buttons.clone();
@@ -1649,9 +1909,11 @@ impl UniNoteWindow {
             let stroke_preview = stroke_preview.clone();
             let window = window.downgrade();
             let slots_box = slots_box.clone();
+            let dynamic_popovers_reg = dynamic_popovers.clone();
+            let reclamp_dock = reclamp_dock.clone();
 
             Rc::new(move |slot_cfg: PenSlotConfig| -> Button {
-                let rgba = slot_cfg.rgba;
+                let rgba = sanitize_rgba(slot_cfg.rgba);
                 let pen_icon = create_icon(
                     IconKind::PenLine,
                     18,
@@ -1701,8 +1963,10 @@ impl UniNoteWindow {
                     prefs_click.borrow_mut().active_slot_index = active_idx;
                     let _ = prefs_click.borrow().save();
 
-                    if let Some(cfg) = prefs_click.borrow().slots.get(active_idx) {
-                        c_color.set_pen_color(cfg.rgba);
+                    let maybe_cfg = prefs_click.borrow().slots.get(active_idx).cloned();
+                    if let Some(cfg) = maybe_cfg {
+                        let cfg_rgba = sanitize_rgba(cfg.rgba);
+                        c_color.set_pen_color(cfg_rgba);
                         c_color.set_active_tool(ActiveTool::Pen);
 
                         let tb = tool_btns_ref.borrow();
@@ -1714,16 +1978,15 @@ impl UniNoteWindow {
                             }
                         }
 
-                        cal_dot_ref.set_markup(&format!(
-                            "<span foreground='{}' font_desc='11'>●</span>",
-                            cfg.hex
-                        ));
+                        append_markup_dot(&cal_dot_ref, cfg_rgba, &cfg.hex);
                     }
 
                     stroke_prev_ref.queue_draw();
                 });
 
                 // Clic secondario e Long press per aprire il menu contestuale (Modifica Colore / Elimina Penna)
+                let slot_context_popover: Rc<RefCell<Option<glib::WeakRef<Popover>>>> =
+                    Rc::new(RefCell::new(None));
                 let open_context_menu = {
                     let slot_self = slot_btn.downgrade();
                     let all_slots = Rc::downgrade(&slot_buttons);
@@ -1733,6 +1996,9 @@ impl UniNoteWindow {
                     let stroke_prev_ref = stroke_preview.clone();
                     let win = window.clone();
                     let slots_box_ref = slots_box.downgrade();
+                    let context_popover_cell = slot_context_popover.clone();
+                    let dynamic_popovers_reg = dynamic_popovers_reg.clone();
+                    let reclamp_dock = reclamp_dock.clone();
 
                     Rc::new(move || {
                         let Some(slot_self) = slot_self.upgrade() else {
@@ -1746,13 +2012,39 @@ impl UniNoteWindow {
                             return;
                         };
 
+                        if let Some(existing) = context_popover_cell
+                            .borrow_mut()
+                            .take()
+                            .and_then(|weak| weak.upgrade())
+                        {
+                            if existing.is_visible() {
+                                existing.popup();
+                                *context_popover_cell.borrow_mut() = Some(existing.downgrade());
+                                return;
+                            }
+                        }
                         let popover = Popover::builder()
                             .autohide(true)
                             .has_arrow(true)
                             .position(PositionType::Right)
                             .css_classes(["dms-popover"])
                             .build();
+                        if !libadwaita::StyleManager::default().is_dark() {
+                            popover.add_css_class("light-theme");
+                        }
                         popover.set_parent(&slot_self);
+                        let pop_weak = popover.downgrade();
+                        popover.connect_closed(move |_| {
+                            if let Some(pop) = pop_weak.upgrade() {
+                                pop.unparent();
+                            }
+                        });
+                        {
+                            let mut registry = dynamic_popovers_reg.borrow_mut();
+                            registry.retain(|weak| weak.upgrade().is_some());
+                            registry.push(popover.downgrade());
+                        }
+                        *context_popover_cell.borrow_mut() = Some(popover.downgrade());
 
                         let menu_box = GtkBox::builder()
                             .orientation(Orientation::Vertical)
@@ -1844,12 +2136,12 @@ impl UniNoteWindow {
                                 gio::Cancellable::NONE,
                                 move |res| {
                                     if let Ok(rgba) = res {
-                                        let tuple = (
+                                        let tuple = sanitize_rgba((
                                             rgba.red() as f64,
                                             rgba.green() as f64,
                                             rgba.blue() as f64,
                                             rgba.alpha() as f64,
-                                        );
+                                        ));
                                         let hex = format!(
                                             "#{:02X}{:02X}{:02X}",
                                             (tuple.0 * 255.0) as u8,
@@ -1876,10 +2168,7 @@ impl UniNoteWindow {
 
                                         if prefs_cb.borrow().active_slot_index == cur_slot_idx {
                                             c_color_cb.set_pen_color(tuple);
-                                            cal_dot_cb.set_markup(&format!(
-                                                "<span foreground='{}' font_desc='11'>●</span>",
-                                                hex
-                                            ));
+                                            append_markup_dot(&cal_dot_cb, tuple, &hex);
                                             stroke_prev_cb.queue_draw();
                                         }
                                     }
@@ -1917,6 +2206,7 @@ impl UniNoteWindow {
                         let c_color_del = c_color.clone();
                         let cal_dot_del = cal_dot_ref.clone();
                         let stroke_prev_del = stroke_prev_ref.clone();
+                        let reclamp_del = reclamp_dock.clone();
 
                         btn_del.connect_clicked(move |_| {
                             if let Some(pop) = pop_del.upgrade() {
@@ -1955,14 +2245,15 @@ impl UniNoteWindow {
                                     }
                                 }
 
-                                if let Some(cfg) = prefs_del_cb.borrow().slots.get(active_idx) {
-                                    c_color_del.set_pen_color(cfg.rgba);
-                                    cal_dot_del.set_markup(&format!(
-                                        "<span foreground='{}' font_desc='11'>●</span>",
-                                        cfg.hex
-                                    ));
+                                let maybe_cfg =
+                                    prefs_del_cb.borrow().slots.get(active_idx).cloned();
+                                if let Some(cfg) = maybe_cfg {
+                                    let cfg_rgba = sanitize_rgba(cfg.rgba);
+                                    c_color_del.set_pen_color(cfg_rgba);
+                                    append_markup_dot(&cal_dot_del, cfg_rgba, &cfg.hex);
                                     stroke_prev_del.queue_draw();
                                 }
+                                reclamp_del();
                             }
                         });
                         menu_box.append(&btn_del);
@@ -2022,6 +2313,7 @@ impl UniNoteWindow {
         let cal_dot_add = caliber_dot.clone();
         let tool_btns_add = tool_buttons.clone();
         let stroke_prev_add = stroke_preview.clone();
+        let reclamp_add = reclamp_dock.clone();
 
         btn_add_color.connect_clicked(move |_| {
             let dialog = ColorDialog::builder()
@@ -2037,6 +2329,7 @@ impl UniNoteWindow {
             let cal_dot_cb = cal_dot_add.clone();
             let tool_btns_cb = tool_btns_add.clone();
             let stroke_prev_cb = stroke_prev_add.clone();
+            let reclamp_cb = reclamp_add.clone();
 
             let Some(win_color) = win_color.upgrade() else {
                 return;
@@ -2050,12 +2343,12 @@ impl UniNoteWindow {
                         let Some(c_color_cb) = c_color_cb.upgrade() else {
                             return;
                         };
-                        let tuple = (
+                        let tuple = sanitize_rgba((
                             rgba.red() as f64,
                             rgba.green() as f64,
                             rgba.blue() as f64,
                             rgba.alpha() as f64,
-                        );
+                        ));
                         let hex = format!(
                             "#{:02X}{:02X}{:02X}",
                             (tuple.0 * 255.0) as u8,
@@ -2079,6 +2372,7 @@ impl UniNoteWindow {
 
                         slots_box_cb.append(&new_btn);
                         slot_buttons_cb.borrow_mut().push(new_btn);
+                        reclamp_cb();
 
                         c_color_cb.set_pen_color(tuple);
                         c_color_cb.set_active_tool(ActiveTool::Pen);
@@ -2092,16 +2386,14 @@ impl UniNoteWindow {
                             }
                         }
 
-                        cal_dot_cb.set_markup(&format!(
-                            "<span foreground='{}' font_desc='11'>●</span>",
-                            hex
-                        ));
+                        append_markup_dot(&cal_dot_cb, tuple, &hex);
                         stroke_prev_cb.queue_draw();
                     }
                 },
             );
         });
         left_dock.append(&btn_add_color);
+        reclamp_dock();
 
         overlay.add_overlay(&left_dock);
 
@@ -2137,36 +2429,17 @@ impl UniNoteWindow {
             .css_classes(["dms-zoom-btn"])
             .build();
 
-        let lbl_page_clone1 = lbl_page.downgrade();
-        let btn_prev_page_clone = btn_prev_page.downgrade();
-        let btn_next_page_clone = btn_next_page.downgrade();
-        let c_page_nav = Rc::downgrade(&canvas);
-        let update_page_lbl = {
-            let c = c_page_nav;
-            let lbl = lbl_page_clone1;
-            let bp = btn_prev_page_clone;
-            let bn = btn_next_page_clone;
-            move || {
-                let Some(c) = c.upgrade() else {
-                    return;
-                };
-                let cur = c.current_page_index();
-                let tot = c.total_pages();
-                if let Some(lbl) = lbl.upgrade() {
-                    lbl.set_label(&format!("Pagina {} di {}", cur + 1, tot));
+        let refresh_page_dock: Rc<dyn Fn()> = {
+            let slot = sync_page_dock_slot.clone();
+            Rc::new(move || {
+                if let Some(sync) = slot.borrow().as_ref() {
+                    sync();
                 }
-                if let Some(bp) = bp.upgrade() {
-                    bp.set_sensitive(cur > 0);
-                }
-                if let Some(bn) = bn.upgrade() {
-                    bn.set_sensitive(cur + 1 < tot);
-                }
-            }
+            })
         };
-        update_page_lbl();
 
         let c_prev = Rc::downgrade(&canvas);
-        let upd_prev = update_page_lbl.clone();
+        let upd_prev = refresh_page_dock.clone();
         btn_prev_page.connect_clicked(move |_| {
             let Some(c_prev) = c_prev.upgrade() else {
                 return;
@@ -2179,7 +2452,7 @@ impl UniNoteWindow {
         });
 
         let c_next = Rc::downgrade(&canvas);
-        let upd_next = update_page_lbl.clone();
+        let upd_next = refresh_page_dock.clone();
         btn_next_page.connect_clicked(move |_| {
             let Some(c_next) = c_next.upgrade() else {
                 return;
@@ -2211,10 +2484,25 @@ impl UniNoteWindow {
             .css_classes(["dms-btn-add-page"])
             .build();
         let c_add = Rc::downgrade(&canvas);
-        let upd_add = update_page_lbl.clone();
+        let upd_add = refresh_page_dock.clone();
         btn_add_page.connect_clicked(move |_| {
             if let Some(c_add) = c_add.upgrade() {
-                c_add.add_page(PageBackground::Grid { grid_size: 14.17 });
+                let bg = {
+                    let current_idx = c_add.current_page_index();
+                    let state_rc = c_add.state();
+                    let st = state_rc.borrow();
+                    let pick = |bg: &PageBackground| match bg {
+                        PageBackground::PdfPage { .. } => None,
+                        other => Some(other.clone()),
+                    };
+                    st.document
+                        .pages
+                        .get(current_idx)
+                        .and_then(|p| pick(&p.background))
+                        .or_else(|| st.document.pages.last().and_then(|p| pick(&p.background)))
+                        .unwrap_or(PageBackground::Grid { grid_size: 14.17 })
+                };
+                c_add.add_page(bg);
             }
             upd_add();
         });
@@ -2461,6 +2749,84 @@ impl UniNoteWindow {
         });
         bottom_dock.append(&btn_grid_select);
 
+        // Sincronizza etichetta pagine, sensibilità frecce, sfondo selezionato e card attiva.
+        let sync_page_dock: Rc<dyn Fn()> = {
+            let c = Rc::downgrade(&canvas);
+            let lbl = lbl_page.downgrade();
+            let bp = btn_prev_page.downgrade();
+            let bn = btn_next_page.downgrade();
+            let grid_btn = btn_grid_select.downgrade();
+            let cards = Rc::downgrade(&paper_cards);
+            Rc::new(move || {
+                let Some(c) = c.upgrade() else {
+                    return;
+                };
+                let cur = c.current_page_index();
+                let tot = c.total_pages();
+                if let Some(lbl) = lbl.upgrade() {
+                    lbl.set_label(&format!("Pagina {} di {}", cur + 1, tot));
+                }
+                if let Some(bp) = bp.upgrade() {
+                    bp.set_sensitive(cur > 0);
+                }
+                if let Some(bn) = bn.upgrade() {
+                    bn.set_sensitive(cur + 1 < tot);
+                }
+                let bg = {
+                    let state_rc = c.state();
+                    let st = state_rc.borrow();
+                    st.document.pages.get(cur).map(|p| p.background.clone())
+                };
+                if let Some(bg) = bg {
+                    let info = match bg {
+                        PageBackground::Grid { .. } => Some((0usize, "Quadretti ▾")),
+                        PageBackground::Ruled { .. } => Some((1usize, "Righe ▾")),
+                        PageBackground::Blank => Some((2usize, "Bianco ▾")),
+                        PageBackground::PdfPage { .. } => None,
+                    };
+                    if let Some((active_idx, label)) = info {
+                        if let Some(grid_btn) = grid_btn.upgrade() {
+                            grid_btn.set_label(label);
+                        }
+                        if let Some(cards) = cards.upgrade() {
+                            for (idx, card) in cards.borrow().iter().enumerate() {
+                                if idx == active_idx {
+                                    card.add_css_class("active");
+                                } else {
+                                    card.remove_css_class("active");
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+        };
+        *sync_page_dock_slot.borrow_mut() = Some(sync_page_dock.clone());
+        sync_page_dock();
+
+        // Aggiorna il paginatore allo scroll/pan (rotellina e touch) schedulando un refresh
+        // dopo che il canvas ha applicato l'offset di viewport.
+        {
+            let scroll_pending = Rc::new(Cell::new(false));
+            let refresh_scroll = refresh_page_dock.clone();
+            let pending = scroll_pending.clone();
+            let scroll_ctrl =
+                gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::VERTICAL);
+            scroll_ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
+            scroll_ctrl.connect_scroll(move |_, _dx, _dy| {
+                if !pending.replace(true) {
+                    let refresh = refresh_scroll.clone();
+                    let pending_cb = pending.clone();
+                    glib::timeout_add_local_once(Duration::from_millis(16), move || {
+                        pending_cb.set(false);
+                        refresh();
+                    });
+                }
+                glib::Propagation::Proceed
+            });
+            canvas.widget().add_controller(scroll_ctrl);
+        }
+
         // Separatore 3
         let div_dock3 = GtkBox::builder().css_classes(["dms-dock-divider"]).build();
         bottom_dock.append(&div_dock3);
@@ -2537,11 +2903,13 @@ impl UniNoteWindow {
 
         // Sincronizzazione fluida continua con GestureZoom / pinch touch
         let lbl_zoom_live = lbl_zoom.downgrade();
+        let refresh_zoom_page = refresh_page_dock.clone();
         canvas.connect_zoom_changed(move |zoom| {
             let pct = (zoom * 100.0).round() as usize;
             if let Some(lbl_zoom_live) = lbl_zoom_live.upgrade() {
                 lbl_zoom_live.set_label(&format!("{}%", pct));
             }
+            refresh_zoom_page();
         });
 
         zoom_segment.append(&btn_zoom_out);
@@ -2567,9 +2935,11 @@ impl UniNoteWindow {
         let key_controller = EventControllerKey::new();
         let c_keys = Rc::downgrade(&canvas);
         let win_keys = window.downgrade();
+        let s_keys = stack.downgrade();
         let d_keys = dashboard.clone();
         let hud_keys = hud.clone();
         let lbl_zoom_sync = lbl_zoom.clone();
+        let sync_keys = refresh_page_dock.clone();
         key_controller.connect_key_pressed(move |_ctrl, keyval, _keycode, modifier| {
             let Some(c_keys) = c_keys.upgrade() else {
                 return glib::Propagation::Proceed;
@@ -2579,30 +2949,34 @@ impl UniNoteWindow {
             };
             let is_ctrl = modifier.contains(gdk::ModifierType::CONTROL_MASK);
             let is_shift = modifier.contains(gdk::ModifierType::SHIFT_MASK);
+            let stack_on_editor = s_keys
+                .upgrade()
+                .is_some_and(|s| s.visible_child_name().is_some_and(|n| n == "editor"));
+            let editable_focused = gtk4::prelude::GtkWindowExt::focus(&win_keys)
+                .is_some_and(|w| w.is::<gtk4::Editable>());
+            let inline_active = c_keys.state().borrow().editor.is_active();
+            let shortcuts_enabled =
+                canvas_shortcuts_enabled(stack_on_editor, editable_focused, inline_active);
 
-            if keyval == gdk::Key::F12 {
-                let vis = hud_keys.widget().is_visible();
-                let new_vis = !vis;
-                hud_keys.widget().set_visible(new_vis);
-                if new_vis {
-                    hud_keys.update_view();
+            if keyval == gdk::Key::F12 && stack_on_editor {
+                let vis = hud_keys.is_visible();
+                hud_keys.set_visible(!vis);
+                if !vis {
                     c_keys.widget().queue_draw();
                 }
                 return glib::Propagation::Stop;
             }
 
-            // Cancellazione selezione con Delete o BackSpace
+            // Cancellazione selezione con Delete o BackSpace (solo nell'editor e senza focus editabile)
             if (keyval == gdk::Key::Delete || keyval == gdk::Key::BackSpace)
+                && shortcuts_enabled
                 && c_keys.delete_selected()
             {
                 return glib::Propagation::Stop;
             }
 
-            if is_ctrl {
-                let is_editable_focused = gtk4::prelude::GtkWindowExt::focus(&win_keys)
-                    .is_some_and(|w| w.is::<gtk4::Editable>());
-                if !is_editable_focused {
-                    match keyval {
+            if is_ctrl && shortcuts_enabled {
+                match keyval {
                         gdk::Key::c | gdk::Key::C => {
                             if c_keys.copy_selected() {
                                 return glib::Propagation::Stop;
@@ -2663,7 +3037,14 @@ impl UniNoteWindow {
                             if let Some(ref path) = st.file_path {
                                 let path_clone = path.clone();
                                 drop(st);
-                                let _ = c_keys.save_as(path_clone);
+                                if let Err(err) = c_keys.save_as(path_clone) {
+                                    eprintln!("[UniNote] Errore salvataggio documento: {err}");
+                                    show_error_dialog(
+                                        &win_keys,
+                                        "Errore salvataggio documento",
+                                        &format!("Impossibile salvare il documento: {err}"),
+                                    );
+                                }
                             } else {
                                 drop(st);
                                 let dialog = FileDialog::builder()
@@ -2672,10 +3053,24 @@ impl UniNoteWindow {
                                     .modal(true)
                                     .build();
                                 let c_ref = c_keys.clone();
+                                let win_keys_err = win_keys.downgrade();
                                 dialog.save(Some(&win_keys), gio::Cancellable::NONE, move |res| {
                                     if let Ok(file) = res {
                                         if let Some(path) = file.path() {
-                                            let _ = c_ref.save_as(path);
+                                            if let Err(err) = c_ref.save_as(path) {
+                                                eprintln!(
+                                                    "[UniNote] Errore salvataggio documento: {err}"
+                                                );
+                                                if let Some(win) = win_keys_err.upgrade() {
+                                                    show_error_dialog(
+                                                        &win,
+                                                        "Errore salvataggio documento",
+                                                        &format!(
+                                                            "Impossibile salvare il documento: {err}"
+                                                        ),
+                                                    );
+                                                }
+                                            }
                                         }
                                     }
                                 });
@@ -2683,15 +3078,24 @@ impl UniNoteWindow {
                             return glib::Propagation::Stop;
                         }
                         gdk::Key::n | gdk::Key::N => {
+                            let previous_path = c_keys.file_path();
                             c_keys.new_document();
+                            if c_keys.file_path() == previous_path {
+                                show_error_dialog(
+                                    &win_keys,
+                                    "Errore creazione documento",
+                                    "Impossibile creare un nuovo quaderno con autosave. Verifica i permessi della cartella note.",
+                                );
+                                return glib::Propagation::Stop;
+                            }
                             register_recent_from_canvas(&c_keys, &d_keys);
+                            sync_keys();
                             let title = c_keys.document_title();
                             win_keys.set_title(Some(&format!("UniNote — {}", title)));
                             return glib::Propagation::Stop;
                         }
                         _ => {}
                     }
-                }
             }
             glib::Propagation::Proceed
         });
@@ -2760,6 +3164,7 @@ impl UniNoteWindow {
         let d_open = Rc::downgrade(&dashboard);
         let nb_open = notebook_dock_box.downgrade();
         let wb_open = whiteboard_dock_box.downgrade();
+        let sync_open = refresh_page_dock.clone();
         dashboard.connect_open_document(move |path| {
             let (
                 Some(c_open),
@@ -2820,6 +3225,7 @@ impl UniNoteWindow {
             let title = c_open.document_title();
             w_open.set_title(Some(&format!("UniNote — {}", title)));
             s_open.set_visible_child_name("editor");
+            sync_open();
         });
 
         let c_create = Rc::downgrade(&canvas);
@@ -2828,6 +3234,7 @@ impl UniNoteWindow {
         let nb_create = notebook_dock_box.downgrade();
         let wb_create = whiteboard_dock_box.downgrade();
         let d_create = Rc::downgrade(&dashboard);
+        let sync_create = refresh_page_dock.clone();
         dashboard.connect_create_document(move |title, format, bg| {
             let (
                 Some(c_create),
@@ -2856,6 +3263,14 @@ impl UniNoteWindow {
                         active_dir.display(),
                         e
                     );
+                    show_error_dialog(
+                        &w_create,
+                        "Errore creazione documento",
+                        &format!(
+                            "Impossibile creare la cartella documento {}: {e}",
+                            active_dir.display()
+                        ),
+                    );
                     return;
                 }
             }
@@ -2864,6 +3279,11 @@ impl UniNoteWindow {
                     Ok(pair) => pair,
                     Err(e) => {
                         eprintln!("Attenzione: titolo documento non valido: {}", e);
+                        show_error_dialog(
+                            &w_create,
+                            "Errore creazione documento",
+                            &format!("Titolo documento non valido: {e}"),
+                        );
                         return;
                     }
                 };
@@ -2871,6 +3291,14 @@ impl UniNoteWindow {
                 eprintln!(
                     "Attenzione: percorso documento non valido nella cartella attiva: {}",
                     note_path.display()
+                );
+                show_error_dialog(
+                    &w_create,
+                    "Errore creazione documento",
+                    &format!(
+                        "Percorso documento non valido nella cartella attiva: {}",
+                        note_path.display()
+                    ),
                 );
                 return;
             }
@@ -2886,6 +3314,14 @@ impl UniNoteWindow {
                     "Attenzione: impossibile inizializzare autosave {}: {}",
                     note_path.display(),
                     e
+                );
+                show_error_dialog(
+                    &w_create,
+                    "Errore salvataggio documento",
+                    &format!(
+                        "Impossibile inizializzare l'autosave {}: {e}",
+                        note_path.display()
+                    ),
                 );
             } else {
                 let meta = crate::preferences::RecentDocumentMeta {
@@ -2905,6 +3341,7 @@ impl UniNoteWindow {
 
             w_create.set_title(Some(&format!("UniNote — {}", safe_title)));
             s_create.set_visible_child_name("editor");
+            sync_create();
         });
 
         let c_import = Rc::downgrade(&canvas);
@@ -2913,6 +3350,7 @@ impl UniNoteWindow {
         let d_import = Rc::downgrade(&dashboard);
         let nb_import = notebook_dock_box.downgrade();
         let wb_import = whiteboard_dock_box.downgrade();
+        let sync_import = refresh_page_dock.clone();
         dashboard.connect_import_pdf(move |path| {
             let (
                 Some(c_import),
@@ -2942,6 +3380,7 @@ impl UniNoteWindow {
                     let title = c_import.document_title();
                     w_import.set_title(Some(&format!("UniNote — {}", title)));
                     s_import.set_visible_child_name("editor");
+                    sync_import();
                 }
                 Err(e) => {
                     eprintln!(
@@ -2980,9 +3419,27 @@ impl UniNoteWindow {
         let c_close = Rc::downgrade(&canvas);
         let sm_close = libadwaita::StyleManager::default();
         let sm_slot_close = sm_handler_slot.clone();
+        let prefs_close = prefs.clone();
+        let save_debounce_stroke_close = save_debounce_stroke.clone();
+        let save_debounce_eraser_close = save_debounce_eraser.clone();
+        let save_debounce_laser_close = save_debounce_laser.clone();
         window.connect_close_request(move |_| {
             if let Some(handler) = sm_slot_close.borrow_mut().take() {
                 sm_close.disconnect(handler);
+            }
+            let mut had_pending_prefs = false;
+            for pending in [
+                &save_debounce_stroke_close,
+                &save_debounce_eraser_close,
+                &save_debounce_laser_close,
+            ] {
+                if let Some(id) = pending.borrow_mut().take() {
+                    id.remove();
+                    had_pending_prefs = true;
+                }
+            }
+            if had_pending_prefs {
+                let _ = prefs_close.borrow().save();
             }
             if let Some(c_close) = c_close.upgrade() {
                 c_close.flush_finalize();
@@ -3002,6 +3459,7 @@ impl UniNoteWindow {
             slot_buttons_anchor,
             paper_cards_anchor,
             create_slot_anchor,
+            dynamic_popovers_anchor,
             vec![
                 thick_popover.clone(),
                 export_popover.clone(),
@@ -3019,12 +3477,30 @@ impl UniNoteWindow {
             }
             // I popover parentati manualmente devono essere sganciati prima della
             // finalizzazione della finestra per evitare warning/leak GTK.
-            if let Some((_canvas, _dashboard, _p1, _p2, _p3, _p4, _p5, _p6, _p7, popovers)) =
-                destroy_anchors.borrow_mut().take()
+            if let Some((
+                _canvas,
+                _dashboard,
+                _p1,
+                _p2,
+                _p3,
+                _p4,
+                _p5,
+                _p6,
+                _p7,
+                dynamic_popovers,
+                popovers,
+            )) = destroy_anchors.borrow_mut().take()
             {
                 for popover in popovers {
                     popover.unparent();
                 }
+                for weak in dynamic_popovers.borrow().iter() {
+                    if let Some(popover) = weak.upgrade() {
+                        popover.popdown();
+                        popover.unparent();
+                    }
+                }
+                dynamic_popovers.borrow_mut().clear();
             }
         });
 
@@ -3035,8 +3511,10 @@ impl UniNoteWindow {
             whiteboard_dock_box,
             stack,
             dashboard,
+            sync_page_dock,
         };
         win.sync_dock_mode();
+        (win.sync_page_dock)();
         win
     }
 
@@ -3075,56 +3553,57 @@ impl UniNoteWindow {
         let title = self.canvas.document_title();
         self.window.set_title(Some(&format!("UniNote — {}", title)));
         self.stack.set_visible_child_name("editor");
+        (self.sync_page_dock)();
+    }
+
+    fn is_pdf_path(path: &std::path::Path) -> bool {
+        path.extension()
+            .and_then(|ext| ext.to_str())
+            .map(|ext| ext.eq_ignore_ascii_case("pdf"))
+            .unwrap_or(false)
+    }
+
+    /// Apre un file esterno nella finestra corrente (PDF importato con backing o `.uninote`),
+    /// aggiornando dashboard, recenti, dock e mostrando un dialogo in caso di errore.
+    pub fn open_external_file(&self, path: &std::path::Path) -> Result<(), String> {
+        let is_pdf = Self::is_pdf_path(path);
+        let result: Result<(), String> = if is_pdf {
+            self.canvas.create_from_pdf(path).map_err(|e| e.to_string())
+        } else {
+            self.canvas.open_file(path.to_path_buf())
+        };
+        match result {
+            Ok(()) => {
+                if !is_pdf {
+                    register_recent_from_canvas(&self.canvas, &self.dashboard);
+                }
+                self.sync_dock_mode();
+                self.canvas.center_page_1();
+                self.show_editor();
+                self.dashboard.refresh();
+                Ok(())
+            }
+            Err(e) => {
+                let title = if is_pdf {
+                    "Errore apertura PDF"
+                } else {
+                    "Errore apertura documento"
+                };
+                eprintln!("Errore durante l'apertura di {}: {}", path.display(), e);
+                show_error_dialog(
+                    &self.window,
+                    title,
+                    &format!("Impossibile aprire {}: {}", path.display(), e),
+                );
+                Err(e)
+            }
+        }
     }
 
     pub fn open_file(app: &Application, path: &std::path::Path) -> Self {
-        let is_pdf = path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .map(|ext| ext.eq_ignore_ascii_case("pdf"))
-            .unwrap_or(false);
-
-        if is_pdf {
-            match Self::create_from_pdf(app, path) {
-                Ok(win) => win,
-                Err(e) => {
-                    eprintln!(
-                        "Errore durante l'apertura del PDF {}: {}",
-                        path.display(),
-                        e
-                    );
-                    let win = Self::new(app);
-                    show_error_dialog(
-                        &win.window,
-                        "Errore apertura PDF",
-                        &format!("Impossibile aprire {}: {}", path.display(), e),
-                    );
-                    win
-                }
-            }
-        } else {
-            let win = Self::new(app);
-            match win.canvas.open_file(path.to_path_buf()) {
-                Ok(()) => {
-                    win.sync_dock_mode();
-                    win.canvas.center_page_1();
-                    win.show_editor();
-                }
-                Err(e) => {
-                    eprintln!(
-                        "Errore durante l'apertura del documento {}: {}",
-                        path.display(),
-                        e
-                    );
-                    show_error_dialog(
-                        &win.window,
-                        "Errore apertura documento",
-                        &format!("Impossibile aprire {}: {}", path.display(), e),
-                    );
-                }
-            }
-            win
-        }
+        let win = Self::new(app);
+        let _ = win.open_external_file(path);
+        win
     }
 
     pub fn create_document(
@@ -3154,6 +3633,14 @@ impl UniNoteWindow {
 
         if let Err(e) = win.canvas.save_as(note_path.clone()) {
             eprintln!("Attenzione: impossibile inizializzare autosave: {}", e);
+            show_error_dialog(
+                &win.window,
+                "Errore salvataggio documento",
+                &format!(
+                    "Impossibile inizializzare l'autosave {}: {e}",
+                    note_path.display()
+                ),
+            );
         } else {
             register_recent_from_canvas(&win.canvas, &win.dashboard);
         }
@@ -3275,4 +3762,35 @@ fn register_recent_from_canvas(
     let mut store = store_rc.borrow_mut();
     store.add_recent(meta);
     let _ = store.save();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn debounce_coalesces_multiple_ticks_into_single_save() {
+        let pending: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+        let called = Rc::new(Cell::new(0u32));
+        for _ in 0..5 {
+            let called_ref = called.clone();
+            schedule_debounced(&pending, Duration::from_millis(40), move || {
+                called_ref.set(called_ref.get() + 1);
+            });
+        }
+        assert_eq!(called.get(), 0, "nessuna esecuzione sincrona");
+        assert!(pending.borrow().is_some(), "un solo timer pendente");
+
+        let ctx = glib::MainContext::default();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while called.get() == 0 && std::time::Instant::now() < deadline {
+            while ctx.pending() {
+                let _ = ctx.iteration(false);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(called.get(), 1, "i 5 tick devono produrre un solo save");
+        assert!(pending.borrow().is_none());
+    }
 }

@@ -2,10 +2,12 @@ use crate::backup;
 use crate::database::DocumentStore;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
-use std::sync::mpsc::{channel, Receiver, SendError, Sender};
-use std::sync::Arc;
+use std::sync::mpsc::{sync_channel, Receiver, SendError, Sender, SyncSender};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use uninote_core::Document;
+
+const REQUEST_QUEUE_CAPACITY: usize = 64;
 
 /// Stato del salvataggio del documento.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +35,8 @@ fn call_status(callback: &StatusCallback, status: SaveStatus) {
 pub enum StorageRequest {
     /// Salva la revisione del documento.
     SaveRevision { doc: Document, revision: u64 },
+    /// Notifica interna: preleva l'ultima revisione pendente (coalescing).
+    RevisionReady,
     /// Esporta una copia portabile mediante SQLite Backup API.
     ExportBackup {
         target_path: PathBuf,
@@ -54,11 +58,76 @@ pub enum StorageRequest {
     Shutdown,
 }
 
+struct RevisionQueue {
+    latest: Option<(Document, u64)>,
+    superseded: Vec<u64>,
+    max_revision: Option<u64>,
+    queued: bool,
+}
+
+impl RevisionQueue {
+    fn new() -> Self {
+        Self {
+            latest: None,
+            superseded: Vec::new(),
+            max_revision: None,
+            queued: false,
+        }
+    }
+}
+
+fn lock_queue(queue: &Arc<Mutex<RevisionQueue>>) -> std::sync::MutexGuard<'_, RevisionQueue> {
+    queue
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn process_latest_revision(
+    store: &mut DocumentStore,
+    callback: &StatusCallback,
+    queue: &Arc<Mutex<RevisionQueue>>,
+) {
+    loop {
+        let batch = {
+            let mut guard = lock_queue(queue);
+            if let Some((doc, revision)) = guard.latest.take() {
+                let skipped = std::mem::take(&mut guard.superseded);
+                Some((doc, revision, skipped))
+            } else {
+                guard.queued = false;
+                None
+            }
+        };
+        let Some((doc, revision, skipped)) = batch else {
+            return;
+        };
+
+        call_status(callback, SaveStatus::Saving(revision));
+        match store.save_document(&doc) {
+            Ok(()) => {
+                // Le revisioni intermedie coalesciate sono incluse nell'ultimo snapshot:
+                // notifica comunque il loro avanzamento per non lasciare stati appesi.
+                for skipped_revision in skipped {
+                    call_status(callback, SaveStatus::Saved(skipped_revision));
+                }
+                call_status(callback, SaveStatus::Saved(revision));
+            }
+            Err(e) => {
+                call_status(
+                    callback,
+                    SaveStatus::Error(format!("Errore salvataggio: {e}")),
+                );
+            }
+        }
+    }
+}
+
 /// Gestore del thread di background per salvataggi asincroni senza latenza nel percorso penna.
 pub struct StorageWorker {
-    sender: Sender<StorageRequest>,
+    sender: SyncSender<StorageRequest>,
     worker_thread: Option<JoinHandle<()>>,
     status_cb: StatusCallback,
+    revision_queue: Arc<Mutex<RevisionQueue>>,
 }
 
 impl StorageWorker {
@@ -71,7 +140,9 @@ impl StorageWorker {
         let mut store = DocumentStore::open_or_create(&file_path)?;
         let status_cb: StatusCallback = Arc::new(on_status_change);
         let thread_cb = Arc::clone(&status_cb);
-        let (tx, rx) = channel::<StorageRequest>();
+        let revision_queue = Arc::new(Mutex::new(RevisionQueue::new()));
+        let thread_queue = Arc::clone(&revision_queue);
+        let (tx, rx) = sync_channel::<StorageRequest>(REQUEST_QUEUE_CAPACITY);
 
         let thread_handle = thread::spawn(move || {
             while let Ok(req) = rx.recv() {
@@ -89,6 +160,9 @@ impl StorageWorker {
                                 );
                             }
                         }
+                    }
+                    StorageRequest::RevisionReady => {
+                        process_latest_revision(&mut store, &thread_cb, &thread_queue);
                     }
                     StorageRequest::ExportBackup {
                         target_path,
@@ -116,16 +190,20 @@ impl StorageWorker {
                         let _ = responder.send(res);
                     }
                     StorageRequest::Shutdown => {
+                        process_latest_revision(&mut store, &thread_cb, &thread_queue);
                         break;
                     }
                 }
             }
+            // In caso di chiusura del canale, persisti comunque l'ultima revisione pendente.
+            process_latest_revision(&mut store, &thread_cb, &thread_queue);
         });
 
         Ok(Self {
             sender: tx,
             worker_thread: Some(thread_handle),
             status_cb,
+            revision_queue,
         })
     }
 
@@ -137,17 +215,36 @@ impl StorageWorker {
     }
 
     pub fn save_revision(&self, doc: Document, revision: u64) {
-        if self
-            .sender
-            .send(StorageRequest::SaveRevision { doc, revision })
-            .is_err()
-        {
+        let should_send_token = {
+            let mut queue = lock_queue(&self.revision_queue);
+            if queue
+                .max_revision
+                .is_some_and(|max_revision| revision <= max_revision)
+            {
+                // Revisione non monotona (produttori concorrenti fuori ordine): scartata.
+                false
+            } else {
+                if let Some((_, superseded_revision)) = queue.latest.take() {
+                    queue.superseded.push(superseded_revision);
+                }
+                queue.max_revision = Some(revision);
+                queue.latest = Some((doc, revision));
+                if queue.queued {
+                    false
+                } else {
+                    queue.queued = true;
+                    true
+                }
+            }
+        };
+        if should_send_token && self.sender.send(StorageRequest::RevisionReady).is_err() {
+            lock_queue(&self.revision_queue).queued = false;
             self.notify_unavailable();
         }
     }
 
     pub fn export_backup(&self, target_path: PathBuf) -> Receiver<Result<(), String>> {
-        let (tx, rx) = channel();
+        let (tx, rx) = ::std::sync::mpsc::channel();
         match self.sender.send(StorageRequest::ExportBackup {
             target_path,
             responder: tx,
@@ -188,7 +285,7 @@ impl StorageWorker {
     }
 
     pub fn load_asset(&self, hash: impl Into<String>) -> Receiver<Result<Option<Vec<u8>>, String>> {
-        let (tx, rx) = channel();
+        let (tx, rx) = ::std::sync::mpsc::channel();
         match self.sender.send(StorageRequest::LoadAsset {
             hash: hash.into(),
             responder: tx,

@@ -49,11 +49,10 @@ fn test_extreme_dock_y_inputs_load_and_gui_contract() {
     }"#;
     fs::write(&file_path, json_negative).unwrap();
     let loaded_neg = AppPreferences::load_from_path(&file_path).expect("load negative dock_y");
-    assert_eq!(loaded_neg.dock_y, -9999.0);
-
-    // Verify window.rs initial dock clamping contract: .clamp(72.0, 600.0)
-    let clamped_neg = loaded_neg.dock_y.clamp(72.0, 600.0);
-    assert_eq!(clamped_neg, 72.0, "Negative dock_y must clamp to min 72.0");
+    assert_eq!(
+        loaded_neg.dock_y, 72.0,
+        "Negative dock_y must be sanitized to min 72.0"
+    );
 
     // Extreme positive dock_y
     let json_huge = r#"{
@@ -64,10 +63,10 @@ fn test_extreme_dock_y_inputs_load_and_gui_contract() {
     }"#;
     fs::write(&file_path, json_huge).unwrap();
     let loaded_huge = AppPreferences::load_from_path(&file_path).expect("load huge dock_y");
-    assert_eq!(loaded_huge.dock_y, 99999.0);
-
-    let clamped_huge = loaded_huge.dock_y.clamp(72.0, 600.0);
-    assert_eq!(clamped_huge, 600.0, "Huge dock_y must clamp to max 600.0");
+    assert_eq!(
+        loaded_huge.dock_y, 600.0,
+        "Huge dock_y must be sanitized to max 600.0"
+    );
 
     let _ = fs::remove_dir_all(temp_dir);
 }
@@ -86,7 +85,7 @@ fn test_extreme_stroke_width_inputs() {
     }"#;
     fs::write(&file_path, json_zero).unwrap();
     let loaded_zero = AppPreferences::load_from_path(&file_path).expect("load zero stroke_width");
-    assert_eq!(loaded_zero.stroke_width, 0.0);
+    assert_eq!(loaded_zero.stroke_width, 0.5);
 
     // stroke_width negative
     let json_neg = r#"{
@@ -98,7 +97,7 @@ fn test_extreme_stroke_width_inputs() {
     fs::write(&file_path, json_neg).unwrap();
     let loaded_neg =
         AppPreferences::load_from_path(&file_path).expect("load negative stroke_width");
-    assert_eq!(loaded_neg.stroke_width, -10.5);
+    assert_eq!(loaded_neg.stroke_width, 0.5);
 
     // stroke_width huge
     let json_huge = r#"{
@@ -109,7 +108,7 @@ fn test_extreme_stroke_width_inputs() {
     }"#;
     fs::write(&file_path, json_huge).unwrap();
     let loaded_huge = AppPreferences::load_from_path(&file_path).expect("load huge stroke_width");
-    assert_eq!(loaded_huge.stroke_width, 999.0);
+    assert_eq!(loaded_huge.stroke_width, 20.0);
 
     let _ = fs::remove_dir_all(temp_dir);
 }
@@ -175,34 +174,22 @@ fn test_in_memory_nan_or_inf_save_never_panics() {
     };
 
     let save_res = nan_prefs.save_to_path(&file_path);
-    // Observe serde_json behavior: does it write null, and how does load handle it?
     assert!(
         save_res.is_ok(),
-        "serde_json serializes NaN/Infinity as null without panicking"
+        "save_to_path deve sanitizzare i valori non finiti prima di scrivere"
     );
     let written = fs::read_to_string(&file_path).unwrap();
     assert!(
-        written.contains("null"),
-        "serde_json writes null for NaN/Inf"
+        !written.contains("null"),
+        "Il JSON salvato non deve contenere null per float: {written}"
     );
 
-    // Deserializing null back into f64 must fail gracefully in load_from_path
-    let reload_res = AppPreferences::load_from_path(&file_path);
-    assert!(
-        reload_res.is_err(),
-        "Loading null for f64 field must return Err"
-    );
-
-    // And AppPreferences::load() must recover gracefully to Default
-    // (Simulate load() behavior)
-    let fallback = reload_res.unwrap_or_default();
+    let loaded = AppPreferences::load_from_path(&file_path)
+        .expect("Il file sanitizzato deve essere ricaricabile");
+    assert_eq!(loaded.dock_y, 190.0, "NaN dock_y deve tornare al default");
     assert_eq!(
-        fallback.dock_y, 190.0,
-        "Fallback must produce Default dock_y"
-    );
-    assert_eq!(
-        fallback.stroke_width, 2.8,
-        "Fallback must produce Default stroke_width"
+        loaded.stroke_width, 2.8,
+        "Inf stroke_width deve tornare al default"
     );
 
     let _ = fs::remove_dir_all(temp_dir);
@@ -283,9 +270,10 @@ fn test_empty_slots_and_out_of_bounds_indices_sanitization() {
 // =========================================================================
 
 #[test]
-fn test_massive_slots_vector_150_slots_roundtrip() {
+fn test_massive_slots_vector_roundtrip_and_cap() {
     let temp_dir = make_adversarial_temp_dir("massive_slots");
     let file_path = temp_dir.join("150_slots.json");
+    let max_slots = preferences::MAX_PEN_SLOTS;
 
     let mut prefs = AppPreferences {
         dock_y: 200.0,
@@ -304,25 +292,40 @@ fn test_massive_slots_vector_150_slots_roundtrip() {
         ));
     }
 
-    let t0 = std::time::Instant::now();
-    prefs.save_to_path(&file_path).expect("save 150 slots");
-    let save_duration = t0.elapsed();
-    assert!(
-        save_duration.as_millis() < 50,
-        "Saving 150 slots must take < 50ms"
+    prefs.save_to_path(&file_path).expect("save capped slots");
+    let loaded = AppPreferences::load_from_path(&file_path).expect("load capped slots");
+    assert_eq!(
+        loaded.slots.len(),
+        max_slots,
+        "Il numero di slot deve essere limitato a MAX_PEN_SLOTS"
+    );
+    assert_eq!(
+        loaded.active_slot_index, 0,
+        "Indice oltre il limite deve essere ripristinato"
+    );
+    assert_eq!(
+        loaded.slots[max_slots - 1].name,
+        format!("Slot Color {}", max_slots - 1)
     );
 
-    let t1 = std::time::Instant::now();
-    let loaded = AppPreferences::load_from_path(&file_path).expect("load 150 slots");
-    let load_duration = t1.elapsed();
-    assert!(
-        load_duration.as_millis() < 50,
-        "Loading 150 slots must take < 50ms"
+    // Round-trip al limite esatto resta fedele
+    let exact = AppPreferences {
+        dock_y: 200.0,
+        stroke_width: 3.5,
+        slots: loaded.slots.clone(),
+        active_slot_index: max_slots - 1,
+        ..Default::default()
+    };
+    exact
+        .save_to_path(&file_path)
+        .expect("save exact max slots");
+    let reloaded = AppPreferences::load_from_path(&file_path).expect("reload exact max slots");
+    assert_eq!(reloaded.slots.len(), max_slots);
+    assert_eq!(reloaded.active_slot_index, max_slots - 1);
+    assert_eq!(
+        reloaded.slots[max_slots - 1].name,
+        format!("Slot Color {}", max_slots - 1)
     );
-
-    assert_eq!(loaded.slots.len(), 150);
-    assert_eq!(loaded.active_slot_index, 149);
-    assert_eq!(loaded.slots[149].name, "Slot Color 149");
 
     let _ = fs::remove_dir_all(temp_dir);
 }

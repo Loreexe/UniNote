@@ -48,7 +48,7 @@ fn test_c03_document_geometry_heterogeneous_vs_legacy_viewport_a4() {
         Viewport::find_page_index_at_y_in_document(&doc, y_on_page2),
         Some(2)
     );
-    assert_eq!(Viewport::find_page_index_at_y(y_on_page2, 3), 1);
+    assert_eq!(Viewport::find_page_index_at_y(y_on_page2, 3), Some(1));
 
     // La pagina 1 reale non è A4: il legacy Viewport non può rappresentarla.
     let legacy_p1 = Viewport::page_rect(1);

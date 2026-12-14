@@ -1,5 +1,22 @@
-use crate::geometry::CubicBezierSegment;
+use crate::geometry::{compute_width, CubicBezierSegment};
 use serde::{Deserialize, Serialize};
+
+/// Distanza tra un punto e un segmento usando `hypot` e proiezione normalizzata,
+/// evitando overflow sui quadrati con coordinate molto grandi (SC-19).
+fn point_segment_distance(px: f64, py: f64, p1: &StrokePoint, p2: &StrokePoint) -> f64 {
+    let vx = p2.x - p1.x;
+    let vy = p2.y - p1.y;
+    let seg_len = vx.hypot(vy);
+    if seg_len < 1e-3 {
+        return (px - p1.x).hypot(py - p1.y);
+    }
+    let ux = vx / seg_len;
+    let uy = vy / seg_len;
+    let t = ((px - p1.x) * ux + (py - p1.y) * uy).clamp(0.0, seg_len);
+    let proj_x = p1.x + ux * t;
+    let proj_y = p1.y + uy * t;
+    (px - proj_x).hypot(py - proj_y)
+}
 
 /// Confronta due rettangoli con tolleranza relativa, richiedendo valori finiti in entrambi.
 fn rect_matches(a: Rect, b: Rect) -> bool {
@@ -428,9 +445,7 @@ impl Stroke {
 
         let mut len = 0.0;
         for w in self.points.windows(2) {
-            let dx = w[1].x - w[0].x;
-            let dy = w[1].y - w[0].y;
-            len += (dx * dx + dy * dy).sqrt();
+            len += (w[1].x - w[0].x).hypot(w[1].y - w[0].y);
         }
         len
     }
@@ -451,10 +466,8 @@ impl Stroke {
 
         // 1. Controllo prossimità punti
         for p in &self.points {
-            let dx = p.x - px;
-            let dy = p.y - py;
             let eff_r = radius + p.width / 2.0;
-            if dx * dx + dy * dy <= eff_r * eff_r {
+            if (p.x - px).hypot(p.y - py) <= eff_r {
                 return true;
             }
         }
@@ -463,18 +476,8 @@ impl Stroke {
         for w in self.points.windows(2) {
             let p1 = &w[0];
             let p2 = &w[1];
-            let l2 = (p2.x - p1.x).powi(2) + (p2.y - p1.y).powi(2);
-            let dist_sq = if l2 < 1e-6 {
-                (px - p1.x).powi(2) + (py - p1.y).powi(2)
-            } else {
-                let t = (((px - p1.x) * (p2.x - p1.x) + (py - p1.y) * (p2.y - p1.y)) / l2)
-                    .clamp(0.0, 1.0);
-                let proj_x = p1.x + t * (p2.x - p1.x);
-                let proj_y = p1.y + t * (p2.y - p1.y);
-                (px - proj_x).powi(2) + (py - proj_y).powi(2)
-            };
             let eff_w = p1.width.max(p2.width) / 2.0 + radius;
-            if dist_sq <= eff_w * eff_w {
+            if point_segment_distance(px, py, p1, p2) <= eff_w {
                 return true;
             }
         }
@@ -501,13 +504,9 @@ impl Stroke {
             return false;
         }
 
-        let r_sq = radius * radius;
-
         // 1. Controllo prossimità punti della centerline
         for p in &self.points {
-            let dx = p.x - px;
-            let dy = p.y - py;
-            if dx * dx + dy * dy <= r_sq {
+            if (p.x - px).hypot(p.y - py) <= radius {
                 return true;
             }
         }
@@ -516,17 +515,7 @@ impl Stroke {
         for w in self.points.windows(2) {
             let p1 = &w[0];
             let p2 = &w[1];
-            let l2 = (p2.x - p1.x).powi(2) + (p2.y - p1.y).powi(2);
-            let dist_sq = if l2 < 1e-6 {
-                (px - p1.x).powi(2) + (py - p1.y).powi(2)
-            } else {
-                let t = (((px - p1.x) * (p2.x - p1.x) + (py - p1.y) * (p2.y - p1.y)) / l2)
-                    .clamp(0.0, 1.0);
-                let proj_x = p1.x + t * (p2.x - p1.x);
-                let proj_y = p1.y + t * (p2.y - p1.y);
-                (px - proj_x).powi(2) + (py - proj_y).powi(2)
-            };
-            if dist_sq <= r_sq {
+            if point_segment_distance(px, py, p1, p2) <= radius {
                 return true;
             }
         }
@@ -535,7 +524,11 @@ impl Stroke {
     }
 
     /// Trasla tutti i punti, campioni grezzi, bounding box e curve Bézier in-place con zero allocazioni.
+    /// Input non finiti vengono ignorati per non contaminare la geometria (SC-11).
     pub fn translate(&mut self, dx: f64, dy: f64) {
+        if !dx.is_finite() || !dy.is_finite() {
+            return;
+        }
         for p in &mut self.points {
             p.x += dx;
             p.y += dy;
@@ -609,26 +602,38 @@ impl Stroke {
     }
 
     /// Modifica lo spessore base del tratto postumo, ricalcolando proporzionalmente la larghezza dei punti.
+    ///
+    /// Se la base precedente è nulla, negativa, non finita o troppo piccola (<= 1e-6),
+    /// le larghezze vengono rigenerate dalla pressione dei punti con il nuovo stile (SC-12).
     pub fn set_base_width(&mut self, new_width: f64) {
         if !new_width.is_finite() || new_width <= 0.0 {
             return;
         }
         let old_width = self.style.base_width;
-        let factor = if old_width > 1e-6 {
+        let old_valid = old_width.is_finite() && old_width > 1e-6;
+        let factor = if old_valid {
             new_width / old_width
         } else {
             1.0
         };
         self.style.base_width = new_width;
 
-        for p in &mut self.points {
-            p.width *= factor;
+        if old_valid {
+            for p in &mut self.points {
+                p.width *= factor;
+            }
+            for seg in &mut self.cached_bezier {
+                seg.width0 *= factor;
+                seg.width1 *= factor;
+            }
+            self.cached_bbox = self.compute_bounding_box();
+        } else {
+            let style = self.style.clone();
+            for p in &mut self.points {
+                p.width = compute_width(Some(p.pressure), &style);
+            }
+            self.recompute_cache();
         }
-        for seg in &mut self.cached_bezier {
-            seg.width0 *= factor;
-            seg.width1 *= factor;
-        }
-        self.cached_bbox = self.compute_bounding_box();
     }
 
     /// Esegue il taglio geometrico analitico del tratto tramite un cerchio gomma (centro e raggio).

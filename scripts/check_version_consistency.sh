@@ -37,6 +37,16 @@ done
 META_VERSION="$(awk '/<release version=/{match($0, /version="[^"]+"/); v=substr($0, RSTART+9, RLENGTH-10); print v; exit}' data/org.uninote.UniNote.metainfo.xml)"
 [[ "${META_VERSION}" == "${CARGO_VERSION}" ]] || fail "metainfo ultima release=${META_VERSION} != ${CARGO_VERSION}"
 
-[[ -f "packaging/release-notes/v${CARGO_VERSION}.md" ]] || fail "manca packaging/release-notes/v${CARGO_VERSION}.md"
+grep -q '<project_license>GPL-3.0-only</project_license>' data/org.uninote.UniNote.metainfo.xml \
+    || fail "metainfo project_license non è GPL-3.0-only (SPDX)"
+for pkgbuild in packaging/aur/uninote/PKGBUILD packaging/aur/PKGBUILD; do
+    grep -q "license=('GPL-3.0-only')" "${pkgbuild}" \
+        || fail "${pkgbuild} license non è GPL-3.0-only (SPDX)"
+done
+
+NOTES_FILE="packaging/release-notes/v${CARGO_VERSION}.md"
+[[ -f "${NOTES_FILE}" ]] || fail "manca ${NOTES_FILE}"
+grep -q "^## 🚀 UniNote v${CARGO_VERSION} — " "${NOTES_FILE}" \
+    || fail "${NOTES_FILE} non inizia con intestazione conforme a RULES §3.2"
 
 echo "Versioni coerenti: ${CARGO_VERSION}"

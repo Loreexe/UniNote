@@ -95,11 +95,12 @@ impl Default for PalmRejectionEngine {
 
 impl PalmRejectionEngine {
     pub fn set_touch_mode(&mut self, mode: TouchMode) {
-        self.touch_mode = mode;
-        if mode == TouchMode::Off {
+        if self.touch_mode != mode || mode == TouchMode::Off {
+            // Riconcilia i set di slot al cambio modalità o all'ingresso in Off (SC-10).
             self.active_touch_slots.clear();
             self.suppressed_touch_slots.clear();
         }
+        self.touch_mode = mode;
     }
 
     pub fn touch_mode(&self) -> TouchMode {
@@ -276,13 +277,18 @@ impl PalmRejectionEngine {
 
             DeviceKind::Touch => {
                 self.total_touch_events += 1;
+                let is_release = matches!(sample.phase, InputPhase::Up | InputPhase::Cancel);
 
                 if sample.phase == InputPhase::Down {
                     self.active_touch_slots.insert(sample.source_id);
                 }
 
-                // 1. In modalità TouchMode::Off tutto il touch è sempre bloccato
+                // 1. In modalità TouchMode::Off tutto il touch è sempre bloccato,
+                // ma i rilasci devono comunque rimuovere gli slot attivi (SC-10).
                 if self.touch_mode == TouchMode::Off {
+                    if is_release {
+                        self.on_touch_release(sample.source_id);
+                    }
                     self.suppressed_touch_events += 1;
                     return InputDisposition::Suppress;
                 }
@@ -291,7 +297,7 @@ impl PalmRejectionEngine {
                 let pen_blocking = self.is_pen_active();
 
                 if pen_blocking {
-                    if sample.phase == InputPhase::Up || sample.phase == InputPhase::Cancel {
+                    if is_release {
                         self.on_touch_release(sample.source_id);
                     } else {
                         // Registra questo slot touch (anche su Move) per ignorarlo fino al rilascio fisico completo
@@ -303,14 +309,14 @@ impl PalmRejectionEngine {
 
                 // 4. Se lo slot touch è iniziato mentre la penna bloccava, continua a sopprimerlo
                 if self.suppressed_touch_slots.contains(&sample.source_id) {
-                    if sample.phase == InputPhase::Up || sample.phase == InputPhase::Cancel {
+                    if is_release {
                         self.on_touch_release(sample.source_id);
                     }
                     self.suppressed_touch_events += 1;
                     return InputDisposition::Suppress;
                 }
 
-                if sample.phase == InputPhase::Up || sample.phase == InputPhase::Cancel {
+                if is_release {
                     self.on_touch_release(sample.source_id);
                 }
 

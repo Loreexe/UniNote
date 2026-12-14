@@ -546,11 +546,11 @@ fn test_serde_skip_isolation_page_and_document_json() {
     // 2. Deserialize single Page
     let mut deserialized_page: Page =
         serde_json::from_str(&page_json).expect("Page JSON deserialization failed");
-    // Under #[serde(skip, default)], deserialized spatial_index must be empty
-    assert_eq!(deserialized_page.spatial_index.len(), 0);
-    assert!(deserialized_page.spatial_index.is_empty());
+    // C-07: l'indice spaziale viene ricostruito automaticamente alla deserializzazione.
+    assert_eq!(deserialized_page.spatial_index.len(), 20);
+    assert!(!deserialized_page.spatial_index.is_empty());
 
-    // Rehydrate
+    // Rehydrate esplicito idempotente
     deserialized_page.rebuild_spatial_index();
     assert_eq!(deserialized_page.spatial_index.len(), 20);
 
@@ -564,10 +564,10 @@ fn test_serde_skip_isolation_page_and_document_json() {
     // 4. Deserialize Document
     let mut deserialized_doc: Document =
         serde_json::from_str(&doc_json).expect("Document JSON deserialization failed");
-    assert_eq!(deserialized_doc.pages[0].spatial_index.len(), 0);
-    assert!(deserialized_doc.pages[0].spatial_index.is_empty());
+    assert_eq!(deserialized_doc.pages[0].spatial_index.len(), 20);
+    assert!(!deserialized_doc.pages[0].spatial_index.is_empty());
 
-    // Rebuild all
+    // Rebuild all idempotente
     deserialized_doc.rebuild_spatial_indices();
     assert_eq!(deserialized_doc.pages[0].spatial_index.len(), 20);
 }

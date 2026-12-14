@@ -52,71 +52,89 @@ pub fn create_icon(kind: IconKind, size: i32, custom_color: Option<gdk::RGBA>) -
 
     area.set_draw_func(move |widget, cr, width, height| {
         let rgba = custom_color.unwrap_or_else(|| widget.color());
-
-        if kind == IconKind::AppLogo {
-            draw_app_logo(cr, width as f64, height as f64);
-            return;
-        }
-
-        // Coordinate space 24x24 standard Lucide
         let w = width as f64;
         let h = height as f64;
-        let scale = (w.min(h) / 24.0).max(0.01);
-        let pad_x = (w - 24.0 * scale) / 2.0;
-        let pad_y = (h - 24.0 * scale) / 2.0;
-
-        cr.save().expect("cairo save");
-        cr.translate(pad_x, pad_y);
-        cr.scale(scale, scale);
-
-        cr.set_source_rgba(
-            rgba.red() as f64,
-            rgba.green() as f64,
-            rgba.blue() as f64,
-            rgba.alpha() as f64,
+        draw_icon(
+            kind,
+            cr,
+            w,
+            h,
+            (
+                rgba.red() as f64,
+                rgba.green() as f64,
+                rgba.blue() as f64,
+                rgba.alpha() as f64,
+            ),
         );
-        cr.set_line_width(2.0);
-        cr.set_line_cap(cairo::LineCap::Round);
-        cr.set_line_join(cairo::LineJoin::Round);
-
-        match kind {
-            IconKind::AppLogo => {} // gestito sopra
-            IconKind::Undo => draw_undo(cr),
-            IconKind::Redo => draw_redo(cr),
-            IconKind::ChevronDown => draw_chevron_down(cr),
-            IconKind::ChevronUp => draw_chevron_up(cr),
-            IconKind::PenTool => draw_pen_tool(cr),
-            IconKind::Eraser => draw_eraser(cr),
-            IconKind::Highlighter => draw_highlighter(cr),
-            IconKind::Math => draw_math(cr),
-            IconKind::Type => draw_type(cr),
-            IconKind::Line => draw_line(cr),
-            IconKind::Shapes => draw_shapes(cr),
-            IconKind::Export => draw_export(cr),
-            IconKind::Settings => draw_settings(cr),
-            IconKind::ChevronLeft => draw_chevron_left(cr),
-            IconKind::ChevronRight => draw_chevron_right(cr),
-            IconKind::Page => draw_page(cr),
-            IconKind::Add => draw_add(cr),
-            IconKind::Minus => draw_minus(cr),
-            IconKind::PenLine => draw_pen_line(cr),
-            IconKind::Select => draw_select(cr),
-            IconKind::SelectRect => draw_select_rect(cr),
-            IconKind::MoreVertical => draw_more_vertical(cr),
-            IconKind::Edit => draw_edit(cr),
-            IconKind::Copy => draw_copy(cr),
-            IconKind::Trash => draw_trash(cr),
-            IconKind::Folder => draw_folder(cr),
-            IconKind::FolderPlus => draw_folder_plus(cr),
-            IconKind::FolderOpen => draw_folder_open(cr),
-            IconKind::Cloud => draw_cloud(cr),
-            IconKind::LaserPointer => draw_laser_pointer(cr),
-        }
-
-        cr.restore().expect("cairo restore");
     });
 
     area
+}
+
+/// Disegna l'icona richiesta sul contesto Cairo senza mai panicare in caso di stato errore.
+pub fn draw_icon(kind: IconKind, cr: &cairo::Context, w: f64, h: f64, rgba: (f64, f64, f64, f64)) {
+    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    if kind == IconKind::AppLogo {
+        draw_app_logo(cr, w, h);
+        return;
+    }
+    if cr.status().is_err() {
+        return;
+    }
+
+    // Coordinate space 24x24 standard Lucide
+    let scale = (w.min(h) / 24.0).max(0.01);
+    let pad_x = (w - 24.0 * scale) / 2.0;
+    let pad_y = (h - 24.0 * scale) / 2.0;
+
+    if cr.save().is_err() {
+        return;
+    }
+    cr.translate(pad_x, pad_y);
+    cr.scale(scale, scale);
+
+    cr.set_source_rgba(rgba.0, rgba.1, rgba.2, rgba.3);
+    cr.set_line_width(2.0);
+    cr.set_line_cap(cairo::LineCap::Round);
+    cr.set_line_join(cairo::LineJoin::Round);
+
+    match kind {
+        IconKind::AppLogo => {} // gestito sopra
+        IconKind::Undo => draw_undo(cr),
+        IconKind::Redo => draw_redo(cr),
+        IconKind::ChevronDown => draw_chevron_down(cr),
+        IconKind::ChevronUp => draw_chevron_up(cr),
+        IconKind::PenTool => draw_pen_tool(cr),
+        IconKind::Eraser => draw_eraser(cr),
+        IconKind::Highlighter => draw_highlighter(cr),
+        IconKind::Math => draw_math(cr),
+        IconKind::Type => draw_type(cr),
+        IconKind::Line => draw_line(cr),
+        IconKind::Shapes => draw_shapes(cr),
+        IconKind::Export => draw_export(cr),
+        IconKind::Settings => draw_settings(cr),
+        IconKind::ChevronLeft => draw_chevron_left(cr),
+        IconKind::ChevronRight => draw_chevron_right(cr),
+        IconKind::Page => draw_page(cr),
+        IconKind::Add => draw_add(cr),
+        IconKind::Minus => draw_minus(cr),
+        IconKind::PenLine => draw_pen_line(cr),
+        IconKind::Select => draw_select(cr),
+        IconKind::SelectRect => draw_select_rect(cr),
+        IconKind::MoreVertical => draw_more_vertical(cr),
+        IconKind::Edit => draw_edit(cr),
+        IconKind::Copy => draw_copy(cr),
+        IconKind::Trash => draw_trash(cr),
+        IconKind::Folder => draw_folder(cr),
+        IconKind::FolderPlus => draw_folder_plus(cr),
+        IconKind::FolderOpen => draw_folder_open(cr),
+        IconKind::Cloud => draw_cloud(cr),
+        IconKind::LaserPointer => draw_laser_pointer(cr),
+    }
+
+    let _ = cr.restore();
 }
 
 fn draw_undo(cr: &cairo::Context) {
@@ -511,7 +529,7 @@ fn draw_copy(cr: &cairo::Context) {
     let _ = cr.stroke();
 }
 
-fn draw_trash(cr: &cairo::Context) {
+pub fn draw_trash(cr: &cairo::Context) {
     // Coperchio orizzontale
     cr.move_to(3.0, 6.0);
     cr.line_to(21.0, 6.0);
@@ -524,12 +542,12 @@ fn draw_trash(cr: &cairo::Context) {
     cr.line_to(16.0, 6.0);
     let _ = cr.stroke();
 
-    // Secchio
+    // Secchio (angoli inferiori disegnati in senso orario sui quadranti corretti)
     cr.move_to(5.0, 6.0);
     cr.line_to(6.0, 19.0);
-    cr.arc(8.0, 19.0, 2.0, PI, PI / 2.0);
+    cr.arc_negative(8.0, 19.0, 2.0, PI, PI / 2.0);
     cr.line_to(16.0, 21.0);
-    cr.arc(16.0, 19.0, 2.0, PI / 2.0, 0.0);
+    cr.arc_negative(16.0, 19.0, 2.0, PI / 2.0, 0.0);
     cr.line_to(19.0, 6.0);
     let _ = cr.stroke();
 
@@ -662,22 +680,30 @@ fn draw_laser_pointer(cr: &cairo::Context) {
 }
 
 /// Disegna il logo ufficiale UniNote: Monogramma 'U' accademico fuso con un pennino stilografico di precisione.
-fn draw_app_logo(cr: &cairo::Context, w: f64, h: f64) {
-    if w <= 0.0 || h <= 0.0 {
+pub fn draw_app_logo(cr: &cairo::Context, w: f64, h: f64) {
+    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
         return;
     }
-    cr.save().expect("cairo save");
+    if cr.status().is_err() {
+        return;
+    }
+    if cr.save().is_err() {
+        return;
+    }
 
     let s = w.min(h);
     let r = s * (8.5 / 36.0); // Raggio squircle proporzionale
+                              // Centra il logo nei widget non quadrati lasciando il resto trasparente.
+    cr.translate((w - s) / 2.0, (h - s) / 2.0);
 
     // 1. Sfondo Squircle con gradiente oceanico DMS (#004D65 -> #00222E)
     draw_rounded_rect(cr, 0.0, 0.0, s, s, r);
     let pat = cairo::LinearGradient::new(0.0, 0.0, s, s);
     pat.add_color_stop_rgb(0.0, 0.0, 0.302, 0.396); // #004D65
     pat.add_color_stop_rgb(1.0, 0.0, 0.133, 0.180); // #00222E
-    cr.set_source(&pat).expect("gradient pattern");
-    let _ = cr.fill_preserve();
+    if cr.set_source(&pat).is_ok() {
+        let _ = cr.fill_preserve();
+    }
 
     // Bordo interno a luce radente ciano ultra-sottile (1px)
     cr.set_source_rgba(0.427, 0.824, 1.0, 0.22);
@@ -701,7 +727,10 @@ fn draw_app_logo(cr: &cairo::Context, w: f64, h: f64) {
     let _ = cr.stroke();
 
     // 3. Penna a sfera inclinata di 25 gradi ancorata a (18.0, 28.5)
-    cr.save().expect("cairo save pen");
+    if cr.save().is_err() {
+        let _ = cr.restore();
+        return;
+    }
     cr.translate(18.0, 28.5);
     cr.rotate(25.0 * PI / 180.0);
 
@@ -719,13 +748,15 @@ fn draw_app_logo(cr: &cairo::Context, w: f64, h: f64) {
 
     // Tappino superiore in metallo: rect x="-.85" y="-21.2" width="1.7" height="1.8" rx=".5"
     draw_rounded_rect(cr, -0.85, -21.2, 1.7, 1.8, 0.5);
-    cr.set_source(&metal_pat).expect("metal pattern");
-    let _ = cr.fill();
+    if cr.set_source(&metal_pat).is_ok() {
+        let _ = cr.fill();
+    }
 
     // Fusto penna: rect x="-1.75" y="-19.8" width="3.5" height="13.7" rx="1.35"
     draw_rounded_rect(cr, -1.75, -19.8, 3.5, 13.7, 1.35);
-    cr.set_source(&body_pat).expect("body pattern");
-    let _ = cr.fill_preserve();
+    if cr.set_source(&body_pat).is_ok() {
+        let _ = cr.fill_preserve();
+    }
     cr.set_source_rgb(0.698, 0.918, 1.0); // #B2EAFF
     cr.set_line_width(0.35);
     let _ = cr.stroke();
@@ -778,8 +809,9 @@ fn draw_app_logo(cr: &cairo::Context, w: f64, h: f64) {
     cr.line_to(0.38, -0.7);
     cr.line_to(-0.38, -0.7);
     cr.close_path();
-    cr.set_source(&metal_pat).expect("metal pattern");
-    let _ = cr.fill_preserve();
+    if cr.set_source(&metal_pat).is_ok() {
+        let _ = cr.fill_preserve();
+    }
     cr.set_source_rgb(0.729, 0.863, 0.922); // #BADCEB
     cr.set_line_width(0.3);
     let _ = cr.stroke();
@@ -791,9 +823,9 @@ fn draw_app_logo(cr: &cairo::Context, w: f64, h: f64) {
     cr.set_line_width(0.65);
     let _ = cr.stroke();
 
-    cr.restore().expect("cairo restore pen");
+    let _ = cr.restore();
 
-    cr.restore().expect("cairo restore");
+    let _ = cr.restore();
 }
 
 fn draw_rounded_rect(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {

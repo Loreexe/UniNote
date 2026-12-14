@@ -135,10 +135,14 @@ fn test_lasso_ray_grazing_vertices_and_horizontal_edges() {
     // Poligono con bordi perfettamente orizzontali e vertici alle stesse quote Y
     let poly = vec![(10.0, 50.0), (100.0, 50.0), (100.0, 150.0), (10.0, 150.0)];
 
-    // Raggio orizzontale a py = 50.0 (esattamente lungo il bordo orizzontale superiore)
-    // Nessun panic o divisione per zero
-    let inside_50 = point_in_polygon(50.0, 50.0, &poly);
-    let _ = inside_50; // Valore ben definito senza crash
+    // Semantica bordo inclusiva (SC-20): tutti gli edge e i vertici sono interni.
+    assert!(point_in_polygon(50.0, 50.0, &poly)); // bordo superiore
+    assert!(point_in_polygon(50.0, 150.0, &poly)); // bordo inferiore
+    assert!(point_in_polygon(10.0, 100.0, &poly)); // bordo sinistro
+    assert!(point_in_polygon(100.0, 100.0, &poly)); // bordo destro
+    for &(vx, vy) in &poly {
+        assert!(point_in_polygon(vx, vy, &poly));
+    }
 
     // Punti chiaramente interni ed esterni
     assert!(point_in_polygon(50.0, 100.0, &poly));

@@ -32,30 +32,11 @@ fn render_icon_to_surface(kind: IconKind, size: i32) -> (ImageSurface, Context) 
     let h = size as f64;
 
     if kind == IconKind::AppLogo {
-        // AppLogo direct Cairo rendering matching icons.rs
-        render_app_logo_pipeline(&cr, w, h);
+        // Invoca direttamente la funzione di produzione.
+        icons::draw_app_logo(&cr, w, h);
     } else {
-        // Standard Lucide 24x24 pipeline matching icons.rs
-        let scale = (w.min(h) / 24.0).max(0.01);
-        let pad_x = (w - 24.0 * scale) / 2.0;
-        let pad_y = (h - 24.0 * scale) / 2.0;
-
-        cr.save().expect("cairo save");
-        cr.translate(pad_x, pad_y);
-        cr.scale(scale, scale);
-
-        cr.set_source_rgba(1.0, 1.0, 1.0, 1.0);
-        cr.set_line_width(2.0);
-        cr.set_line_cap(gtk4::cairo::LineCap::Round);
-        cr.set_line_join(gtk4::cairo::LineJoin::Round);
-
-        match kind {
-            IconKind::Settings => render_settings_pipeline(&cr),
-            IconKind::Highlighter => render_highlighter_pipeline(&cr),
-            _ => panic!("Unsupported icon kind in test renderer"),
-        }
-
-        cr.restore().expect("cairo restore");
+        // Invoca la pipeline di produzione condivisa da create_icon.
+        icons::draw_icon(kind, &cr, w, h, (1.0, 1.0, 1.0, 1.0));
     }
 
     (surface, cr)
@@ -440,24 +421,115 @@ fn test_gtk_brand_badge_and_create_icon_widgets() {
     }
 }
 
+fn css_rule_block<'a>(css: &'a str, selector: &str) -> Option<&'a str> {
+    let needle = format!("{selector} {{");
+    let mut pos = 0usize;
+    for line in css.split_inclusive('\n') {
+        if line.trim() == needle {
+            let brace = pos + line.find('{')?;
+            let rest = &css[brace + 1..];
+            let end = rest.find('}')?;
+            return Some(&rest[..end]);
+        }
+        pos += line.len();
+    }
+    None
+}
+
 #[test]
 fn test_brand_badge_css_properties() {
     let css = include_str!("../src/style.css");
+    let block = css_rule_block(css, "button.dms-brand-badge")
+        .expect("CSS must define exact button.dms-brand-badge rule");
+    assert!(
+        block.contains("background-color: transparent;"),
+        "Badge background must be transparent: {block}"
+    );
+    assert!(
+        block.contains("border: 1px solid transparent;"),
+        "Badge border must be visually borderless (transparent): {block}"
+    );
+    assert!(
+        block.contains("box-shadow: none;"),
+        "Badge must have no box shadow: {block}"
+    );
+    assert!(
+        block.contains("padding: 4px 8px;"),
+        "Badge padding must match design: {block}"
+    );
+    assert!(
+        block.contains("color: @dms_text_primary;"),
+        "Badge must inherit primary text token: {block}"
+    );
+}
 
+#[test]
+fn test_css_dialog_error_class_is_defined_in_both_themes() {
+    let css = include_str!("../src/style.css");
+    let dark = css_rule_block(css, ".dms-dialog-error").expect("CSS must define .dms-dialog-error");
+    assert!(dark.contains("color: @dms_accent_coral;"));
+    let light = css_rule_block(css, ".light-theme .dms-dialog-error")
+        .expect("CSS must define light variant of .dms-dialog-error");
+    assert!(light.contains("color: #BA1A1A;"));
+}
+
+#[test]
+fn test_css_custom_dms_classes_used_in_sources_are_defined() {
+    let css = include_str!("../src/style.css");
+    let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut missing = Vec::new();
+    for entry in std::fs::read_dir(&src_dir).unwrap().flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        let source = std::fs::read_to_string(&path).unwrap();
+        for literal in source.split('"').skip(1).step_by(2) {
+            for token in literal.split_whitespace() {
+                let is_custom = token.starts_with("dms-") || token.starts_with("badge-");
+                if !is_custom || !token.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+                    continue;
+                }
+                if !css.contains(&format!(".{token}")) {
+                    missing.push(format!(
+                        "{token} ({})",
+                        path.file_name().unwrap().to_string_lossy()
+                    ));
+                }
+            }
+        }
+    }
+    missing.sort();
+    missing.dedup();
     assert!(
-        css.contains(".dms-brand-badge"),
-        "CSS must define .dms-brand-badge class"
+        missing.is_empty(),
+        "Custom CSS classes used in sources but missing in style.css: {missing:?}"
     );
-    assert!(
-        css.contains("background-color: transparent;"),
-        "Badge background must be transparent"
+}
+
+#[test]
+fn test_css_new_folder_selector_is_not_duplicated_and_light_hovers_exist() {
+    let css = include_str!("../src/style.css");
+    let occurrences = css
+        .lines()
+        .filter(|line| line.trim() == ".dms-btn-new-folder {")
+        .count();
+    assert_eq!(
+        occurrences, 1,
+        ".dms-btn-new-folder must be defined exactly once"
     );
-    assert!(css.contains("border: none;"), "Badge must have no border");
-    assert!(
-        css.contains("box-shadow: none;"),
-        "Badge must have no box shadow"
-    );
-    assert!(css.contains("padding: 0;"), "Badge must have 0 padding");
+    for selector in [
+        ".light-theme .dms-btn-primary:hover",
+        ".light-theme .dms-btn-secondary:hover",
+        ".light-theme .dms-header-btn-icon:hover",
+    ] {
+        let block = css_rule_block(css, selector)
+            .unwrap_or_else(|| panic!("Missing light hover rule: {selector}"));
+        assert!(
+            block.contains("background-color:"),
+            "{selector} must override hover background in light theme"
+        );
+    }
 }
 
 // ============================================================================
@@ -526,14 +598,79 @@ fn test_highlighter_chisel_geometry_invariants() {
 }
 
 #[test]
-fn test_app_logo_zero_dimensions_panics_on_singular_matrix() {
-    let surface = ImageSurface::create(Format::ARgb32, 1, 1).unwrap();
+fn test_draw_app_logo_degenerate_dimensions_and_error_state_no_panic() {
+    let surface = ImageSurface::create(Format::ARgb32, 32, 32).unwrap();
     let cr = Context::new(&surface).unwrap();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        render_app_logo_pipeline(&cr, 0.0, 0.0);
+        icons::draw_app_logo(&cr, 0.0, 0.0);
+        icons::draw_app_logo(&cr, -10.0, 20.0);
+        icons::draw_app_logo(&cr, f64::NAN, 32.0);
+        icons::draw_app_logo(&cr, 32.0, f64::INFINITY);
+        icons::draw_app_logo(&cr, f64::NEG_INFINITY, f64::NAN);
     }));
     assert!(
-        result.is_err(),
-        "draw_app_logo at 0x0 panics with 'cairo restore: InvalidMatrix' due to scale(0,0) without .max(0.01)"
+        result.is_ok(),
+        "draw_app_logo must never panic on invalid sizes"
+    );
+
+    // Contesto Cairo in stato errore: nessun panic e nessuna scrittura.
+    let err_surface = ImageSurface::create(Format::ARgb32, 16, 16).unwrap();
+    let err_cr = Context::new(&err_surface).unwrap();
+    err_cr.scale(f64::NAN, f64::INFINITY);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        icons::draw_app_logo(&err_cr, 16.0, 16.0);
+        icons::draw_icon(IconKind::Trash, &err_cr, 16.0, 16.0, (1.0, 1.0, 1.0, 1.0));
+    }));
+    assert!(
+        result.is_ok(),
+        "icons must not panic with Cairo error context"
+    );
+}
+
+#[test]
+fn test_draw_app_logo_centered_in_non_square_widget() {
+    // Widget 64x32: il logo 32x32 deve essere centrato orizzontalmente (x in [16, 48]).
+    let surface = ImageSurface::create(Format::ARgb32, 64, 32).unwrap();
+    let cr = Context::new(&surface).unwrap();
+    icons::draw_app_logo(&cr, 64.0, 32.0);
+    assert!(cr.status().is_ok());
+    drop(cr);
+    let stride = surface.stride() as usize;
+    let data = surface.take_data().unwrap();
+    let pixel_alpha = |x: usize, y: usize| data[y * stride + x * 4 + 3];
+    assert_eq!(pixel_alpha(2, 16), 0, "left margin must stay transparent");
+    assert_eq!(pixel_alpha(61, 16), 0, "right margin must stay transparent");
+    assert!(pixel_alpha(32, 16) > 0, "center must be painted");
+}
+
+#[test]
+fn test_draw_trash_corners_do_not_loop_over_bucket() {
+    let size = 24;
+    let scale = 10;
+    let surface = ImageSurface::create(Format::ARgb32, size * scale, size * scale).unwrap();
+    let cr = Context::new(&surface).unwrap();
+    cr.scale(scale as f64, scale as f64);
+    cr.set_source_rgba(1.0, 1.0, 1.0, 1.0);
+    cr.set_line_width(2.0);
+    cr.set_line_cap(gtk4::cairo::LineCap::Round);
+    cr.set_line_join(gtk4::cairo::LineJoin::Round);
+    icons::draw_trash(&cr);
+    drop(cr);
+    let stride = surface.stride() as usize;
+    let data = surface.take_data().unwrap();
+    let alpha_at_logical = |lx: f64, ly: f64| {
+        let x = (lx * scale as f64) as usize;
+        let y = (ly * scale as f64) as usize;
+        data[y * stride + x * 4 + 3]
+    };
+    // Il vecchio arco positivo disegnava il lato superiore del cerchio attorno a (8, 17).
+    assert_eq!(
+        alpha_at_logical(8.0, 17.0),
+        0,
+        "trash corner must not arc through the inner bucket area"
+    );
+    assert!(
+        alpha_at_logical(7.0, 20.2) > 0,
+        "bottom-left rounded corner must be painted"
     );
 }

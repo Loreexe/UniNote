@@ -20,12 +20,23 @@
 #>
 param(
     [string]$GvsbuildVersion = "2026.10.0",
+    [string]$GvsbuildSha256 = "8005b860447e73b10c7f508b1f348e2b6390e01dd61fd5c617b8190a046022fe",
     [string]$GtkRoot = "C:\gtk4",
     [switch]$WithPdfium,
+    [string]$PdfiumVersion = "chromium/8206",
+    [string]$PdfiumSha256 = "6b24b1d1247e2471ef90042546ec8500bffc3d6948b03c367bc148e87dd45489",
     [switch]$SkipDownload
 )
 
 $ErrorActionPreference = "Stop"
+
+function Assert-Sha256 {
+    param([string]$Path, [string]$Expected)
+    $actual = (Get-FileHash -Path $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actual -ne $Expected.ToLowerInvariant()) {
+        throw "Checksum SHA-256 non valido per $Path: atteso $Expected, ottenuto $actual"
+    }
+}
 
 function Find-GtkPrefix {
     param([string]$Root)
@@ -44,6 +55,7 @@ if (-not $SkipDownload) {
         $url = "https://github.com/wingtk/gvsbuild/releases/download/$GvsbuildVersion/GTK4_Gvsbuild_$($GvsbuildVersion)_x64.zip"
         Write-Host "Download GTK4 gvsbuild $GvsbuildVersion..."
         Invoke-WebRequest -Uri $url -OutFile $zip
+        Assert-Sha256 -Path $zip -Expected $GvsbuildSha256
         New-Item -ItemType Directory -Force -Path $GtkRoot | Out-Null
         Write-Host "Estrazione in $GtkRoot..."
         Expand-Archive -Path $zip -DestinationPath $GtkRoot -Force
@@ -64,27 +76,40 @@ if (-not (Get-Command pkg-config -ErrorAction SilentlyContinue)) {
 }
 
 Write-Host "Build uninote-app (release)..."
-cargo build -p uninote-app --release
-
 $exe = Join-Path (Get-Location) "target\release\uninote.exe"
+# Rimuove un eventuale eseguibile stantio: un fallimento di cargo non deve
+# lasciare passare una build vecchia.
+if (Test-Path $exe) {
+    Remove-Item -Force $exe
+}
+cargo build -p uninote-app --release --locked
+if ($LASTEXITCODE -ne 0) {
+    throw "cargo build è terminato con codice $LASTEXITCODE"
+}
 if (-not (Test-Path $exe)) {
     throw "Build terminata ma $exe non esiste."
 }
 
 if ($WithPdfium) {
-    $pdfiumUrl = "https://github.com/bblanchon/pdfium-binaries/releases/latest/download/pdfium-win-x64.tgz"
+    $pdfiumUrl = "https://github.com/bblanchon/pdfium-binaries/releases/download/$PdfiumVersion/pdfium-win-x64.tgz"
     $tgz = Join-Path $env:TEMP "pdfium-win-x64.tgz"
     $extract = Join-Path $env:TEMP "uninote-pdfium"
-    Write-Host "Download Pdfium..."
+    Write-Host "Download Pdfium ($PdfiumVersion)..."
     Invoke-WebRequest -Uri $pdfiumUrl -OutFile $tgz
+    Assert-Sha256 -Path $tgz -Expected $PdfiumSha256
     Remove-Item -Recurse -Force $extract -ErrorAction SilentlyContinue
     New-Item -ItemType Directory -Force -Path $extract | Out-Null
     tar -xzf $tgz -C $extract
+    if ($LASTEXITCODE -ne 0) {
+        throw "Estrazione Pdfium fallita (exit code $LASTEXITCODE)"
+    }
     $dll = Get-ChildItem -Path $extract -Recurse -Filter "pdfium.dll" | Select-Object -First 1
     if (-not $dll) { throw "pdfium.dll non trovata nell'archivio." }
+    $license = Get-ChildItem -Path $extract -Recurse -Filter "LICENSE" -File | Select-Object -First 1
+    if (-not $license) { throw "LICENSE di Pdfium non trovata nell'archivio." }
     Copy-Item $dll.FullName (Join-Path (Split-Path $exe) "pdfium.dll") -Force
-    Copy-Item (Join-Path $dll.Directory.Parent.FullName "LICENSE") (Split-Path $exe) -Force -ErrorAction SilentlyContinue
-    Write-Host "pdfium.dll copiata accanto a uninote.exe"
+    Copy-Item $license.FullName (Join-Path (Split-Path $exe) "pdfium-LICENSE.txt") -Force
+    Write-Host "pdfium.dll e pdfium-LICENSE.txt copiate accanto a uninote.exe"
 }
 
 Write-Host ""

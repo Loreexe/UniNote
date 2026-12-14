@@ -2,7 +2,8 @@ use gtk4::prelude::*;
 use gtk4::{Box, Label, Orientation};
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::time::Instant;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 use uninote_stroke::{PalmState, PipelineMode, TouchMode};
 
 /// Dati diagnostici live per l'overlay HUD.
@@ -44,7 +45,7 @@ impl Default for DiagnosticMetrics {
             touch_suppressed: 0,
             render_time_us: 0,
             is_recording: false,
-            tip_threshold: 0.06,
+            tip_threshold: 0.065,
             current_tool: "Penna".to_string(),
             page_count: 1,
             zoom_pct: 100,
@@ -64,6 +65,35 @@ pub struct DiagnosticHud {
     label_strokes: Label,
     metrics: Rc<RefCell<DiagnosticMetrics>>,
     last_frame_instant: RefCell<Instant>,
+    last_view_instant: RefCell<Option<Instant>>,
+}
+
+/// Frequenza massima di aggiornamento delle etichette HUD (~15 Hz).
+const HUD_VIEW_INTERVAL: Duration = Duration::from_millis(66);
+
+fn ensure_hud_style() {
+    static HUD_STYLE_ONCE: OnceLock<()> = OnceLock::new();
+    if let Some(display) = gtk4::gdk::Display::default() {
+        HUD_STYLE_ONCE.get_or_init(|| {
+            let provider = gtk4::CssProvider::new();
+            provider.load_from_data(
+                "#diagnostic-hud {
+                    background-color: rgba(20, 24, 30, 0.85);
+                    border: 1px solid rgba(255, 255, 255, 0.15);
+                    border-radius: 8px;
+                    padding: 10px 14px;
+                    color: #e0e6ed;
+                    font-family: monospace;
+                    font-size: 11px;
+                }",
+            );
+            gtk4::style_context_add_provider_for_display(
+                &display,
+                &provider,
+                gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            );
+        });
+    }
 }
 
 impl DiagnosticHud {
@@ -78,25 +108,10 @@ impl DiagnosticHud {
             .can_target(false)
             .build();
 
-        // Stile visivo: card scura semi-trasparente e font monospazio compatto
+        // Stile visivo: card scura semi-trasparente e font monospazio compatto.
+        // Il provider CSS globale viene installato una sola volta e senza panic headless.
         container.set_widget_name("diagnostic-hud");
-        let provider = gtk4::CssProvider::new();
-        provider.load_from_data(
-            "#diagnostic-hud {
-                background-color: rgba(20, 24, 30, 0.85);
-                border: 1px solid rgba(255, 255, 255, 0.15);
-                border-radius: 8px;
-                padding: 10px 14px;
-                color: #e0e6ed;
-                font-family: monospace;
-                font-size: 11px;
-            }",
-        );
-        gtk4::style_context_add_provider_for_display(
-            &gtk4::gdk::Display::default().expect("Display default non disponibile"),
-            &provider,
-            gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
-        );
+        ensure_hud_style();
 
         let label_status = Label::builder()
             .xalign(0.0)
@@ -128,6 +143,7 @@ impl DiagnosticHud {
             label_strokes,
             metrics: Rc::new(RefCell::new(DiagnosticMetrics::default())),
             last_frame_instant: RefCell::new(Instant::now()),
+            last_view_instant: RefCell::new(None),
         }
     }
 
@@ -139,6 +155,17 @@ impl DiagnosticHud {
         self.container.is_visible()
     }
 
+    /// Mostra/nasconde l'HUD resettando il riferimento temporale dei frame e
+    /// aggiornando subito le etichette quando torna visibile.
+    pub fn set_visible(&self, visible: bool) {
+        self.container.set_visible(visible);
+        if visible {
+            *self.last_frame_instant.borrow_mut() = Instant::now();
+            *self.last_view_instant.borrow_mut() = None;
+            self.update_view_internal(true);
+        }
+    }
+
     pub fn update_metrics<F, R>(&self, f: F) -> R
     where
         F: FnOnce(&mut DiagnosticMetrics) -> R,
@@ -148,9 +175,27 @@ impl DiagnosticHud {
     }
 
     pub fn update_view(&self) {
+        self.update_view_internal(false);
+    }
+
+    /// Forza l'aggiornamento immediato ignorando il throttle (~15 Hz).
+    pub fn refresh_view(&self) {
+        self.update_view_internal(true);
+    }
+
+    fn update_view_internal(&self, force: bool) {
         if !self.container.is_visible() {
             return;
         }
+        let now = Instant::now();
+        if !force {
+            if let Some(last) = *self.last_view_instant.borrow() {
+                if now.duration_since(last) < HUD_VIEW_INTERVAL {
+                    return;
+                }
+            }
+        }
+        *self.last_view_instant.borrow_mut() = Some(now);
 
         let m = self.metrics.borrow();
 
@@ -184,25 +229,35 @@ impl DiagnosticHud {
 
         let rec_str = if m.is_recording { " ● REC" } else { "" };
 
-        self.label_status.set_label(&format!(
+        let set_if_changed = |label: &Label, text: &str| {
+            if label.label() != text {
+                label.set_label(text);
+            }
+        };
+
+        let status = format!(
             "Strumento: {} | Pagine: {} | Zoom: {}%\nSorgente: {} | {}\nModalità: {} | {}\nStato Palmo: {}{}",
             m.current_tool, m.page_count, m.zoom_pct, m.device_name, pressure_str, mode_str, touch_str, palm_str, rec_str
-        ));
+        );
+        set_if_changed(&self.label_status, &status);
 
-        self.label_perf.set_label(&format!(
-            "Input Rate: {:.1} Hz | Frame Rate: {:.1} FPS | Render: {} µs",
-            m.sample_rate_hz, m.fps, m.render_time_us
-        ));
+        let perf = format!(
+            "Input Rate: {:.1} Hz | Frame Rate: {:.1} FPS",
+            m.sample_rate_hz, m.fps
+        );
+        set_if_changed(&self.label_perf, &perf);
 
-        self.label_stats.set_label(&format!(
+        let stats = format!(
             "Campioni: {} ric / {} scartati | Palmo soppressi: {}",
             m.samples_received, m.samples_dropped, m.touch_suppressed
-        ));
+        );
+        set_if_changed(&self.label_stats, &stats);
 
-        self.label_strokes.set_label(&format!(
+        let strokes = format!(
             "Tratti: {}/{} visibili ({:.1}% culled) | Render: {} µs",
             m.visible_strokes, m.total_strokes, m.culled_pct, m.render_time_us
-        ));
+        );
+        set_if_changed(&self.label_strokes, &strokes);
     }
 
     pub fn record_frame_tick(&self) {
@@ -211,10 +266,13 @@ impl DiagnosticHud {
         let dt = now.duration_since(*last).as_secs_f64();
         *last = now;
 
-        if dt > 0.001 {
-            let instant_fps = 1.0 / dt;
-            let mut m = self.metrics.borrow_mut();
-            m.fps = m.fps * 0.9 + instant_fps * 0.1; // Media mobile esponenziale dolce
+        // Scarta il primo intervallo dopo una lunga invisibilità (o pausa): non deve
+        // far collassare la media FPS.
+        if !(0.001..=0.5).contains(&dt) {
+            return;
         }
+        let instant_fps = 1.0 / dt;
+        let mut m = self.metrics.borrow_mut();
+        m.fps = m.fps * 0.9 + instant_fps * 0.1; // Media mobile esponenziale dolce
     }
 }

@@ -621,3 +621,66 @@ fn test_adversarial_micro_and_macro_coordinates() {
         "Huge radius failed to erase stroke completely"
     );
 }
+
+// =========================================================================
+// 7. Regression tests for high-scale root finding and pruning (SG-10, SG-12)
+// =========================================================================
+
+#[test]
+fn test_regression_high_scale_curved_loop_small_circle_roots_found() {
+    // Arco cubico ad altissima scala (1e4 x): il cerchio piccolo attorno all'apice
+    // deve intersecare la curva curva, non solo la corda dei sotto-segmenti.
+    let seg = CubicBezierSegment {
+        p0: (-500_000.0, 0.0),
+        cp1: (-500_000.0, 552_280.0),
+        cp2: (500_000.0, 552_280.0),
+        p1: (500_000.0, 0.0),
+        width0: 2.0,
+        width1: 2.0,
+    };
+    let apex = seg.evaluate(0.5);
+    let center = apex;
+    let radius = 2_000.0;
+    let roots = find_bezier_circle_intersections(&seg, center, radius);
+    assert!(
+        roots.len() >= 2,
+        "Radici mancanti su curva ad alta scala: {:?}",
+        roots
+    );
+    for &r in &roots {
+        let pt = seg.evaluate(r);
+        let d = ((pt.0 - center.0).powi(2) + (pt.1 - center.1).powi(2)).sqrt();
+        assert!(
+            (d - radius).abs() < 0.5,
+            "Radice t={} fuori cerchio: d={} vs R={}",
+            r,
+            d,
+            radius
+        );
+    }
+}
+
+#[test]
+fn test_regression_loose_control_aabb_pruned_fast() {
+    // I punti di controllo generano un AABB che contiene il cerchio, ma la curva
+    // resta lontana dal cerchio: il pruning geometrico deve evitare l'esplosione dei nodi.
+    let seg = CubicBezierSegment {
+        p0: (0.0, 0.0),
+        cp1: (0.0, 1000.0),
+        cp2: (1000.0, 1000.0),
+        p1: (1000.0, 0.0),
+        width0: 2.0,
+        width1: 2.0,
+    };
+    let start = std::time::Instant::now();
+    for _ in 0..200 {
+        let roots = find_bezier_circle_intersections(&seg, (500.0, 500.0), 10.0);
+        assert!(roots.is_empty());
+    }
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed.as_millis() < 1000,
+        "Root finding troppo lento su AABB largo: {:?}",
+        elapsed
+    );
+}

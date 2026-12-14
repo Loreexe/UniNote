@@ -916,15 +916,18 @@ fn test_3b_nan_and_infinity_serialization_guards() {
         source_viewport_offset: None,
     };
 
-    let serialized =
-        serialize_clipboard(&nan_data).expect("serde_json serializes NaN to null in JSON");
+    // M-13: la serializzazione rifiuta esplicitamente i valori non finiti invece
+    // di emettere silenziosamente `null`.
+    let res_ser = serialize_clipboard(&nan_data);
     assert!(
-        serialized.contains("null"),
-        "serde_json serializes f64::NAN as null: got {serialized}"
+        res_ser.is_err(),
+        "serialize_clipboard MUST reject NaN instead of emitting null: {:?}",
+        res_ser
     );
 
-    // Quando un altro processo o istanza tenta di deserializzare il payload con null:
-    let res_deser = deserialize_clipboard(&serialized);
+    // Anche un payload JSON esterno con null in un f64 resta rifiutato.
+    let raw_with_null = "{\"source_format\":\"Notebook\",\"source_page_index\":0,\"source_page_size\":[595.28,841.89],\"original_bbox\":{\"min_x\":0.0,\"min_y\":0.0,\"max_x\":10.0,\"max_y\":10.0},\"original_center\":[null,10.0],\"items\":[]}";
+    let res_deser = deserialize_clipboard(raw_with_null);
     assert!(
         res_deser.is_err(),
         "deserialize_clipboard MUST reject JSON with null in place of f64 float: {:?}",

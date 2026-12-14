@@ -27,7 +27,9 @@ cp "${ROOT_DIR}/packaging/aur/uninote-git/PKGBUILD" "${ROOT_DIR}/packaging/aur/P
 cp "${ROOT_DIR}/packaging/aur/uninote/PKGBUILD" "${BUILD_DIR}/PKGBUILD"
 sed -i "s/^pkgver=.*/pkgver=${VERSION}/" "${BUILD_DIR}/PKGBUILD"
 
-# 3. Esegui makepkg (scarica il tarball della release ufficiale v${VERSION} e verifica sha256)
+# 3. Esegui makepkg: genera un tarball sorgente locale dall'albero corrente e ne
+#    inserisce lo sha256 nella copia del PKGBUILD, così makepkg verifica l'integrità
+#    dell'archivio. Per la pubblicazione su AUR usare scripts/update_aur_checksum.sh.
 #    --nocheck: la suite completa è già eseguita dal quality gate (RULES §4) prima del tag;
 #    il check() della ricetta resta disponibile per chi compila da AUR.
 echo "-> Avvio makepkg..."

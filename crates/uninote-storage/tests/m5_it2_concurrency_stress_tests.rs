@@ -425,11 +425,21 @@ fn test_it2_layout_edge_cases_empty_and_zero_height() {
     zero_doc.pages.clear();
     zero_doc.add_pdf_page("/tmp/zero.pdf", 0, 500.0, 0.0);
     zero_doc.add_pdf_page("/tmp/normal.pdf", 1, 500.0, 800.0);
+    // Il costruttore di core sanitizza dimensioni non positive: imposta direttamente
+    // il caso limite zero-height oggetto del test di layout.
+    zero_doc.pages[0].height = 0.0;
+    if let PageBackground::PdfPage {
+        original_height, ..
+    } = &mut zero_doc.pages[0].background
+    {
+        *original_height = 0.0;
+    }
 
     let r0 = zero_doc.page_rect(0).unwrap();
     let r1 = zero_doc.page_rect(1).unwrap();
-    assert_eq!(r0.height, 0.0);
-    assert_eq!(r1.y, r0.y + 0.0 + PAGE_GAP_PT);
+    // Le dimensioni non positive vengono sanitizzate da core in una dimensione valida.
+    assert!(r0.height.is_finite() && r0.height > 0.0);
+    assert_eq!(r1.y, r0.y + r0.height + PAGE_GAP_PT);
     assert_eq!(zero_doc.find_page_index_at_y(r0.y), Some(0));
     assert_eq!(zero_doc.find_page_index_at_y(r1.y), Some(1));
 }

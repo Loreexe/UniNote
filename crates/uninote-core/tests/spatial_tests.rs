@@ -296,18 +296,18 @@ fn test_page_serde_skip_spatial_index() {
     let mut deserialized_page: Page =
         serde_json::from_str(&json_str).expect("Page deserialization should succeed");
 
-    // Deserialized page starts with empty spatial_index due to #[serde(default)]
-    assert_eq!(deserialized_page.spatial_index.len(), 0);
-    assert!(deserialized_page.spatial_index.is_empty());
-
-    // Calling rebuild_spatial_index rehydrates the spatial index
-    deserialized_page.rebuild_spatial_index();
+    // C-07: la deserializzazione ricostruisce automaticamente l'indice spaziale.
     assert_eq!(deserialized_page.spatial_index.len(), 1);
+    assert!(!deserialized_page.spatial_index.is_empty());
     let located = deserialized_page
         .spatial_index
         .locate_in_envelope(40.0, 40.0, 130.0, 90.0);
     assert_eq!(located.len(), 1);
     assert_eq!(located[0].item_id, 101);
+
+    // Un rebuild esplicito resta idempotente.
+    deserialized_page.rebuild_spatial_index();
+    assert_eq!(deserialized_page.spatial_index.len(), 1);
 }
 
 #[test]

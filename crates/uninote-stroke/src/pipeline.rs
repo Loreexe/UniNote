@@ -1,5 +1,7 @@
 use crate::filter::{OneEuroConfig, OneEuroPointFilter, OneEuroScalar};
-use crate::geometry::{compute_width, dot_max_travel, is_discrete_dot};
+use crate::geometry::{
+    catmull_rom_segment, catmull_rom_to_bezier, compute_width, dot_max_travel, is_discrete_dot,
+};
 pub use crate::types::PipelineMode;
 use crate::types::{DeviceKind, InputPhase, InputSample, Rect, Stroke, StrokePoint, StrokeStyle};
 
@@ -75,6 +77,21 @@ pub struct StrokeBuilder {
     samples_dropped: u64,
 }
 
+/// Sanitizza i parametri dello stile che influenzano spessore e geometria (SC-13).
+fn sanitize_style(mut style: StrokeStyle) -> StrokeStyle {
+    let default = StrokeStyle::default();
+    if !style.base_width.is_finite() || style.base_width < 0.0 {
+        style.base_width = default.base_width;
+    }
+    if !style.min_width_factor.is_finite() || style.min_width_factor < 0.0 {
+        style.min_width_factor = default.min_width_factor;
+    }
+    if !style.max_width_factor.is_finite() || style.max_width_factor < 0.0 {
+        style.max_width_factor = default.max_width_factor;
+    }
+    style
+}
+
 impl StrokeBuilder {
     pub fn new(id: u64, style: StrokeStyle, mode: PipelineMode) -> Self {
         Self::with_config(id, style, mode, StrokeConfig::default())
@@ -95,7 +112,7 @@ impl StrokeBuilder {
         });
 
         Self {
-            stroke: Stroke::new(id, style, mode),
+            stroke: Stroke::new(id, sanitize_style(style), mode),
             mode,
             config: config.sanitized(),
             point_filter,
@@ -129,19 +146,24 @@ impl StrokeBuilder {
         let effective_pressure = match sample.pressure {
             Some(p) => {
                 let clamped = p.clamp(0.0, 1.0);
-                match self.mode {
+                let filtered = match self.mode {
                     PipelineMode::Baseline => clamped,
                     PipelineMode::CatmullRomSpline | PipelineMode::OneEuroFiltered => {
                         let t_s = (sample.timestamp_ns as f64) / 1_000_000_000.0;
                         self.pressure_filter.filter(clamped, t_s)
                     }
+                };
+                if filtered.is_finite() {
+                    filtered.clamp(0.0, 1.0)
+                } else {
+                    clamped
                 }
             }
             None => 0.5,
         };
 
         // La larghezza deriva dalla stessa pressione effettiva registrata nel punto,
-        // evitando incoerenze tra pressione filtrata e spessore (SC-05).
+        // evitando incoerenze tra pressione filtrata e spessore (SC-05/SC-08).
         let width = match sample.pressure {
             Some(_) => compute_width(Some(effective_pressure), &self.stroke.style),
             None => compute_width(None, &self.stroke.style),
@@ -164,10 +186,53 @@ impl StrokeBuilder {
         pt
     }
 
-    /// Riceve un nuovo campione di input ed emette il punto geometrico corrispondente se valido.
-    pub fn process_sample(&mut self, sample: InputSample) -> Option<StrokePoint> {
-        self.samples_received += 1;
+    /// Aggiorna incrementalmente la cache Bézier durante il tratto live (SC-17):
+    /// solo l'ultimo segmento già presente cambia e ne viene aggiunto uno nuovo.
+    fn update_live_bezier_cache(&mut self) {
+        if !matches!(
+            self.mode,
+            PipelineMode::CatmullRomSpline | PipelineMode::OneEuroFiltered
+        ) || self.stroke.is_dot
+        {
+            return;
+        }
+        let n = self.stroke.points.len();
+        if n < 2 {
+            return;
+        }
+        if self.stroke.cached_bezier.len() == n - 2 {
+            if n >= 3 {
+                let changed = n - 3;
+                self.stroke.cached_bezier[changed] =
+                    catmull_rom_segment(&self.stroke.points, changed);
+            }
+            let new_seg = catmull_rom_segment(&self.stroke.points, n - 2);
+            self.stroke.cached_bezier.push(new_seg);
+        } else {
+            self.stroke.cached_bezier = catmull_rom_to_bezier(&self.stroke.points);
+        }
+    }
+
+    /// Accetta il campione: lo registra in `raw_samples`, emette il punto e aggiorna la cache live.
+    fn accept_sample(&mut self, sample: &InputSample) -> StrokePoint {
         self.stroke.raw_samples.push(sample.clone());
+        let pt = self.emit_point(sample);
+        self.update_live_bezier_cache();
+        pt
+    }
+
+    /// Riceve un nuovo campione di input per riferimento (evita cloni in replay/recorder).
+    pub fn process_sample_ref(&mut self, sample: &InputSample) -> Option<StrokePoint> {
+        self.samples_received += 1;
+
+        // Validazione input: posizioni e pressioni non finite vengono scartate (SC-13).
+        let input_invalid = !sample.position.0.is_finite()
+            || !sample.position.1.is_finite()
+            || matches!(sample.pressure, Some(p) if !p.is_finite());
+        if input_invalid {
+            self.samples_dropped += 1;
+            return None;
+        }
 
         match sample.phase {
             InputPhase::Down => {
@@ -186,16 +251,13 @@ impl StrokeBuilder {
                 }
 
                 self.pending_down = false;
-                Some(self.emit_point(&sample))
+                Some(self.accept_sample(sample))
             }
 
             InputPhase::Move => {
-                // Controllo duplicati esatti consecutivi: scarta solo se posizione E pressione sono invariate
-                if let Some(last_raw) = self
-                    .stroke
-                    .raw_samples
-                    .get(self.stroke.raw_samples.len().saturating_sub(2))
-                {
+                // Controllo duplicati esatti consecutivi rispetto all'ultimo campione ACCETTATO
+                // (raw_samples contiene solo campioni accettati, SC-07).
+                if let Some(last_raw) = self.stroke.raw_samples.last() {
                     if (last_raw.position.0 - sample.position.0).abs() < 1e-4
                         && (last_raw.position.1 - sample.position.1).abs() < 1e-4
                         && last_raw.pressure == sample.pressure
@@ -216,7 +278,7 @@ impl StrokeBuilder {
                 }
 
                 self.pending_down = false;
-                Some(self.emit_point(&sample))
+                Some(self.accept_sample(sample))
             }
 
             InputPhase::Up => {
@@ -224,19 +286,33 @@ impl StrokeBuilder {
                 // Finalizzazione del tratto: calcola soglia dinamica proporzionale al calibro base della penna
                 let max_travel = dot_max_travel(self.stroke.style.base_width);
                 self.stroke.is_dot = is_discrete_dot(&self.stroke.points, max_travel);
+                if self.stroke.is_dot {
+                    self.stroke.cached_bezier.clear();
+                }
                 None
             }
 
             InputPhase::Cancel => {
                 self.pending_down = false;
                 self.stroke.points.clear();
+                self.stroke.raw_samples.clear();
+                self.stroke.cached_bbox = None;
+                self.stroke.cached_bezier.clear();
+                self.stroke.is_dot = false;
                 None
             }
         }
     }
 
+    /// Riceve un nuovo campione di input ed emette il punto geometrico corrispondente se valido.
+    pub fn process_sample(&mut self, sample: InputSample) -> Option<StrokePoint> {
+        self.process_sample_ref(&sample)
+    }
+
     /// Conclude il tratto e restituisce la struttura Stroke completa.
     pub fn finish(mut self) -> Stroke {
+        let aligned_raw = self.stroke.raw_samples.len() == self.stroke.points.len();
+
         // Un singolo punto sotto soglia non deve mai diventare un dot visibile.
         if self.config.anti_hover_enabled && self.stroke.points.len() == 1 {
             let below_threshold = self.stroke.points[0].pressure
@@ -244,24 +320,40 @@ impl StrokeBuilder {
                 || !self.stroke.points[0].pressure.is_finite();
             if below_threshold {
                 self.stroke.points.clear();
+                self.stroke.raw_samples.clear();
             }
         }
 
-        // Rifilatura delle code aeree (Tail Trimming): usa la soglia anti-blip configurata
-        // (default RULES 0.065) per eliminare sbavature terminali di hover/rilascio.
+        // Rifilatura delle code aeree (Tail Trimming): usa la pressione GREZZA dell'ultimo
+        // campione accettato per non essere ingannata dal lag del filtro One Euro (SC-08).
         let tail_threshold = if self.config.anti_hover_enabled {
             self.config.anti_hover_blip_threshold
         } else {
             0.05
         };
         while self.stroke.points.len() > 1 {
-            if let Some(last) = self.stroke.points.last() {
-                if last.pressure <= tail_threshold {
-                    self.stroke.points.pop();
-                    continue;
+            let raw_pressure = if aligned_raw {
+                self.stroke.raw_samples.last().and_then(|s| s.pressure)
+            } else {
+                None
+            };
+            let below_threshold = match raw_pressure {
+                Some(p) => p.is_finite() && p <= tail_threshold,
+                None => self
+                    .stroke
+                    .points
+                    .last()
+                    .map(|p| p.pressure <= tail_threshold)
+                    .unwrap_or(false),
+            };
+            if below_threshold {
+                self.stroke.points.pop();
+                if aligned_raw {
+                    self.stroke.raw_samples.pop();
                 }
+            } else {
+                break;
             }
-            break;
         }
 
         let max_travel = dot_max_travel(self.stroke.style.base_width);

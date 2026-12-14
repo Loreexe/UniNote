@@ -1,7 +1,8 @@
 use crate::platform::default_paths;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::collections::{HashMap, HashSet};
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
 use uninote_core::model::DocumentFormat;
 use uninote_core::platform::PathsProvider;
 
@@ -17,6 +18,80 @@ where
 {
     let raw = String::deserialize(deserializer)?;
     Ok(parse(&raw).unwrap_or(default))
+}
+
+/// Crea la directory genitore se assente con permessi riservati (0700 su Unix).
+fn ensure_parent_dir(path: &Path) -> std::io::Result<()> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    if parent.as_os_str().is_empty() || parent.exists() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(parent)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(parent)
+    }
+}
+
+/// Costruisce il percorso temporaneo affiancato al target preservando i byte
+/// non UTF-8 del percorso originale (nessuna conversione via `display()`).
+fn temp_sibling_path(path: &Path) -> PathBuf {
+    let tmp_id = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut tmp = path.as_os_str().to_os_string();
+    tmp.push(format!(".tmp.{}.{}", std::process::id(), tmp_id));
+    PathBuf::from(tmp)
+}
+
+/// Scrive `contents` in modo atomico e durevole: file temporaneo esclusivo 0600,
+/// `sync_all`, rename atomico e `sync_all` della directory genitore; rimuove il
+/// temporaneo su qualsiasi errore.
+fn write_file_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    if path.is_dir() {
+        return Err(std::io::Error::other("target path is a directory"));
+    }
+    ensure_parent_dir(path)?;
+    let tmp_path = temp_sibling_path(path);
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = options.open(&tmp_path)?;
+        file.write_all(contents)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_result {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    // Best-effort fsync della directory per rendere durevole il rename.
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Ok(dir) = std::fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Modalità operativa dello strumento gomma (Tratto Intero o Per Segmento analitico).
@@ -48,12 +123,30 @@ impl<'de> Deserialize<'de> for EraserMode {
 // 1. PEN DOCK PREFERENCES (AppPreferences)
 // ============================================================================
 
+/// Numero massimo di slot colore persistenti accettati dal dock penne.
+pub const MAX_PEN_SLOTS: usize = 64;
+
+fn default_slot_rgba() -> (f64, f64, f64, f64) {
+    (0.0, 0.0, 0.0, 1.0)
+}
+
 /// Configurazione per un singolo slot colore nel dock laterale.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PenSlotConfig {
     pub hex: String,
     pub rgba: (f64, f64, f64, f64),
     pub name: String,
+}
+
+impl Default for PenSlotConfig {
+    fn default() -> Self {
+        Self {
+            hex: "#000000".to_string(),
+            rgba: default_slot_rgba(),
+            name: String::new(),
+        }
+    }
 }
 
 impl PenSlotConfig {
@@ -168,26 +261,39 @@ impl AppPreferences {
         }
     }
 
+    /// Applica i limiti di sicurezza a tutti i campi numerici e agli slot colore.
+    pub(crate) fn sanitize_in_place(&mut self) {
+        let defaults = Self::default();
+        self.dock_y = sanitize_finite(self.dock_y, defaults.dock_y, 72.0, 600.0);
+        self.stroke_width = sanitize_finite(self.stroke_width, defaults.stroke_width, 0.5, 20.0);
+        self.eraser_radius = sanitize_finite(self.eraser_radius, defaults.eraser_radius, 4.0, 64.0);
+        self.laser_width = sanitize_finite(self.laser_width, defaults.laser_width, 1.5, 24.0);
+
+        if self.slots.is_empty() {
+            self.slots = defaults.slots;
+        }
+        if self.slots.len() > MAX_PEN_SLOTS {
+            self.slots.truncate(MAX_PEN_SLOTS);
+        }
+        for slot in &mut self.slots {
+            let (r, g, b, a) = slot.rgba;
+            slot.rgba = (
+                sanitize_finite(r, 0.0, 0.0, 1.0),
+                sanitize_finite(g, 0.0, 0.0, 1.0),
+                sanitize_finite(b, 0.0, 0.0, 1.0),
+                sanitize_finite(a, 1.0, 0.0, 1.0),
+            );
+        }
+        if self.active_slot_index >= self.slots.len() {
+            self.active_slot_index = 0;
+        }
+    }
+
     /// Carica e deserializza le preferenze da un percorso specifico sanitizzando gli slot.
     pub fn load_from_path(path: &Path) -> Result<Self, Box<dyn std::error::Error>> {
         let content = std::fs::read_to_string(path)?;
         let mut prefs: Self = serde_json::from_str(&content)?;
-        if prefs.slots.is_empty() {
-            prefs.slots = Self::default().slots;
-        }
-        if prefs.active_slot_index >= prefs.slots.len() {
-            prefs.active_slot_index = 0;
-        }
-        if !prefs.eraser_radius.is_finite() {
-            prefs.eraser_radius = 16.0;
-        } else {
-            prefs.eraser_radius = prefs.eraser_radius.clamp(4.0, 64.0);
-        }
-        if !prefs.laser_width.is_finite() {
-            prefs.laser_width = 5.0;
-        } else {
-            prefs.laser_width = prefs.laser_width.clamp(1.5, 24.0);
-        }
+        prefs.sanitize_in_place();
         Ok(prefs)
     }
 
@@ -213,30 +319,10 @@ impl AppPreferences {
 
     /// Salva le preferenze serializzate in formato JSON formattato su un percorso specifico in modo atomico.
     pub fn save_to_path(&self, path: &Path) -> Result<(), std::io::Error> {
-        if path.is_dir() {
-            return Err(std::io::Error::other("target path is a directory"));
-        }
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
-        }
-        let json = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
-        let tmp_id = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp_path = PathBuf::from(format!(
-            "{}.tmp.{}.{}",
-            path.display(),
-            std::process::id(),
-            tmp_id
-        ));
-
-        std::fs::write(&tmp_path, json)?;
-        if let Err(e) = std::fs::rename(&tmp_path, path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(e);
-        }
-
-        Ok(())
+        let mut sanitized = self.clone();
+        sanitized.sanitize_in_place();
+        let json = serde_json::to_string_pretty(&sanitized).map_err(std::io::Error::other)?;
+        write_file_atomic(path, json.as_bytes())
     }
 }
 
@@ -245,14 +331,94 @@ impl AppPreferences {
 // ============================================================================
 
 /// Metadati di un documento recente per la Dashboard accademica.
+///
+/// `#[serde(default)]` e il fallback sul formato tollerano file parziali o
+/// generati da versioni future senza perdere l'intera cronologia.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RecentDocumentMeta {
     pub file_path: String,
     pub title: String,
+    #[serde(deserialize_with = "deserialize_document_format_or_default")]
     pub format: DocumentFormat,
     pub last_modified_timestamp: u64,
+    #[serde(default = "default_recent_page_count")]
     pub page_count: usize,
     pub thumbnail_path: Option<String>,
+}
+
+fn default_recent_page_count() -> usize {
+    1
+}
+
+fn deserialize_document_format_or_default<'de, D>(
+    deserializer: D,
+) -> Result<DocumentFormat, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(match value.as_str() {
+        Some("Whiteboard") => DocumentFormat::Whiteboard,
+        _ => DocumentFormat::Notebook,
+    })
+}
+
+impl Default for RecentDocumentMeta {
+    fn default() -> Self {
+        Self {
+            file_path: String::new(),
+            title: String::new(),
+            format: DocumentFormat::Notebook,
+            last_modified_timestamp: 0,
+            page_count: default_recent_page_count(),
+            thumbnail_path: None,
+        }
+    }
+}
+
+/// Normalizza lessicalmente `.` e `..` per percorsi non ancora esistenti.
+fn normalize_path_lexically(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    normalized.push("..");
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+/// Chiave canonica per confrontare percorsi equivalenti (symlink, `..`, Unicode NFC).
+fn canonical_recent_key(path_str: &str) -> String {
+    let path = Path::new(path_str);
+    let resolved: PathBuf = match std::fs::canonicalize(path) {
+        Ok(canonical) => canonical,
+        Err(_) => normalize_path_lexically(path),
+    };
+    let normalized = glib::normalize(
+        resolved.to_string_lossy(),
+        glib::NormalizeMode::DefaultCompose,
+    );
+    #[cfg(windows)]
+    {
+        normalized.to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        normalized.to_string()
+    }
+}
+
+/// Testo normalizzato NFC + casefold per ricerche coerenti su Unicode.
+fn normalized_search_text(text: &str) -> String {
+    let nfc = glib::normalize(text, glib::NormalizeMode::DefaultCompose);
+    glib::casefold(nfc.as_str()).to_string()
 }
 
 /// Gestore e archivio persistente dei documenti recenti della Dashboard.
@@ -293,6 +459,9 @@ impl DashboardRecentStore {
     }
 
     /// Carica o crea l'archivio con graceful fallback ai valori predefiniti.
+    ///
+    /// Dopo il caricamento applica sempre il limite [`Self::MAX_RECENT_ITEMS`],
+    /// la deduplicazione per percorso canonico e la rimozione dei file mancanti.
     pub fn load_or_default(path: &Path) -> Self {
         if let Ok(content) = std::fs::read_to_string(path) {
             if let Ok(mut store) = serde_json::from_str::<Self>(&content) {
@@ -310,29 +479,8 @@ impl DashboardRecentStore {
 
     /// Salva atomicamente l'archivio dei recenti nel percorso indicato.
     pub fn save_atomic(&self, path: &Path) -> Result<(), std::io::Error> {
-        if path.is_dir() {
-            return Err(std::io::Error::other("target path is a directory"));
-        }
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
-        }
         let json = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
-        let tmp_id = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp_path = PathBuf::from(format!(
-            "{}.tmp.{}.{}",
-            path.display(),
-            std::process::id(),
-            tmp_id
-        ));
-
-        std::fs::write(&tmp_path, json)?;
-        if let Err(e) = std::fs::rename(&tmp_path, path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(e);
-        }
-        Ok(())
+        write_file_atomic(path, json.as_bytes())
     }
 
     /// Salva l'archivio nel percorso standard.
@@ -342,17 +490,33 @@ impl DashboardRecentStore {
 
     /// Aggiunge o aggiorna un documento recente in cima all'elenco rispettando il limite di 30 elementi.
     pub fn add_recent(&mut self, meta: RecentDocumentMeta) {
-        self.recent_files.retain(|r| r.file_path != meta.file_path);
+        let key = canonical_recent_key(&meta.file_path);
+        self.recent_files
+            .retain(|r| canonical_recent_key(&r.file_path) != key);
         self.recent_files.insert(0, meta);
         if self.recent_files.len() > Self::MAX_RECENT_ITEMS {
             self.recent_files.truncate(Self::MAX_RECENT_ITEMS);
         }
     }
 
-    /// Rimuove dalla cronologia i file eliminati o non più presenti su disco.
+    /// Rimuove dalla cronologia i file eliminati, deduplica per percorso canonico
+    /// e applica il limite massimo di elementi.
     pub fn sanitize_existing_files(&mut self) {
-        self.recent_files
-            .retain(|r| Path::new(&r.file_path).exists());
+        let mut seen = HashSet::new();
+        let mut cleaned = Vec::with_capacity(self.recent_files.len().min(Self::MAX_RECENT_ITEMS));
+        for doc in self.recent_files.drain(..) {
+            if cleaned.len() >= Self::MAX_RECENT_ITEMS {
+                break;
+            }
+            if !Path::new(&doc.file_path).exists() {
+                continue;
+            }
+            let key = canonical_recent_key(&doc.file_path);
+            if seen.insert(key) {
+                cleaned.push(doc);
+            }
+        }
+        self.recent_files = cleaned;
     }
 
     /// Alias per la sanitizzazione.
@@ -360,15 +524,18 @@ impl DashboardRecentStore {
         self.sanitize_existing_files();
     }
 
-    /// Filtra i documenti recenti in base a una stringa di ricerca (case-insensitive su titolo).
+    /// Filtra i documenti recenti in base a una stringa di ricerca (case-insensitive su titolo e percorso).
     pub fn filter_by_query(&self, query: &str) -> Vec<RecentDocumentMeta> {
-        let q = query.trim().to_lowercase();
-        if q.is_empty() {
+        let query = normalized_search_text(query.trim());
+        if query.is_empty() {
             return self.recent_files.clone();
         }
         self.recent_files
             .iter()
-            .filter(|r| r.title.to_lowercase().contains(&q))
+            .filter(|r| {
+                normalized_search_text(&r.title).contains(&query)
+                    || normalized_search_text(&r.file_path).contains(&query)
+            })
             .cloned()
             .collect()
     }
@@ -389,62 +556,82 @@ impl DashboardRecentStore {
 
     /// Rimuove un file specifico dall'elenco dei recenti.
     pub fn remove_recent(&mut self, file_path: &str) {
-        self.recent_files.retain(|r| r.file_path != file_path);
+        let key = canonical_recent_key(file_path);
+        self.recent_files
+            .retain(|r| canonical_recent_key(&r.file_path) != key);
+    }
+
+    fn update_existing_recent(&mut self, old_path: &str, new_path: &str, new_title: &str) -> bool {
+        let old_key = canonical_recent_key(old_path);
+        let new_key = canonical_recent_key(new_path);
+        let Some(index) = self
+            .recent_files
+            .iter()
+            .position(|r| r.file_path == old_path)
+            .or_else(|| {
+                self.recent_files
+                    .iter()
+                    .position(|r| canonical_recent_key(&r.file_path) == old_key)
+            })
+        else {
+            return false;
+        };
+
+        let mut updated = self.recent_files.remove(index);
+        updated.file_path = new_path.to_string();
+        updated.title = new_title.to_string();
+        updated.last_modified_timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        updated.thumbnail_path = None;
+
+        self.recent_files
+            .retain(|r| canonical_recent_key(&r.file_path) != new_key);
+        self.recent_files.insert(0, updated);
+        if self.recent_files.len() > Self::MAX_RECENT_ITEMS {
+            self.recent_files.truncate(Self::MAX_RECENT_ITEMS);
+        }
+        true
     }
 
     /// Rinomina un documento recente sia nel percorso che nel titolo.
     pub fn rename_recent(&mut self, old_path: &str, new_path: &str, new_title: &str) {
-        if let Some(doc) = self
-            .recent_files
-            .iter_mut()
-            .find(|r| r.file_path == old_path)
-        {
-            doc.file_path = new_path.to_string();
-            doc.title = new_title.to_string();
-            doc.last_modified_timestamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-        }
+        self.update_existing_recent(old_path, new_path, new_title);
     }
 
     /// Aggiorna o registra lo spostamento di un file recente verso una nuova destinazione cartella.
     pub fn move_or_rename_recent(&mut self, old_path: &str, new_path: &str, new_title: &str) {
-        if let Some(doc) = self
-            .recent_files
-            .iter_mut()
-            .find(|r| r.file_path == old_path)
-        {
-            doc.file_path = new_path.to_string();
-            doc.title = new_title.to_string();
-            doc.last_modified_timestamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-        } else {
-            let p = Path::new(new_path);
-            let (format, page_count) =
-                if let Ok(doc_store) = uninote_storage::DocumentStore::open_or_create(p) {
-                    if let Ok(doc) = doc_store.load_document() {
-                        (doc.format, doc.pages.len())
-                    } else {
-                        (DocumentFormat::Notebook, 1)
-                    }
+        if self.update_existing_recent(old_path, new_path, new_title) {
+            return;
+        }
+
+        let p = Path::new(new_path);
+        let (format, page_count) = if p.is_file() {
+            if let Ok(doc_store) = uninote_storage::DocumentStore::open_or_create(p) {
+                if let Ok(doc) = doc_store.load_document() {
+                    (doc.format, doc.pages.len())
                 } else {
                     (DocumentFormat::Notebook, 1)
-                };
-            self.add_recent(RecentDocumentMeta {
-                file_path: new_path.to_string(),
-                title: new_title.to_string(),
-                format,
-                last_modified_timestamp: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0),
-                page_count,
-                thumbnail_path: None,
-            });
-        }
+                }
+            } else {
+                (DocumentFormat::Notebook, 1)
+            }
+        } else {
+            // Non aprire/creare un database SQLite su un percorso inesistente.
+            (DocumentFormat::Notebook, 1)
+        };
+        self.add_recent(RecentDocumentMeta {
+            file_path: new_path.to_string(),
+            title: new_title.to_string(),
+            format,
+            last_modified_timestamp: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+            page_count,
+            thumbnail_path: None,
+        });
     }
 
     /// Aggiorna i percorsi dei documenti memorizzati quando una cartella viene rinominata.
@@ -453,6 +640,13 @@ impl DashboardRecentStore {
             let doc_p = PathBuf::from(&doc.file_path);
             if let Ok(rel) = doc_p.strip_prefix(old_dir) {
                 doc.file_path = new_dir.join(rel).to_string_lossy().to_string();
+                doc.thumbnail_path = None;
+            }
+            if let Some(thumb) = &doc.thumbnail_path {
+                let thumb_p = PathBuf::from(thumb);
+                if let Ok(rel) = thumb_p.strip_prefix(old_dir) {
+                    doc.thumbnail_path = Some(new_dir.join(rel).to_string_lossy().to_string());
+                }
             }
         }
     }
@@ -467,15 +661,62 @@ impl DashboardRecentStore {
 }
 
 /// Trova il prossimo nome e percorso disponibile per "Nuova nota n.uninote" all'interno di una cartella specifica.
+///
+/// Scansiona la directory una sola volta (evitando una `stat` per ogni nome
+/// candidato) e gestisce l'overflow del contatore con aritmetica `u64`.
 pub fn next_available_note_path_in_dir(dir: &Path) -> (String, PathBuf) {
-    let mut idx = 1;
+    let existing: HashSet<std::ffi::OsString> = match std::fs::read_dir(dir) {
+        Ok(entries) => entries
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name())
+            .collect(),
+        Err(err) => {
+            eprintln!(
+                "UniNote: impossibile leggere la directory {}: {err}",
+                dir.display()
+            );
+            HashSet::new()
+        }
+    };
+
+    let mut idx: u64 = 1;
     loop {
-        let title = format!("Nuova nota {}", idx);
-        let candidate = dir.join(format!("{}.uninote", title));
-        if !candidate.exists() {
+        let title = format!("Nuova nota {idx}");
+        let file_name = format!("{title}.uninote");
+        let candidate = dir.join(&file_name);
+        if !existing.contains(std::ffi::OsStr::new(&file_name)) {
             return (title, candidate);
         }
-        idx += 1;
+        match idx.checked_add(1) {
+            Some(next) => idx = next,
+            None => return (title, candidate),
+        }
+    }
+}
+
+/// Crea in modo esclusivo il primo file "Nuova nota n.uninote" libero nella
+/// directory, eliminando la race TOCTOU tra controllo di esistenza e creazione.
+pub fn create_available_note_path_in_dir(dir: &Path) -> std::io::Result<(String, PathBuf)> {
+    let mut idx: u64 = 1;
+    loop {
+        let title = format!("Nuova nota {idx}");
+        let candidate = dir.join(format!("{title}.uninote"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(_file) => return Ok((title, candidate)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                idx = idx.checked_add(1).ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        "Nomi disponibili esauriti nella directory",
+                    )
+                })?;
+            }
+            Err(err) => return Err(err),
+        }
     }
 }
 
@@ -512,8 +753,15 @@ impl<'de> Deserialize<'de> for PressureCurve {
 
 impl PressureCurve {
     /// Mappa la pressione grezza [0.0, 1.0] sulla risposta calibrata.
+    ///
+    /// Un valore `NaN` (letto da driver/GTK) viene normalizzato a `0.0` e non
+    /// propagato a barra di avanzamento, Cairo o al modello del tratto.
     pub fn apply(&self, raw: f64) -> f64 {
-        let p = raw.clamp(0.0, 1.0);
+        let p = if raw.is_nan() {
+            0.0
+        } else {
+            raw.clamp(0.0, 1.0)
+        };
         match self {
             Self::Linear => p,
             Self::Soft => p.sqrt(),
@@ -855,24 +1103,46 @@ impl FullAppSettingsModel {
     ];
 
     /// Restituisce la scorciatoia configurata per l'ID azione specificato o il default.
+    ///
+    /// Una stringa vuota esplicitamente salvata rappresenta una scorciatoia
+    /// disattivata dall'utente (non ricade sul default).
     pub fn get_shortcut(&self, id: &str) -> String {
-        self.shortcuts
-            .get(id)
-            .filter(|s| !s.trim().is_empty())
-            .cloned()
-            .unwrap_or_else(|| {
-                Self::SHORTCUT_SPECS
-                    .iter()
-                    .find(|(k, _, _, _)| *k == id)
-                    .map(|(_, _, _, def)| def.to_string())
-                    .unwrap_or_default()
-            })
+        if let Some(value) = self.shortcuts.get(id) {
+            return value.trim().to_string();
+        }
+        Self::SHORTCUT_SPECS
+            .iter()
+            .find(|(k, _, _, _)| *k == id)
+            .map(|(_, _, _, def)| def.to_string())
+            .unwrap_or_default()
     }
 
     /// Imposta e memorizza la combinazione di tasti per l'ID azione specificato.
+    ///
+    /// Una stringa vuota o composta da soli spazi disattiva la scorciatoia.
     pub fn set_shortcut(&mut self, id: &str, accel: &str) {
         self.shortcuts
             .insert(id.to_string(), accel.trim().to_string());
+    }
+
+    /// Restituisce l'ID di un'altra azione già associata alla stessa combinazione,
+    /// per rilevare conflitti prima di salvare. Le scorciatoie vuote sono ignorate.
+    pub fn shortcut_conflict(&self, id: &str, accel: &str) -> Option<String> {
+        let normalized = accel.trim().to_lowercase();
+        if normalized.is_empty() {
+            return None;
+        }
+        Self::SHORTCUT_SPECS.iter().find_map(|(other_id, _, _, _)| {
+            if *other_id == id {
+                return None;
+            }
+            let other = self.get_shortcut(other_id);
+            if other.trim().to_lowercase() == normalized {
+                Some((*other_id).to_string())
+            } else {
+                None
+            }
+        })
     }
 
     /// Reimposta la combinazione di tasti per una singola azione al suo valore predefinito.
@@ -925,6 +1195,11 @@ impl FullAppSettingsModel {
         // valori devono restare coerenti anche per i file salvati da versioni precedenti.
         self.stylus_sensitivity = StylusSensitivity::from_curve(self.pressure_curve);
 
+        // Invariante isteresi: la soglia di distacco non può superare quella di contatto.
+        if self.stylus_lift_off_cutoff > self.min_contact_pressure {
+            self.stylus_lift_off_cutoff = self.min_contact_pressure;
+        }
+
         for (id, _, _, def) in Self::SHORTCUT_SPECS {
             self.shortcuts
                 .entry(id.to_string())
@@ -944,35 +1219,22 @@ impl FullAppSettingsModel {
         self.stylus_sensitivity = StylusSensitivity::from_curve(curve);
     }
 
+    /// Allinea i campi strumento duplicati a [`AppPreferences`], che è la fonte
+    /// operativa applicata dal canvas all'avvio.
+    pub fn sync_tool_fields_from_preferences(&mut self, prefs: &AppPreferences) {
+        self.eraser_mode = prefs.eraser_mode;
+        self.eraser_radius = prefs.eraser_radius;
+        self.laser_width = prefs.laser_width;
+    }
+
     /// Salva le impostazioni atomicamente usando un file temporaneo indicizzato dal PID e da un contatore.
     pub fn save_atomic(&self, path: &Path) -> Result<(), std::io::Error> {
-        if path.is_dir() {
-            return Err(std::io::Error::other("target path is a directory"));
-        }
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
-        }
         // Serializza una copia sanitizzata: valori non finiti diventerebbero `null`
         // in JSON e renderebbero il file illeggibile al riavvio successivo.
         let mut sanitized = self.clone();
         sanitized.sanitize();
         let json = serde_json::to_string_pretty(&sanitized).map_err(std::io::Error::other)?;
-        let tmp_id = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp_path = PathBuf::from(format!(
-            "{}.tmp.{}.{}",
-            path.display(),
-            std::process::id(),
-            tmp_id
-        ));
-
-        std::fs::write(&tmp_path, json)?;
-        if let Err(e) = std::fs::rename(&tmp_path, path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(e);
-        }
-        Ok(())
+        write_file_atomic(path, json.as_bytes())
     }
 
     /// Carica le impostazioni dal percorso specificato con fallback automatico ai valori predefiniti.

@@ -20,7 +20,9 @@
 //!   - Durante l'esportazione PDF (`cairo::PdfSurface`), il backend disegna la pagina originale
 //!     nel contesto (`render_for_printing` su Poppler, bitmap su Pdfium).
 
-use crate::pdf_source::{default_pdf_source, PdfSource};
+use crate::pdf_source::{
+    canonical_source_path, default_pdf_source, file_stamp, FileStamp, PdfSource, MAX_RASTER_PIXELS,
+};
 use cairo::ImageSurface;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -37,8 +39,9 @@ pub struct PdfPageKey {
 
 impl PdfPageKey {
     pub fn new(source_path: impl Into<PathBuf>, page_index: usize) -> Self {
+        let source_path = canonical_source_path(&source_path.into());
         Self {
-            source_path: source_path.into(),
+            source_path,
             page_index,
         }
     }
@@ -58,6 +61,8 @@ pub struct RasterCacheEntry {
     pub last_accessed: Instant,
     /// Contatore sequenziale di accessi per ordinamento LRU deterministico.
     pub access_seq: u64,
+    /// Impronta del file al momento della rasterizzazione (invalida la voce se cambia).
+    pub file_stamp: Option<FileStamp>,
 }
 
 /// Errori restituibili dalle operazioni di caching e rendering PDF.
@@ -137,6 +142,17 @@ impl Default for PdfCacheConfig {
     }
 }
 
+/// Esito di un'operazione di prefetch pagine.
+#[derive(Debug, Default)]
+pub struct PrefetchReport {
+    /// Pagine effettivamente rasterizzate e inserite in cache.
+    pub rendered: Vec<usize>,
+    /// Pagine saltate (duplicati, fuori range o capacità cache esaurita).
+    pub skipped: Vec<usize>,
+    /// Errori riscontrati per pagina.
+    pub errors: Vec<(usize, PdfCacheError)>,
+}
+
 /// Gestore centrale a doppio livello per il caching di documenti PDF.
 pub struct PdfCacheManager {
     config: PdfCacheConfig,
@@ -150,7 +166,14 @@ pub struct PdfCacheManager {
 
 impl PdfCacheManager {
     /// Crea un nuovo `PdfCacheManager` con configurazione personalizzata.
-    pub fn new(config: PdfCacheConfig) -> Self {
+    pub fn new(mut config: PdfCacheConfig) -> Self {
+        // Normalizza la scala HiDPI predefinita: valori non finiti o fuori range
+        // potrebbero richiedere allocazioni raster enormi.
+        if !config.default_hidpi_scale.is_finite() || config.default_hidpi_scale <= 0.0 {
+            config.default_hidpi_scale = 2.0;
+        } else {
+            config.default_hidpi_scale = config.default_hidpi_scale.clamp(1.0, 10.0);
+        }
         let source = default_pdf_source(config.max_vector_docs);
         Self {
             config,
@@ -158,6 +181,18 @@ impl PdfCacheManager {
             source,
             access_counter: 0,
         }
+    }
+
+    fn key_with_stamp(source_path: &Path, page_index: usize) -> (PdfPageKey, Option<FileStamp>) {
+        let key = PdfPageKey::new(source_path, page_index);
+        let stamp = file_stamp(&key.source_path);
+        (key, stamp)
+    }
+
+    fn touch_entry(entry: &mut RasterCacheEntry, access_counter: &mut u64) {
+        *access_counter = access_counter.saturating_add(1);
+        entry.last_accessed = Instant::now();
+        entry.access_seq = *access_counter;
     }
 
     /// Configurazione ottimale per display Wayland a 120Hz.
@@ -185,13 +220,23 @@ impl PdfCacheManager {
         source_path: &Path,
         page_index: usize,
     ) -> Result<ImageSurface, PdfCacheError> {
-        let key = PdfPageKey::new(source_path, page_index);
+        let (key, stamp) = Self::key_with_stamp(source_path, page_index);
 
-        if let Some(entry) = self.raster_cache.get_mut(&key) {
-            self.access_counter += 1;
-            entry.last_accessed = Instant::now();
-            entry.access_seq = self.access_counter;
-            return Ok(entry.surface.clone());
+        if self.raster_cache.contains_key(&key) {
+            let matches = self
+                .raster_cache
+                .get(&key)
+                .map(|entry| entry.file_stamp == stamp)
+                .unwrap_or(false);
+            if matches {
+                if let Some(entry) = self.raster_cache.get_mut(&key) {
+                    Self::touch_entry(entry, &mut self.access_counter);
+                    return Ok(entry.surface.clone());
+                }
+            } else {
+                // File modificato/sovrascritto: invalida la superficie stantia.
+                self.raster_cache.remove(&key);
+            }
         }
 
         // Cache miss: renderizza la pagina e memorizza in Livello 1
@@ -204,11 +249,20 @@ impl PdfCacheManager {
         source_path: &Path,
         page_index: usize,
     ) -> Option<ImageSurface> {
-        let key = PdfPageKey::new(source_path, page_index);
+        let (key, stamp) = Self::key_with_stamp(source_path, page_index);
+        let matches = self
+            .raster_cache
+            .get(&key)
+            .map(|entry| entry.file_stamp == stamp)
+            .unwrap_or(false);
+        if !matches {
+            if self.raster_cache.contains_key(&key) {
+                self.raster_cache.remove(&key);
+            }
+            return None;
+        }
         if let Some(entry) = self.raster_cache.get_mut(&key) {
-            self.access_counter += 1;
-            entry.last_accessed = Instant::now();
-            entry.access_seq = self.access_counter;
+            Self::touch_entry(entry, &mut self.access_counter);
             Some(entry.surface.clone())
         } else {
             None
@@ -228,14 +282,14 @@ impl PdfCacheManager {
         } else {
             1.0
         };
-        let key = PdfPageKey::new(source_path, page_index);
+        let (key, stamp) = Self::key_with_stamp(source_path, page_index);
 
         // Limita la scala effettiva al massimo che entra nel budget di memoria: così ad alto
         // zoom una superficie troppo grande non viene ri-rasterizzata a ogni frame senza cache.
-        self.ensure_page(source_path, page_index)?;
+        self.ensure_page(&key.source_path, page_index)?;
         let (w_pt, h_pt) = self
             .source
-            .page_size_pt(source_path, page_index)
+            .page_size_pt(&key.source_path, page_index)
             .map_err(PdfCacheError::BackendError)?;
         let budget_scale = self.max_scale_for_budget(w_pt, h_pt);
         let effective_scale = if budget_scale > 0.0 {
@@ -251,16 +305,22 @@ impl PdfCacheManager {
 
         // Se in cache esiste già una superficie alla stessa scala o superiore,
         // riutilizzarla evita rasterizzazioni ridondanti (e mantiene la nitidezza).
+        let stale = self
+            .raster_cache
+            .get(&key)
+            .map(|entry| entry.file_stamp != stamp)
+            .unwrap_or(false);
+        if stale {
+            self.raster_cache.remove(&key);
+        }
         if let Some(entry) = self.raster_cache.get_mut(&key) {
             if entry.scale + 1e-9 >= effective_scale {
-                self.access_counter += 1;
-                entry.last_accessed = Instant::now();
-                entry.access_seq = self.access_counter;
+                Self::touch_entry(entry, &mut self.access_counter);
                 return Ok(entry.surface.clone());
             }
         }
 
-        self.render_page_raster(source_path, page_index, effective_scale)
+        self.render_page_raster(&key.source_path, page_index, effective_scale)
     }
 
     /// Massima scala rasterizzabile entrando nel budget byte della cache per una pagina
@@ -276,12 +336,21 @@ impl PdfCacheManager {
         if !bytes_at_1x.is_finite() || bytes_at_1x <= 0.0 {
             return 0.0;
         }
-        let limit = ((self.config.max_raster_bytes as f64) / bytes_at_1x).sqrt();
-        (limit * 0.98).max(0.01)
+        let byte_limit = ((self.config.max_raster_bytes as f64) / bytes_at_1x).sqrt();
+        let page_area = w_pt * h_pt;
+        let pixel_limit = if page_area.is_finite() && page_area > 0.0 {
+            ((MAX_RASTER_PIXELS as f64) / page_area).sqrt()
+        } else {
+            0.0
+        };
+        (byte_limit.min(pixel_limit) * 0.98).max(0.01)
     }
 
-    /// Verifica che l'indice di pagina sia valido per il documento.
+    /// Verifica che il file esista e che l'indice di pagina sia valido per il documento.
     fn ensure_page(&self, source_path: &Path, page_index: usize) -> Result<(), PdfCacheError> {
+        if !source_path.is_file() {
+            return Err(PdfCacheError::FileNotFound(source_path.to_path_buf()));
+        }
         let total_pages = self
             .source
             .page_count(source_path)
@@ -302,10 +371,43 @@ impl PdfCacheManager {
         page_index: usize,
         scale: f64,
     ) -> Result<ImageSurface, PdfCacheError> {
-        self.ensure_page(source_path, page_index)?;
+        let key = PdfPageKey::new(source_path, page_index);
+        let stamp = file_stamp(&key.source_path);
+        self.ensure_page(&key.source_path, page_index)?;
+        let (w_pt, h_pt) = self
+            .source
+            .page_size_pt(&key.source_path, page_index)
+            .map_err(PdfCacheError::BackendError)?;
+        if w_pt <= 0.0 || h_pt <= 0.0 || !w_pt.is_finite() || !h_pt.is_finite() {
+            return Err(PdfCacheError::InvalidDimensions {
+                width: w_pt,
+                height: h_pt,
+            });
+        }
+        if !scale.is_finite() || scale <= 0.0 {
+            return Err(PdfCacheError::CairoError(
+                "scala di rendering non valida".to_string(),
+            ));
+        }
+
+        // Limita la scala al budget di pixel per superficie, evitando allocazioni enormi.
+        let page_area = w_pt * h_pt;
+        let pixel_limit = ((MAX_RASTER_PIXELS as f64) / page_area).sqrt();
+        if pixel_limit.is_finite() && pixel_limit < 1.0 {
+            return Err(PdfCacheError::InvalidDimensions {
+                width: w_pt,
+                height: h_pt,
+            });
+        }
+        let effective_scale = if pixel_limit.is_finite() {
+            scale.min(pixel_limit * 0.98)
+        } else {
+            scale
+        };
+
         let (surface, w_pt, h_pt) = self
             .source
-            .render_page_surface(source_path, page_index, scale)
+            .render_page_surface(&key.source_path, page_index, effective_scale)
             .map_err(PdfCacheError::BackendError)?;
 
         if w_pt <= 0.0 || h_pt <= 0.0 {
@@ -315,7 +417,10 @@ impl PdfCacheManager {
             });
         }
 
-        let key = PdfPageKey::new(source_path, page_index);
+        // Elimina eventuali voci stantie dello stesso file (versione precedente).
+        self.raster_cache
+            .retain(|k, e| k.source_path != key.source_path || e.file_stamp == stamp);
+
         let new_bytes = Self::raster_surface_bytes(&surface);
 
         // Cache disabilitata o singola superficie più grande del budget:
@@ -345,9 +450,10 @@ impl PdfCacheManager {
             surface: surface.clone(),
             width_pt: w_pt,
             height_pt: h_pt,
-            scale,
+            scale: effective_scale,
             last_accessed: Instant::now(),
             access_seq: self.access_counter,
+            file_stamp: stamp,
         };
 
         self.raster_cache.insert(key, entry);
@@ -398,19 +504,109 @@ impl PdfCacheManager {
 
     /// Restituisce il conteggio totale delle pagine del documento PDF.
     pub fn get_page_count(&mut self, source_path: &Path) -> Result<usize, PdfCacheError> {
+        let canonical = canonical_source_path(source_path);
+        if !canonical.is_file() {
+            return Err(PdfCacheError::FileNotFound(source_path.to_path_buf()));
+        }
         self.source
-            .page_count(source_path)
+            .page_count(&canonical)
             .map_err(PdfCacheError::BackendError)
     }
 
     /// Pre-carica in cache (warm-up) una lista di pagine (es. pagina corrente ± 2 adiacenti).
-    pub fn prefetch_pages(&mut self, source_path: &Path, page_indices: &[usize]) {
+    ///
+    /// Non espelle mai pagine già in cache: se la capacità residua è esaurita salta la pagina.
+    /// Restituisce l'esito dettagliato (pagine caricate, saltate ed errori).
+    pub fn prefetch_pages(&mut self, source_path: &Path, page_indices: &[usize]) -> PrefetchReport {
+        let mut report = PrefetchReport::default();
+        if page_indices.is_empty() {
+            return report;
+        }
+        let total_pages = match self.get_page_count(source_path) {
+            Ok(n) => n,
+            Err(err) => {
+                for &idx in page_indices {
+                    report.errors.push((idx, err.clone()));
+                }
+                return report;
+            }
+        };
+
+        let mut seen = Vec::with_capacity(page_indices.len());
         for &idx in page_indices {
-            let key = PdfPageKey::new(source_path, idx);
-            if !self.raster_cache.contains_key(&key) {
-                let _ = self.render_page_raster(source_path, idx, self.config.default_hidpi_scale);
+            if seen.contains(&idx) {
+                continue;
+            }
+            seen.push(idx);
+            if idx >= total_pages {
+                report.skipped.push(idx);
+                continue;
+            }
+
+            let (key, stamp) = Self::key_with_stamp(source_path, idx);
+            let stale = self
+                .raster_cache
+                .get(&key)
+                .map(|entry| entry.file_stamp != stamp)
+                .unwrap_or(false);
+            if stale {
+                self.raster_cache.remove(&key);
+            } else if let Some(entry) = self.raster_cache.get_mut(&key) {
+                Self::touch_entry(entry, &mut self.access_counter);
+                continue;
+            }
+
+            if self.config.max_raster_surfaces == 0
+                || self.raster_cache.len() >= self.config.max_raster_surfaces
+                || self.config.max_raster_bytes == 0
+            {
+                report.skipped.push(idx);
+                continue;
+            }
+
+            // Stima il costo della nuova superficie: se non entra nel budget residuo,
+            // salta il prefetch invece di sfrattare pagine visibili.
+            let (w_pt, h_pt) = match self.source.page_size_pt(&key.source_path, idx) {
+                Ok(size) => size,
+                Err(err) => {
+                    report.errors.push((idx, PdfCacheError::BackendError(err)));
+                    continue;
+                }
+            };
+            if !w_pt.is_finite() || !h_pt.is_finite() || w_pt <= 0.0 || h_pt <= 0.0 {
+                report.errors.push((
+                    idx,
+                    PdfCacheError::InvalidDimensions {
+                        width: w_pt,
+                        height: h_pt,
+                    },
+                ));
+                continue;
+            }
+            let scale = self.config.default_hidpi_scale;
+            let px_w = (w_pt * scale).ceil().max(1.0);
+            let px_h = (h_pt * scale).ceil().max(1.0);
+            if px_w > i32::MAX as f64 || px_h > i32::MAX as f64 {
+                report.skipped.push(idx);
+                continue;
+            }
+            let pixels = (px_w as u64).saturating_mul(px_h as u64);
+            let estimated_bytes = pixels.saturating_mul(4).min(usize::MAX as u64) as usize;
+            let remaining = self
+                .config
+                .max_raster_bytes
+                .saturating_sub(self.estimated_raster_memory_bytes());
+            if pixels > MAX_RASTER_PIXELS || estimated_bytes > remaining {
+                report.skipped.push(idx);
+                continue;
+            }
+
+            match self.render_page_raster(source_path, idx, scale) {
+                Ok(_) => report.rendered.push(idx),
+                Err(err) => report.errors.push((idx, err)),
             }
         }
+        report
     }
 
     /// Svuota completamente la cache raster per liberare memoria RAM.
@@ -445,6 +641,21 @@ mod tests {
     use cairo::Format;
     use std::cell::Cell;
     use std::rc::Rc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static MOCK_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn mock_pdf_file() -> PathBuf {
+        let id = MOCK_FILE_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "uninote_mock_pdf_cache_{}_{}.pdf",
+            std::process::id(),
+            id
+        ));
+        std::fs::write(&path, b"mock pdf").expect("crea file mock");
+        path
+    }
 
     /// Backend PDF finto usato per verificare il numero di rasterizzazioni
     /// senza dipendere da file o da Poppler nelle prove unitarie.
@@ -512,14 +723,15 @@ mod tests {
         let config = PdfCacheConfig::default();
         assert_eq!(config.default_hidpi_scale, 2.0);
         assert_eq!(config.max_raster_surfaces, 8);
-        assert_eq!(config.max_raster_bytes, 64 * 1024 * 1024);
+        assert_eq!(config.max_raster_bytes, DEFAULT_MAX_RASTER_BYTES);
         assert_eq!(config.max_vector_docs, 4);
     }
 
     #[test]
     fn test_update_raster_scale_riusa_superficie_esistente() {
         let (mut manager, renders) = manager_with_mock(PdfCacheConfig::default());
-        let path = Path::new("/tmp/mock.pdf");
+        let path_buf = mock_pdf_file();
+        let path = path_buf.as_path();
 
         let base = manager.get_or_render_raster(path, 0).unwrap();
         assert_eq!((base.width(), base.height()), (200, 200));
@@ -534,6 +746,7 @@ mod tests {
         let lower = manager.update_raster_scale(path, 0, 1.0).unwrap();
         assert_eq!((lower.width(), lower.height()), (200, 200));
         assert_eq!(renders.get(), 1);
+        let _ = std::fs::remove_file(path_buf);
     }
 
     #[test]
@@ -545,7 +758,8 @@ mod tests {
             max_vector_docs: 1,
         };
         let (mut manager, renders) = manager_with_mock(config);
-        let path = Path::new("/tmp/mock.pdf");
+        let path_buf = mock_pdf_file();
+        let path = path_buf.as_path();
 
         manager.get_or_render_raster(path, 0).unwrap();
         manager.get_or_render_raster(path, 1).unwrap();
@@ -566,6 +780,7 @@ mod tests {
         assert_eq!(manager.cached_surface_count(), 2);
         assert_eq!(renders.get(), 3);
         assert!(manager.get_raster_if_cached(path, 1).is_some());
+        let _ = std::fs::remove_file(path_buf);
     }
 
     #[test]
@@ -577,7 +792,8 @@ mod tests {
             max_vector_docs: 1,
         };
         let (mut manager, _renders) = manager_with_mock(config);
-        let path = Path::new("/tmp/mock.pdf");
+        let path_buf = mock_pdf_file();
+        let path = path_buf.as_path();
 
         let surface = manager.get_or_render_raster(path, 0).unwrap();
         assert_eq!((surface.width(), surface.height()), (200, 200));
@@ -588,6 +804,7 @@ mod tests {
         assert_eq!((zoomed.width(), zoomed.height()), (400, 400));
         assert_eq!(manager.cached_surface_count(), 0);
         assert_eq!(manager.estimated_raster_memory_bytes(), 0);
+        let _ = std::fs::remove_file(path_buf);
     }
 
     #[test]

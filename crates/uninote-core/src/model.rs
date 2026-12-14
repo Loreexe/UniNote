@@ -1,6 +1,9 @@
 use crate::coordinates::Rect2D;
 use crate::spatial::PageSpatialIndex;
-use serde::{Deserialize, Serialize};
+use serde::de::{self, Visitor};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::fmt;
+use std::ops::{Deref, DerefMut};
 use uninote_stroke::{Rect, Stroke};
 use uuid::Uuid;
 
@@ -19,20 +22,106 @@ pub enum DocumentFormat {
     Whiteboard,
 }
 
+/// Modulo serde per `f64` che serializza valori non finiti come stringhe
+/// (`"inf"`, `"-inf"`, `"nan"`) invece dei `null` prodotti da `serde_json`.
+/// I valori finiti restano numeri JSON, preservando la compatibilità.
+mod non_finite_f64 {
+    use serde::de::{self, Visitor};
+    use serde::{Deserializer, Serializer};
+    use std::fmt;
+
+    pub fn serialize<S>(value: &f64, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        if value.is_finite() {
+            serializer.serialize_f64(*value)
+        } else if *value == f64::INFINITY {
+            serializer.serialize_str("inf")
+        } else if *value == f64::NEG_INFINITY {
+            serializer.serialize_str("-inf")
+        } else {
+            serializer.serialize_str("nan")
+        }
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<f64, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(NonFiniteF64Visitor).map(|v| {
+            // `null` viene interpretato come NaN: i chiamanti lo sanificano.
+            v.unwrap_or(f64::NAN)
+        })
+    }
+
+    struct NonFiniteF64Visitor;
+
+    impl<'de> Visitor<'de> for NonFiniteF64Visitor {
+        type Value = Option<f64>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("un numero o una stringa (\"inf\", \"-inf\", \"nan\")")
+        }
+
+        fn visit_f64<E: de::Error>(self, value: f64) -> Result<Self::Value, E> {
+            Ok(Some(value))
+        }
+
+        fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
+            Ok(Some(value as f64))
+        }
+
+        fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+            Ok(Some(value as f64))
+        }
+
+        fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+            match value.to_ascii_lowercase().as_str() {
+                "inf" | "+inf" | "infinity" | "+infinity" => Ok(Some(f64::INFINITY)),
+                "-inf" | "-infinity" => Ok(Some(f64::NEG_INFINITY)),
+                "nan" => Ok(Some(f64::NAN)),
+                _ => value
+                    .parse::<f64>()
+                    .map(Some)
+                    .map_err(|_| E::custom(format!("valore float non valido: {value}"))),
+            }
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+    }
+}
+
 /// Sfondo della pagina con parametri grafici.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum PageBackground {
     /// Foglio bianco caldo naturale.
     Blank,
     /// Foglio a righe orizzontali (interlinea tipica 8 mm ≈ 22.68 pt).
-    Ruled { line_spacing: f64, margin_left: f64 },
+    Ruled {
+        #[serde(with = "non_finite_f64")]
+        line_spacing: f64,
+        #[serde(with = "non_finite_f64")]
+        margin_left: f64,
+    },
     /// Foglio a quadretti (quadratura tipica 5 mm ≈ 14.17 pt).
-    Grid { grid_size: f64 },
+    Grid {
+        #[serde(with = "non_finite_f64")]
+        grid_size: f64,
+    },
     /// Pagina PDF importata come sfondo vettoriale non distruttivo.
     PdfPage {
         source_path: String,
         page_index: usize,
+        #[serde(with = "non_finite_f64")]
         original_width: f64,
+        #[serde(with = "non_finite_f64")]
         original_height: f64,
     },
 }
@@ -137,17 +226,194 @@ impl PageBackground {
     }
 }
 
+/// Sanifica una dimensione di pagina: accetta valori finiti positivi e, solo se
+/// consentito, `+inf` (lavagna). Qualsiasi altro valore usa il fallback A4.
+pub(crate) fn sanitize_page_dimension(value: f64, fallback: f64, allow_infinite: bool) -> f64 {
+    if value.is_finite() && value > 0.0 {
+        value
+    } else if allow_infinite && value == f64::INFINITY {
+        f64::INFINITY
+    } else {
+        fallback
+    }
+}
+
+/// Restituisce le dimensioni efficaci di una pagina per layout e query,
+/// difendendosi da valori corrotti impostati direttamente sui campi pubblici.
+pub(crate) fn effective_page_dimensions(page: &Page) -> (f64, f64) {
+    (
+        sanitize_page_dimension(page.width, A4_WIDTH_PT, true),
+        sanitize_page_dimension(page.height, A4_HEIGHT_PT, true),
+    )
+}
+
 /// Pagina del documento UniNote.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct Page {
     pub id: Uuid,
     pub index: usize,
     pub width: f64,
     pub height: f64,
     pub background: PageBackground,
+    /// Elementi della pagina. Le modifiche dirette al vettore (o ai singoli item)
+    /// non aggiornano automaticamente `spatial_index`: usare i metodi della pagina
+    /// (`add_item`, `remove_item`, `item_mut`, `mutate_item`) oppure chiamare
+    /// `rebuild_spatial_index` dopo mutazioni dirette.
     pub items: Vec<Item>,
-    #[serde(skip, default)]
     pub spatial_index: PageSpatialIndex,
+}
+
+impl Serialize for Page {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut state = serializer.serialize_struct("Page", 6)?;
+        state.serialize_field("id", &self.id)?;
+        state.serialize_field("index", &self.index)?;
+        state.serialize_field("width", &SerdeDimension(self.width))?;
+        state.serialize_field("height", &SerdeDimension(self.height))?;
+        state.serialize_field("background", &self.background)?;
+        state.serialize_field("items", &self.items)?;
+        state.end()
+    }
+}
+
+struct SerdeDimension(f64);
+
+impl Serialize for SerdeDimension {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        if self.0.is_finite() {
+            serializer.serialize_f64(self.0)
+        } else if self.0 == f64::INFINITY {
+            serializer.serialize_str("inf")
+        } else if self.0 == f64::NEG_INFINITY {
+            serializer.serialize_str("-inf")
+        } else {
+            serializer.serialize_str("nan")
+        }
+    }
+}
+
+fn deserialize_optional_dimension<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct OptionalDimensionVisitor;
+
+    impl<'de> Visitor<'de> for OptionalDimensionVisitor {
+        type Value = Option<f64>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("un numero o una stringa (\"inf\", \"-inf\", \"nan\")")
+        }
+
+        fn visit_f64<E: de::Error>(self, value: f64) -> Result<Self::Value, E> {
+            Ok(Some(value))
+        }
+
+        fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
+            Ok(Some(value as f64))
+        }
+
+        fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+            Ok(Some(value as f64))
+        }
+
+        fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+            match value.to_ascii_lowercase().as_str() {
+                "inf" | "+inf" | "infinity" | "+infinity" => Ok(Some(f64::INFINITY)),
+                "-inf" | "-infinity" => Ok(Some(f64::NEG_INFINITY)),
+                "nan" => Ok(Some(f64::NAN)),
+                _ => value
+                    .parse::<f64>()
+                    .map(Some)
+                    .map_err(|_| E::custom(format!("dimensione pagina non valida: {value}"))),
+            }
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+    }
+
+    deserializer.deserialize_any(OptionalDimensionVisitor)
+}
+
+impl<'de> Deserialize<'de> for Page {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct PageWire {
+            id: Uuid,
+            index: usize,
+            #[serde(default, deserialize_with = "deserialize_optional_dimension")]
+            width: Option<f64>,
+            #[serde(default, deserialize_with = "deserialize_optional_dimension")]
+            height: Option<f64>,
+            #[serde(default)]
+            background: PageBackground,
+            #[serde(default)]
+            items: Vec<Item>,
+        }
+
+        let wire = PageWire::deserialize(deserializer)?;
+        let width = sanitize_page_dimension(wire.width.unwrap_or(A4_WIDTH_PT), A4_WIDTH_PT, true);
+        let height =
+            sanitize_page_dimension(wire.height.unwrap_or(A4_HEIGHT_PT), A4_HEIGHT_PT, true);
+        let mut page = Self {
+            id: wire.id,
+            index: wire.index,
+            width,
+            height,
+            background: wire.background,
+            items: wire.items,
+            spatial_index: PageSpatialIndex::empty(),
+        };
+        // C-07: l'indice spaziale non è serializzato, ma va sempre ricostruito
+        // alla deserializzazione per evitare indici vuoti o parziali.
+        page.rebuild_spatial_index();
+        Ok(page)
+    }
+}
+
+/// Mutatore sicuro per un singolo item: al `Drop` aggiorna l'indice spaziale
+/// rimuovendo la vecchia entry e inserendo quella aggiornata (bbox/z-index).
+pub struct ItemMut<'a> {
+    page: &'a mut Page,
+    index: usize,
+    old_id: ItemId,
+}
+
+impl Deref for ItemMut<'_> {
+    type Target = Item;
+
+    fn deref(&self) -> &Self::Target {
+        &self.page.items[self.index]
+    }
+}
+
+impl DerefMut for ItemMut<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.page.items[self.index]
+    }
+}
+
+impl Drop for ItemMut<'_> {
+    fn drop(&mut self) {
+        self.page.spatial_index.remove_by_id(self.old_id);
+        self.page.spatial_index.insert(&self.page.items[self.index]);
+    }
 }
 
 impl Default for Page {
@@ -186,6 +452,7 @@ impl Page {
     }
 
     /// Crea una nuova pagina a partire da una pagina PDF con dimensioni native.
+    /// Dimensioni non finite o non positive ricadono sul formato A4.
     pub fn new_pdf_page(
         index: usize,
         source_path: impl Into<String>,
@@ -194,6 +461,8 @@ impl Page {
         height: f64,
     ) -> Self {
         let source_path = source_path.into();
+        let width = sanitize_page_dimension(width, A4_WIDTH_PT, false);
+        let height = sanitize_page_dimension(height, A4_HEIGHT_PT, false);
         Self {
             id: Uuid::new_v4(),
             index,
@@ -211,7 +480,11 @@ impl Page {
     }
 
     /// Inserisce un nuovo elemento nella pagina e nel relativo indice spaziale R-Tree.
+    /// Un `ItemId` già presente viene ignorato per preservare l'unicità dell'indice.
     pub fn add_item(&mut self, item: Item) {
+        if self.items.iter().any(|it| it.id == item.id) {
+            return;
+        }
         self.spatial_index.insert(&item);
         self.items.push(item);
     }
@@ -220,7 +493,7 @@ impl Page {
     pub fn remove_item(&mut self, id: ItemId) -> Option<Item> {
         if let Some(pos) = self.items.iter().position(|it| it.id == id) {
             let item = self.items.remove(pos);
-            self.spatial_index.remove_item(&item);
+            self.spatial_index.remove_by_id(item.id);
             Some(item)
         } else {
             None
@@ -233,8 +506,36 @@ impl Page {
     }
 
     /// Trova un riferimento mutabile all'elemento con l'ID specificato.
-    pub fn item_mut(&mut self, id: ItemId) -> Option<&mut Item> {
-        self.items.iter_mut().find(|it| it.id == id)
+    /// L'indice spaziale viene aggiornato automaticamente quando il guard viene rilasciato.
+    pub fn item_mut(&mut self, id: ItemId) -> Option<ItemMut<'_>> {
+        let index = self.items.iter().position(|it| it.id == id)?;
+        Some(ItemMut {
+            page: self,
+            index,
+            old_id: id,
+        })
+    }
+
+    /// Applica una mutazione a un elemento aggiornando automaticamente l'indice spaziale.
+    /// Restituisce `true` se l'elemento esiste ed è stato mutato.
+    pub fn mutate_item<F>(&mut self, id: ItemId, mutate: F) -> bool
+    where
+        F: FnOnce(&mut Item),
+    {
+        if let Some(mut item) = self.item_mut(id) {
+            mutate(&mut item);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Garantisce che l'indice spaziale sia popolato se la pagina contiene item
+    /// ma l'indice è vuoto (es. pagina costruita direttamente o caricata legacy).
+    pub(crate) fn ensure_spatial_index_ready(&mut self) {
+        if self.spatial_index.is_empty() && !self.items.is_empty() {
+            self.rebuild_spatial_index();
+        }
     }
 
     /// Itera su tutti i tratti presenti nella pagina.
@@ -518,7 +819,12 @@ impl TextItem {
         let y2 = origin_y + (self.bbox.max_y - origin_y) * sy;
         self.bbox = Rect::new(x1.min(x2), y1.min(y2), x1.max(x2), y1.max(y2));
         if sx.is_finite() && sx > 0.0 && sx == sy {
-            self.font_size = (self.font_size * sx).clamp(6.0, 120.0);
+            let scaled = self.font_size * sx;
+            // Nessun clamp mutante: il range tipografico è applicato solo in rendering,
+            // così scala e scala inversa (undo/redo) restano simmetriche.
+            if scaled.is_finite() && scaled > 0.0 {
+                self.font_size = scaled;
+            }
         }
     }
 
@@ -527,6 +833,13 @@ impl TextItem {
     pub fn scale_proportional(&mut self, scale: f64, origin_x: f64, origin_y: f64) {
         self.scale(scale, scale, origin_x, origin_y);
     }
+}
+
+/// Converte `Item.z_index` (`u64`) nel campo interno `i64` con saturazione
+/// controllata, evitando wrap negativi per valori superiori a `i64::MAX`.
+#[inline]
+pub fn checked_inner_z_index(z_index: u64) -> i64 {
+    i64::try_from(z_index).unwrap_or(i64::MAX)
 }
 
 /// Elemento grafico presente su una pagina.
@@ -546,7 +859,8 @@ impl Item {
         }
     }
 
-    pub fn new_image(id: ItemId, z_index: u64, image: ImageItem) -> Self {
+    pub fn new_image(id: ItemId, z_index: u64, mut image: ImageItem) -> Self {
+        image.z_index = checked_inner_z_index(z_index);
         Self {
             id,
             z_index,
@@ -554,11 +868,39 @@ impl Item {
         }
     }
 
-    pub fn new_text(id: ItemId, z_index: u64, text: TextItem) -> Self {
+    pub fn new_text(id: ItemId, z_index: u64, mut text: TextItem) -> Self {
+        text.z_index = checked_inner_z_index(z_index);
         Self {
             id,
             z_index,
             kind: ItemKind::Text(text),
+        }
+    }
+
+    /// Aggiorna `Item.z_index` e sincronizza il campo duplicato interno di Image/Text.
+    pub fn set_z_index(&mut self, z_index: u64) {
+        self.z_index = z_index;
+        let inner = checked_inner_z_index(z_index);
+        match &mut self.kind {
+            ItemKind::Image(image) => image.z_index = inner,
+            ItemKind::Text(text) => text.z_index = inner,
+            ItemKind::Stroke(_) => {}
+        }
+    }
+
+    /// Sincronizza metadati interni ridondanti (`page_id`, `z_index`) con l'Item.
+    pub fn sync_inner_metadata(&mut self, page_id: Uuid) {
+        let inner_z = checked_inner_z_index(self.z_index);
+        match &mut self.kind {
+            ItemKind::Image(image) => {
+                image.page_id = page_id;
+                image.z_index = inner_z;
+            }
+            ItemKind::Text(text) => {
+                text.page_id = page_id;
+                text.z_index = inner_z;
+            }
+            ItemKind::Stroke(_) => {}
         }
     }
 
@@ -779,20 +1121,36 @@ impl Document {
         }
         let mut top = crate::coordinates::PAGE_TOP_MARGIN_PT;
         for page in self.pages.iter().take(page_index) {
-            top += page.height + crate::coordinates::PAGE_GAP_PT;
+            let (_, height) = effective_page_dimensions(page);
+            top += height + crate::coordinates::PAGE_GAP_PT;
         }
-        let page = &self.pages[page_index];
-        Some(Rect2D::new(0.0, top, page.width, page.height))
+        let (width, height) = effective_page_dimensions(&self.pages[page_index]);
+        Some(Rect2D::new(0.0, top, width, height))
+    }
+
+    /// Calcola in un'unica passata i rettangoli di tutte le pagine (O(P)).
+    /// Utile ai renderer per evitare chiamate ripetute a `page_rect` (O(P²)).
+    pub fn page_rects(&self) -> Vec<Rect2D> {
+        let mut rects = Vec::with_capacity(self.pages.len());
+        let mut top = crate::coordinates::PAGE_TOP_MARGIN_PT;
+        for page in &self.pages {
+            let (width, height) = effective_page_dimensions(page);
+            rects.push(Rect2D::new(0.0, top, width, height));
+            top += height + crate::coordinates::PAGE_GAP_PT;
+        }
+        rects
     }
 
     /// Trova l'indice della pagina alla coordinata Y del documento con altezze eterogenee.
+    /// Restituisce `None` per documenti vuoti o coordinate `NaN`.
     pub fn find_page_index_at_y(&self, doc_y: f64) -> Option<usize> {
-        if self.pages.is_empty() {
+        if self.pages.is_empty() || doc_y.is_nan() {
             return None;
         }
         let mut top = crate::coordinates::PAGE_TOP_MARGIN_PT;
         for (i, page) in self.pages.iter().enumerate() {
-            let next_top = top + page.height + crate::coordinates::PAGE_GAP_PT;
+            let (_, height) = effective_page_dimensions(page);
+            let next_top = top + height + crate::coordinates::PAGE_GAP_PT;
             if doc_y < next_top || i == self.pages.len() - 1 {
                 return Some(i);
             }

@@ -52,10 +52,13 @@ fn test_page_rect_and_page_index_lookup() {
     // Coordinate Y appartenenti alla pagina 0
     assert_eq!(
         Viewport::find_page_index_at_y(PAGE_TOP_MARGIN_PT + 100.0, 3),
-        0
+        Some(0)
     );
     // Coordinate Y appartenenti alla pagina 1
-    assert_eq!(Viewport::find_page_index_at_y(p1.y + 100.0, 3), 1);
+    assert_eq!(Viewport::find_page_index_at_y(p1.y + 100.0, 3), Some(1));
+    // C-19: documento vuoto e NaN non producono indici fuori range
+    assert_eq!(Viewport::find_page_index_at_y(0.0, 0), None);
+    assert_eq!(Viewport::find_page_index_at_y(f64::NAN, 3), None);
 }
 
 #[test]

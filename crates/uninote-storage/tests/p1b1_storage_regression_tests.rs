@@ -412,9 +412,13 @@ fn s04_non_finite_items_fail_save_and_preserve_previous_commit() {
     });
     assert!(store.save_document(&text_doc).is_err());
 
-    // PdfPage con original_width NaN
+    // PdfPage con original_width NaN (impostato direttamente per non dipendere dalla
+    // sanitizzazione del costruttore di core)
     let mut pdf_doc = Document::new_empty("NaNPdf");
-    pdf_doc.pages[0] = uninote_core::Page::new_pdf_page(0, "/tmp/x.pdf", 0, f64::NAN, 540.0);
+    pdf_doc.pages[0] = uninote_core::Page::new_pdf_page(0, "/tmp/x.pdf", 0, 595.0, 540.0);
+    if let PageBackground::PdfPage { original_width, .. } = &mut pdf_doc.pages[0].background {
+        *original_width = f64::NAN;
+    }
     assert!(store.save_document(&pdf_doc).is_err());
 
     // Ruled con margin_left non finito

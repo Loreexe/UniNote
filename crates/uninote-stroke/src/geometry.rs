@@ -1,34 +1,54 @@
 use crate::types::{StrokePoint, StrokeStyle};
 
 /// Calcola lo spessore del tratto dato un valore di pressione e lo stile corrente.
+///
+/// Robusto a input non finiti: pressione, base o fattori NaN/Inf non propagano valori
+/// non numerici nel punto geometrico (SC-13).
 pub fn compute_width(pressure: Option<f64>, style: &StrokeStyle) -> f64 {
+    let base = if style.base_width.is_finite() {
+        style.base_width.max(0.0)
+    } else {
+        0.0
+    };
+    let min_factor = if style.min_width_factor.is_finite() {
+        style.min_width_factor
+    } else {
+        1.0
+    };
+    let max_factor = if style.max_width_factor.is_finite() {
+        style.max_width_factor
+    } else {
+        1.0
+    };
     match pressure {
-        Some(p) => {
+        Some(p) if p.is_finite() => {
             // Curva esponenziale/potenza dolce per sensibilità naturale alla pressione
             let clamped_p = p.clamp(0.0, 1.0);
-            let factor = style.min_width_factor
-                + (style.max_width_factor - style.min_width_factor) * clamped_p.powf(1.15);
-            style.base_width * factor
+            let factor = min_factor + (max_factor - min_factor) * clamped_p.powf(1.15);
+            (base * factor).max(0.0)
         }
-        None => {
+        _ => {
             // Dispositivi privi di pressione (mouse, trackpad, stilo capacitivo passivo)
-            style.base_width
+            base
         }
     }
 }
 
 /// Calcola la distanza euclidea tra due coordinate 2D.
 pub fn distance(p1: (f64, f64), p2: (f64, f64)) -> f64 {
-    let dx = p2.0 - p1.0;
-    let dy = p2.1 - p1.1;
-    (dx * dx + dy * dy).sqrt()
+    (p2.0 - p1.0).hypot(p2.1 - p1.1)
 }
 
 /// Calcola la soglia dinamica di spostamento massimo per classificare un tratto
 /// a più punti come punto isolato (dot/tap con micro-jitter), proporzionale allo spessore base.
 #[inline]
 pub fn dot_max_travel(base_width: f64) -> f64 {
-    (base_width * 0.6).clamp(0.20, 1.8)
+    let base = if base_width.is_finite() && base_width > 0.0 {
+        base_width
+    } else {
+        StrokeStyle::default().base_width
+    };
+    (base * 0.6).clamp(0.20, 1.8)
 }
 
 /// Verifica se una sequenza di punti rappresenta un punto isolato (dot/click rapido).
@@ -38,6 +58,9 @@ pub fn is_discrete_dot(points: &[StrokePoint], max_travel_px: f64) -> bool {
     }
     if points.len() == 1 {
         return true;
+    }
+    if !max_travel_px.is_finite() || max_travel_px < 0.0 {
+        return false;
     }
 
     let first = &points[0];
@@ -63,8 +86,12 @@ pub struct CubicBezierSegment {
 
 impl CubicBezierSegment {
     /// Trasla il segmento di Bézier di un offset (dx, dy) in-place a zero ri-calcoli spline.
+    /// Input non finiti vengono ignorati (SC-11).
     #[inline]
     pub fn translate(&mut self, dx: f64, dy: f64) {
+        if !dx.is_finite() || !dy.is_finite() {
+            return;
+        }
         self.p0.0 += dx;
         self.p0.1 += dy;
         self.cp1.0 += dx;
@@ -78,8 +105,12 @@ impl CubicBezierSegment {
     /// Scala il segmento di Bézier rispetto a un'origine (origin_x, origin_y) con fattori (sx, sy).
     /// Lo spessore del tratto viene scalato isotropicamente con la media geometrica dei moduli
     /// dei fattori (invertibile anche per scale anisotrope).
+    /// Input non finiti vengono ignorati (SC-11).
     #[inline]
     pub fn scale(&mut self, sx: f64, sy: f64, origin_x: f64, origin_y: f64) {
+        if !sx.is_finite() || !sy.is_finite() || !origin_x.is_finite() || !origin_y.is_finite() {
+            return;
+        }
         let scale_pt = |p: (f64, f64)| {
             (
                 origin_x + (p.0 - origin_x) * sx,
@@ -97,8 +128,12 @@ impl CubicBezierSegment {
     }
 
     /// Ruota il segmento di Bézier di un angolo (in radianti) rispetto a un centro (origin_x, origin_y).
+    /// Input non finiti vengono ignorati (SC-11).
     #[inline]
     pub fn rotate(&mut self, angle_rad: f64, origin_x: f64, origin_y: f64) {
+        if !angle_rad.is_finite() || !origin_x.is_finite() || !origin_y.is_finite() {
+            return;
+        }
         let cos_a = angle_rad.cos();
         let sin_a = angle_rad.sin();
         let rotate_pt = |p: (f64, f64)| {
@@ -143,13 +178,14 @@ impl CubicBezierSegment {
         self.width0 + t * (self.width1 - self.width0)
     }
 
-    /// Stima la lunghezza d'arco del segmento di Bézier cubico combinando corda e poligono di controllo.
+    /// Stima conservativa (limite superiore) della lunghezza d'arco del segmento di Bézier cubico
+    /// tramite la lunghezza del poligono di controllo, senza sottostime su curve molto piegate.
     pub fn approximate_length(&self) -> f64 {
         let chord = distance(self.p0, self.p1);
         let net = distance(self.p0, self.cp1)
             + distance(self.cp1, self.cp2)
             + distance(self.cp2, self.p1);
-        (chord + net) / 2.0
+        net.max(chord)
     }
 
     /// Verifica se tutte le coordinate e gli spessori del segmento sono valori numerici finiti (non NaN né Inf).
@@ -168,6 +204,60 @@ impl CubicBezierSegment {
     }
 }
 
+/// Calcola il vettore tangente Catmull-Rom per il vertice `k`, applicando un clamp
+/// simmetrico condiviso tra i segmenti adiacenti (minimo tra i limiti chord/3).
+/// Questo garantisce continuità C1 vettoriale esatta tra segmenti consecutivi (SC-14).
+fn vertex_tangent(points: &[StrokePoint], k: usize) -> (f64, f64) {
+    let n = points.len();
+    let p = (points[k].x, points[k].y);
+    let (vx, vy) = if k == 0 {
+        let p1 = (points[1].x, points[1].y);
+        ((p1.0 - p.0) / 3.0, (p1.1 - p.1) / 3.0)
+    } else if k + 1 == n {
+        let pm1 = (points[k - 1].x, points[k - 1].y);
+        ((p.0 - pm1.0) / 3.0, (p.1 - pm1.1) / 3.0)
+    } else {
+        let pprev = (points[k - 1].x, points[k - 1].y);
+        let pnext = (points[k + 1].x, points[k + 1].y);
+        ((pnext.0 - pprev.0) / 6.0, (pnext.1 - pprev.1) / 6.0)
+    };
+
+    let mut max_handle = f64::INFINITY;
+    if k > 0 {
+        let prev = (points[k - 1].x, points[k - 1].y);
+        max_handle = max_handle.min(distance(prev, p) / 3.0);
+    }
+    if k + 1 < n {
+        let next = (points[k + 1].x, points[k + 1].y);
+        max_handle = max_handle.min(distance(p, next) / 3.0);
+    }
+
+    let len = vx.hypot(vy);
+    if len > max_handle && len > 1e-6 {
+        let scale = max_handle / len;
+        (vx * scale, vy * scale)
+    } else {
+        (vx, vy)
+    }
+}
+
+/// Costruisce il singolo segmento Bézier `i` (tra `points[i]` e `points[i + 1]`)
+/// usando le tangenti condivise per vertice.
+pub(crate) fn catmull_rom_segment(points: &[StrokePoint], i: usize) -> CubicBezierSegment {
+    let p_i = (points[i].x, points[i].y);
+    let p_ip1 = (points[i + 1].x, points[i + 1].y);
+    let t_i = vertex_tangent(points, i);
+    let t_ip1 = vertex_tangent(points, i + 1);
+    CubicBezierSegment {
+        p0: p_i,
+        cp1: (p_i.0 + t_i.0, p_i.1 + t_i.1),
+        cp2: (p_ip1.0 - t_ip1.0, p_ip1.1 - t_ip1.1),
+        p1: p_ip1,
+        width0: points[i].width,
+        width1: points[i + 1].width,
+    }
+}
+
 /// Converte una sequenza di punti del tratto in una serie di segmenti di Bézier cubici
 /// continui di classe C1 tramite interpolazione spline di Catmull-Rom con controllo rigoroso degli overshoot.
 pub fn catmull_rom_to_bezier(points: &[StrokePoint]) -> Vec<CubicBezierSegment> {
@@ -176,76 +266,10 @@ pub fn catmull_rom_to_bezier(points: &[StrokePoint]) -> Vec<CubicBezierSegment> 
         return Vec::new();
     }
 
-    if n == 2 {
-        let p0 = (points[0].x, points[0].y);
-        let p1 = (points[1].x, points[1].y);
-        let cp1 = (p0.0 + (p1.0 - p0.0) / 3.0, p0.1 + (p1.1 - p0.1) / 3.0);
-        let cp2 = (p1.0 - (p1.0 - p0.0) / 3.0, p1.1 - (p1.1 - p0.1) / 3.0);
-        return vec![CubicBezierSegment {
-            p0,
-            cp1,
-            cp2,
-            p1,
-            width0: points[0].width,
-            width1: points[1].width,
-        }];
-    }
-
     let mut segments = Vec::with_capacity(n - 1);
-
     for i in 0..(n - 1) {
-        let p_i = (points[i].x, points[i].y);
-        let p_ip1 = (points[i + 1].x, points[i + 1].y);
-
-        let p_prev = if i == 0 {
-            // Estrapolazione lineare speculare per il primo punto
-            (2.0 * p_i.0 - p_ip1.0, 2.0 * p_i.1 - p_ip1.1)
-        } else {
-            (points[i - 1].x, points[i - 1].y)
-        };
-
-        let p_next = if i + 1 == n - 1 {
-            // Estrapolazione lineare speculare per l'ultimo punto
-            (2.0 * p_ip1.0 - p_i.0, 2.0 * p_ip1.1 - p_i.1)
-        } else {
-            (points[i + 2].x, points[i + 2].y)
-        };
-
-        // Vettori tangenti Catmull-Rom
-        let mut v1 = ((p_ip1.0 - p_prev.0) / 6.0, (p_ip1.1 - p_prev.1) / 6.0);
-        let mut v2 = ((p_next.0 - p_i.0) / 6.0, (p_next.1 - p_i.1) / 6.0);
-
-        // Controllo overshoot: limita l'estensione dei bracci tangenti a 1/3 della corda
-        let chord_len = distance(p_i, p_ip1);
-        let max_handle = chord_len / 3.0;
-
-        let len_v1 = (v1.0 * v1.0 + v1.1 * v1.1).sqrt();
-        if len_v1 > max_handle && len_v1 > 1e-6 {
-            let scale = max_handle / len_v1;
-            v1.0 *= scale;
-            v1.1 *= scale;
-        }
-
-        let len_v2 = (v2.0 * v2.0 + v2.1 * v2.1).sqrt();
-        if len_v2 > max_handle && len_v2 > 1e-6 {
-            let scale = max_handle / len_v2;
-            v2.0 *= scale;
-            v2.1 *= scale;
-        }
-
-        let cp1 = (p_i.0 + v1.0, p_i.1 + v1.1);
-        let cp2 = (p_ip1.0 - v2.0, p_ip1.1 - v2.1);
-
-        segments.push(CubicBezierSegment {
-            p0: p_i,
-            cp1,
-            cp2,
-            p1: p_ip1,
-            width0: points[i].width,
-            width1: points[i + 1].width,
-        });
+        segments.push(catmull_rom_segment(points, i));
     }
-
     segments
 }
 
@@ -257,15 +281,35 @@ pub fn sample_catmull_rom_spline(points: &[StrokePoint], max_step_px: f64) -> Ve
         return points.iter().map(|p| (p.x, p.y, p.width)).collect();
     }
 
-    let max_step = max_step_px.max(0.5);
-    let mut sampled = Vec::new();
+    let max_step = if max_step_px.is_finite() {
+        max_step_px.max(0.5)
+    } else {
+        0.5
+    };
 
+    // Precalcola il numero di passi per segmento senza limite fisso a 32 (SC-18).
+    let mut steps_per_segment = Vec::with_capacity(segments.len());
+    let mut total_samples = 0usize;
     for (idx, seg) in segments.iter().enumerate() {
         let len = seg.approximate_length();
-        let steps = ((len / max_step).ceil() as usize).clamp(1, 32);
+        let steps = if len.is_finite() && len > 0.0 {
+            let raw = (len / max_step).ceil();
+            if raw.is_finite() && raw >= 1.0 {
+                raw.min(1_000_000.0) as usize
+            } else {
+                1
+            }
+        } else {
+            1
+        };
+        steps_per_segment.push(steps);
+        total_samples += steps + usize::from(idx == 0);
+    }
 
+    let mut sampled = Vec::with_capacity(total_samples);
+    for (idx, (seg, &steps)) in segments.iter().zip(steps_per_segment.iter()).enumerate() {
         // Per il primo segmento includiamo anche t = 0
-        let start_step = if idx == 0 { 0 } else { 1 };
+        let start_step = usize::from(idx != 0);
         for s in start_step..=steps {
             let t = (s as f64) / (steps as f64);
             let (x, y) = seg.evaluate(t);

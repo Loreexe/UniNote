@@ -35,11 +35,16 @@ impl LowPassFilter {
     }
 
     fn filter(&mut self, value: f64, alpha: f64) -> f64 {
-        let alpha = alpha.clamp(0.0, 1.0);
+        let alpha = if alpha.is_finite() {
+            alpha.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let result = match self.y {
             Some(prev) => alpha * value + (1.0 - alpha) * prev,
             None => value,
         };
+        let result = if result.is_finite() { result } else { value };
         self.y = Some(result);
         result
     }
@@ -54,9 +59,38 @@ impl LowPassFilter {
 }
 
 fn compute_alpha(rate: f64, cutoff: f64) -> f64 {
+    if !rate.is_finite() || rate <= 0.0 || !cutoff.is_finite() || cutoff <= 0.0 {
+        return 0.0;
+    }
     let tau = 1.0 / (2.0 * PI * cutoff);
     let te = 1.0 / rate;
-    1.0 / (1.0 + tau / te)
+    let alpha = 1.0 / (1.0 + tau / te);
+    if alpha.is_finite() {
+        alpha.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+fn sanitize_config(config: OneEuroConfig) -> OneEuroConfig {
+    let default = OneEuroConfig::default();
+    OneEuroConfig {
+        min_cutoff: if config.min_cutoff.is_finite() && config.min_cutoff > 0.0 {
+            config.min_cutoff
+        } else {
+            default.min_cutoff
+        },
+        beta: if config.beta.is_finite() && config.beta >= 0.0 {
+            config.beta
+        } else {
+            default.beta
+        },
+        d_cutoff: if config.d_cutoff.is_finite() && config.d_cutoff > 0.0 {
+            config.d_cutoff
+        } else {
+            default.d_cutoff
+        },
+    }
 }
 
 /// Filtro One Euro per singoli valori scalari (es. pressione o singola coordinata).
@@ -71,7 +105,7 @@ pub struct OneEuroScalar {
 impl OneEuroScalar {
     pub fn new(config: OneEuroConfig) -> Self {
         Self {
-            config,
+            config: sanitize_config(config),
             x_filter: LowPassFilter::new(),
             dx_filter: LowPassFilter::new(),
             last_time_s: None,
@@ -82,13 +116,23 @@ impl OneEuroScalar {
         if !value.is_finite() {
             return self.x_filter.last_value().unwrap_or(0.0);
         }
+        if !timestamp_s.is_finite() {
+            // Timestamp non valido: ignora il campione senza avvelenare lo stato (SC-15).
+            return match self.x_filter.last_value() {
+                Some(last) => last,
+                None => self.x_filter.filter(value, 1.0),
+            };
+        }
 
         let dt = match self.last_time_s {
             Some(prev_t) => {
                 let diff = timestamp_s - prev_t;
                 if diff <= 0.0 {
-                    1e-3 // Fallback protetto a 1ms (1000 Hz) per campioni con timestamp coincidente
+                    // Timestamp regressivo/coincidente: usa dt di fallback e non spostare
+                    // indietro la base temporale (SC-15).
+                    1e-3 // Fallback protetto a 1ms (1000 Hz)
                 } else {
+                    self.last_time_s = Some(timestamp_s);
                     diff.clamp(5e-4, 1.0) // Clamping tra 0.5ms (max 2000 Hz) e 1s per evitare spike
                 }
             }
@@ -98,18 +142,23 @@ impl OneEuroScalar {
             }
         };
 
-        self.last_time_s = Some(timestamp_s);
         let rate = 1.0 / dt;
 
         // Calcolo della derivata filtrata
         let prev_x = self.x_filter.last_value().unwrap_or(value);
-        let dx = (value - prev_x) * rate;
+        let mut dx = (value - prev_x) * rate;
+        if !dx.is_finite() {
+            dx = 0.0;
+        }
         let edx = self
             .dx_filter
             .filter(dx, compute_alpha(rate, self.config.d_cutoff));
 
         // Frequenza di taglio adattiva basata sulla velocità di variazione
-        let cutoff = self.config.min_cutoff + self.config.beta * edx.abs();
+        let mut cutoff = self.config.min_cutoff + self.config.beta * edx.abs();
+        if !cutoff.is_finite() || cutoff <= 0.0 {
+            cutoff = self.config.min_cutoff;
+        }
         self.x_filter.filter(value, compute_alpha(rate, cutoff))
     }
 
