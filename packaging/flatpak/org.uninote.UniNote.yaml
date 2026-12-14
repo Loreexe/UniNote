@@ -1,6 +1,6 @@
 app-id: org.uninote.UniNote
 runtime: org.gnome.Platform
-runtime-version: '47'
+runtime-version: '49'
 sdk: org.gnome.Sdk
 command: uninote
 cleanup:
@@ -48,7 +48,7 @@ modules:
         url: https://poppler.freedesktop.org/poppler-24.08.0.tar.xz
         sha256: 97453fbddf0c9a9eafa0ea45ac710d3d49bcf23a62e864585385d3c0b4403174
 
-  # Il runtime GNOME 47 include una toolchain Rust precedente a quella richiesta
+  # Il runtime GNOME include una toolchain Rust precedente a quella richiesta
   # da latex-rust 3.0.3 (rustc >= 1.99). Scarichiamo la toolchain 1.100.1 con
   # checksum verificato e la rimuoviamo dal bundle tramite cleanup.
   - name: rust-toolchain
