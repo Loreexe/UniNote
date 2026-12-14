@@ -47,13 +47,16 @@
   </categories>
   <content_rating type="oars-1.1"/>
   <releases>
-  <releases>
+    <release version="0.8.2" date="2026-12-14">
+      <description>
+        <p>Release v0.8.2: metainfo AppStream valido (rimozione tag releases duplicati) e stabilizzazione finale release audit.</p>
+      </description>
+    </release>
     <release version="0.8.1" date="2026-12-14">
       <description>
         <p>Release v0.8.1: fix del build Flatpak per la toolchain Rust (percorso installer robusto) e stabilizzazione finale della release di audit.</p>
       </description>
     </release>
-  <releases>
     <release version="0.8.0" date="2026-12-14">
       <description>
         <p>Release v0.8.0: completamento dell'audit completo del codice (284 finding risolti tra Critici, Alti, Medi, Bassi e Ottimizzazioni): stabilita, sicurezza filesystem, input stilo, testo/LaTeX, PDF, persistenza, UI e pipeline CI/packaging.</p>
