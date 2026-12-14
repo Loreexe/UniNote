@@ -48,6 +48,12 @@
   <content_rating type="oars-1.1"/>
   <releases>
   <releases>
+    <release version="0.7.2" date="2026-12-14">
+      <description>
+        <p>Release v0.7.2: Risolti path traversal/overwrite nella creazione, rinomina e duplicazione documenti, validazione e limiti di sicurezza per sfondi Ruled/Grid degeneri in dashboard, canvas ed export PDF, allineamento sanitizzazione titoli.</p>
+      </description>
+    </release>
+  <releases>
     <release version="0.7.1" date="2026-12-14">
       <description>
         <p>Release v0.7.1: correzioni critiche di perdita dati e stabilita (salvataggio asset immagini, commit editing inline su salvataggio/chiusura, backing file per PDF e nuovi documenti, reset sessione apertura, ItemId stabile per AddStroke, timeout palm rejection, allineamento packaging 0.7.0).</p>

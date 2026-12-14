@@ -13,6 +13,7 @@ use std::path::Path;
 use uninote_core::coordinates::Rect2D;
 use uninote_core::model::{
     Document, DocumentFormat, ItemKind, Page, PageBackground, A4_HEIGHT_PT, A4_WIDTH_PT,
+    MAX_BACKGROUND_LINES,
 };
 
 /// Colore di base per fogli accademici chiari: Bianco caldo naturale (#FAF9F6).
@@ -312,39 +313,48 @@ fn render_background(
                         line_spacing,
                         margin_left,
                     } => {
+                        let line_spacing = PageBackground::safe_line_spacing(*line_spacing);
+                        let margin_left = PageBackground::safe_margin_left(*margin_left);
                         // Righe orizzontali DMS in tema scuro
                         cr.set_line_width(0.8);
                         cr.set_source_rgba(0.427, 0.824, 1.0, 0.18);
                         let mut y = 60.0;
-                        while y < h - 40.0 {
+                        let mut drawn = 0usize;
+                        while y < h - 40.0 && drawn < MAX_BACKGROUND_LINES {
                             cr.move_to(0.0, y);
                             cr.line_to(w, y);
                             y += line_spacing;
+                            drawn += 1;
                         }
                         cr.stroke()?;
 
                         // Margine sinistro Corallo DMS
                         cr.set_line_width(1.0);
                         cr.set_source_rgba(1.0, 0.706, 0.670, 0.35);
-                        cr.move_to(*margin_left, 0.0);
-                        cr.line_to(*margin_left, h);
+                        cr.move_to(margin_left, 0.0);
+                        cr.line_to(margin_left, h);
                         cr.stroke()?;
                     }
                     PageBackground::Grid { grid_size } => {
+                        let grid_size = PageBackground::safe_grid_size(*grid_size);
                         // Quadrettatura DMS in tema scuro
                         cr.set_line_width(0.7);
                         cr.set_source_rgba(0.427, 0.824, 1.0, 0.14);
-                        let mut x = *grid_size;
-                        while x < w {
+                        let mut x = grid_size;
+                        let mut drawn = 0usize;
+                        while x < w && drawn < MAX_BACKGROUND_LINES {
                             cr.move_to(x, 0.0);
                             cr.line_to(x, h);
                             x += grid_size;
+                            drawn += 1;
                         }
-                        let mut y = *grid_size;
-                        while y < h {
+                        let mut y = grid_size;
+                        drawn = 0;
+                        while y < h && drawn < MAX_BACKGROUND_LINES {
                             cr.move_to(0.0, y);
                             cr.line_to(w, y);
                             y += grid_size;
+                            drawn += 1;
                         }
                         cr.stroke()?;
                     }
@@ -362,39 +372,48 @@ fn render_background(
                         line_spacing,
                         margin_left,
                     } => {
+                        let line_spacing = PageBackground::safe_line_spacing(*line_spacing);
+                        let margin_left = PageBackground::safe_margin_left(*margin_left);
                         // Righe orizzontali universitarie azzurro tenue
                         cr.set_line_width(0.8);
                         cr.set_source_rgba(0.35, 0.50, 0.70, 0.35);
                         let mut y = 60.0;
-                        while y < h - 40.0 {
+                        let mut drawn = 0usize;
+                        while y < h - 40.0 && drawn < MAX_BACKGROUND_LINES {
                             cr.move_to(0.0, y);
                             cr.line_to(w, y);
                             y += line_spacing;
+                            drawn += 1;
                         }
                         cr.stroke()?;
 
                         // Margine verticale sinistro accademico
                         cr.set_line_width(1.0);
                         cr.set_source_rgba(0.88, 0.35, 0.35, 0.35);
-                        cr.move_to(*margin_left, 0.0);
-                        cr.line_to(*margin_left, h);
+                        cr.move_to(margin_left, 0.0);
+                        cr.line_to(margin_left, h);
                         cr.stroke()?;
                     }
                     PageBackground::Grid { grid_size } => {
+                        let grid_size = PageBackground::safe_grid_size(*grid_size);
                         // Quadrettatura matematica ortogonale
                         cr.set_line_width(0.7);
                         cr.set_source_rgba(0.45, 0.60, 0.80, 0.28);
-                        let mut x = *grid_size;
-                        while x < w {
+                        let mut x = grid_size;
+                        let mut drawn = 0usize;
+                        while x < w && drawn < MAX_BACKGROUND_LINES {
                             cr.move_to(x, 0.0);
                             cr.line_to(x, h);
                             x += grid_size;
+                            drawn += 1;
                         }
-                        let mut y = *grid_size;
-                        while y < h {
+                        let mut y = grid_size;
+                        drawn = 0;
+                        while y < h && drawn < MAX_BACKGROUND_LINES {
                             cr.move_to(0.0, y);
                             cr.line_to(w, y);
                             y += grid_size;
+                            drawn += 1;
                         }
                         cr.stroke()?;
                     }

@@ -2485,25 +2485,50 @@ impl UniNoteWindow {
         let wb_create = whiteboard_dock_box.clone();
         let d_create = dashboard.clone();
         dashboard.connect_create_document(move |title, format, bg| {
-            c_create.create_document(&title, format, bg);
+            let store = d_create.store();
+            let active_dir = d_create.current_folder();
+            if !active_dir.exists() {
+                if let Err(e) = std::fs::create_dir_all(&active_dir) {
+                    eprintln!(
+                        "Attenzione: impossibile creare la cartella documento {}: {}",
+                        active_dir.display(),
+                        e
+                    );
+                    return;
+                }
+            }
+            let (safe_title, note_path) =
+                match crate::dashboard::safe_new_document_path(&active_dir, &title) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        eprintln!("Attenzione: titolo documento non valido: {}", e);
+                        return;
+                    }
+                };
+            if note_path.parent() != Some(active_dir.as_path()) {
+                eprintln!(
+                    "Attenzione: percorso documento non valido nella cartella attiva: {}",
+                    note_path.display()
+                );
+                return;
+            }
+
+            c_create.create_document(&safe_title, format, bg);
             let is_wb = c_create.document_format() == DocumentFormat::Whiteboard;
             nb_create.set_visible(!is_wb);
             wb_create.set_visible(is_wb);
             c_create.center_page_1();
 
-            let store = d_create.store();
-            let active_dir = d_create.current_folder();
-            if !active_dir.exists() {
-                let _ = std::fs::create_dir_all(&active_dir);
-            }
-            let note_path = active_dir.join(format!("{}.uninote", title));
-
             if let Err(e) = c_create.save_as(note_path.clone()) {
-                eprintln!("Attenzione: impossibile inizializzare autosave: {}", e);
+                eprintln!(
+                    "Attenzione: impossibile inizializzare autosave {}: {}",
+                    note_path.display(),
+                    e
+                );
             } else {
                 let meta = crate::preferences::RecentDocumentMeta {
                     file_path: note_path.to_string_lossy().to_string(),
-                    title: title.to_string(),
+                    title: safe_title.clone(),
                     format,
                     last_modified_timestamp: std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
@@ -2516,7 +2541,7 @@ impl UniNoteWindow {
                 let _ = store.borrow().save();
             }
 
-            w_create.set_title(Some(&format!("UniNote — {}", title)));
+            w_create.set_title(Some(&format!("UniNote — {}", safe_title)));
             s_create.set_visible_child_name("editor");
         });
 
@@ -2653,16 +2678,23 @@ impl UniNoteWindow {
         bg: uninote_core::model::PageBackground,
     ) -> Self {
         let win = Self::new(app);
-        let safe_title = crate::canvas::sanitize_note_stem(title);
-        win.canvas.create_document(&safe_title, format, bg);
-        win.sync_dock_mode();
-        win.canvas.center_page_1();
 
         // Autosave: assegna file fisico univoco nella cartella note predefinita e avvia StorageWorker
         let store = crate::preferences::DashboardRecentStore::load();
         let _ = store.ensure_default_notes_dir();
         let notes_dir = std::path::PathBuf::from(&store.default_notes_dir);
-        let note_path = crate::canvas::unique_note_path_in_dir(&notes_dir, &safe_title);
+        let (safe_title, note_path) =
+            match crate::dashboard::safe_new_document_path(&notes_dir, title) {
+                Ok(pair) => pair,
+                Err(_) => {
+                    let fallback_title = crate::canvas::sanitize_note_stem(title);
+                    let path = crate::canvas::unique_note_path_in_dir(&notes_dir, &fallback_title);
+                    (fallback_title, path)
+                }
+            };
+        win.canvas.create_document(&safe_title, format, bg);
+        win.sync_dock_mode();
+        win.canvas.center_page_1();
 
         if let Err(e) = win.canvas.save_as(note_path.clone()) {
             eprintln!("Attenzione: impossibile inizializzare autosave: {}", e);

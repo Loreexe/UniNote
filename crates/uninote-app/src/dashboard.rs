@@ -16,7 +16,7 @@ use std::cell::{Cell, RefCell};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use uninote_core::model::{DocumentFormat, PageBackground};
+use uninote_core::model::{DocumentFormat, PageBackground, MAX_BACKGROUND_LINES};
 use uninote_core::platform::PathsProvider;
 
 /// Cartella predefinita per la cache delle miniature Cairo.
@@ -296,8 +296,20 @@ pub fn render_document_thumbnail_with_store(
                         margin_left,
                     } => {
                         let scale = paper_w / uninote_core::model::A4_WIDTH_PT;
-                        let spacing_px = line_spacing * scale;
-                        let margin_px = margin_left * scale;
+                        let safe_scale = if scale.is_finite() && scale > 0.0 {
+                            scale
+                        } else {
+                            1.0
+                        };
+                        let spacing_px = (PageBackground::safe_line_spacing(*line_spacing)
+                            * safe_scale)
+                            .max(0.25);
+                        let margin_px = PageBackground::safe_margin_left(*margin_left) * safe_scale;
+                        let margin_px = if margin_px.is_finite() {
+                            margin_px
+                        } else {
+                            uninote_core::model::DEFAULT_RULED_MARGIN_LEFT_PT * safe_scale
+                        };
 
                         if is_dark {
                             cr.set_source_rgba(1.0, 0.706, 0.670, 0.35); // Corallo DMS
@@ -316,16 +328,28 @@ pub fn render_document_thumbnail_with_store(
                         }
                         cr.set_line_width(0.6);
                         let mut ly = paper_y + spacing_px * 2.0;
-                        while ly < paper_y + paper_h {
+                        let mut drawn = 0usize;
+                        while ly < paper_y + paper_h && drawn < MAX_BACKGROUND_LINES {
                             cr.move_to(paper_x, ly);
                             cr.line_to(paper_x + paper_w, ly);
                             ly += spacing_px;
+                            drawn += 1;
                         }
                         let _ = cr.stroke();
                     }
                     PageBackground::Grid { grid_size } => {
                         let scale = paper_w / uninote_core::model::A4_WIDTH_PT;
-                        let grid_px = (grid_size * scale).max(3.0);
+                        let safe_scale = if scale.is_finite() && scale > 0.0 {
+                            scale
+                        } else {
+                            1.0
+                        };
+                        let raw_grid_px = PageBackground::safe_grid_size(*grid_size) * safe_scale;
+                        let grid_px = if raw_grid_px.is_finite() && raw_grid_px > 0.0 {
+                            raw_grid_px.clamp(0.25, 4096.0)
+                        } else {
+                            3.0
+                        };
                         if is_dark {
                             cr.set_source_rgba(0.427, 0.824, 1.0, 0.14);
                         } else {
@@ -334,16 +358,20 @@ pub fn render_document_thumbnail_with_store(
                         cr.set_line_width(0.5);
 
                         let mut gx = paper_x + grid_px;
-                        while gx < paper_x + paper_w {
+                        let mut drawn = 0usize;
+                        while gx < paper_x + paper_w && drawn < MAX_BACKGROUND_LINES {
                             cr.move_to(gx, paper_y);
                             cr.line_to(gx, paper_y + paper_h);
                             gx += grid_px;
+                            drawn += 1;
                         }
                         let mut gy = paper_y + grid_px;
-                        while gy < paper_y + paper_h {
+                        drawn = 0;
+                        while gy < paper_y + paper_h && drawn < MAX_BACKGROUND_LINES {
                             cr.move_to(paper_x, gy);
                             cr.line_to(paper_x + paper_w, gy);
                             gy += grid_px;
+                            drawn += 1;
                         }
                         let _ = cr.stroke();
                     }
@@ -607,6 +635,150 @@ pub struct FolderEntry {
     pub name: String,
     pub item_count: usize,
     pub last_modified: u64,
+}
+
+/// Lunghezza massima in byte del titolo di un documento (componente singolo del nome file).
+pub const MAX_DOCUMENT_TITLE_BYTES: usize = 200;
+
+/// Valida un titolo come singolo componente di nome file, rifiutando percorsi, caratteri
+/// di controllo/illegali e nomi riservati. Restituisce il titolo ripulito dagli spazi esterni.
+pub fn validate_document_title(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Il titolo del documento non può essere vuoto");
+    }
+    if trimmed.len() > MAX_DOCUMENT_TITLE_BYTES {
+        return Err("Il titolo del documento supera i 200 byte");
+    }
+    if trimmed == "." || trimmed == ".." {
+        return Err("Titolo documento riservato non consentito");
+    }
+    if trimmed.starts_with('.') || trimmed.ends_with('.') {
+        return Err("Il titolo non può iniziare o terminare con un punto");
+    }
+    if Path::new(trimmed).is_absolute()
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+    {
+        return Err("Il titolo contiene caratteri di percorso non consentiti");
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("Il titolo contiene caratteri di controllo non consentiti");
+    }
+    if trimmed
+        .chars()
+        .any(|c| matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+    {
+        return Err("Il titolo contiene caratteri non consentiti");
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Costruisce un titolo e un percorso `.uninote` sicuro e univoco nella cartella indicata.
+/// Per un titolo vuoto mantiene la numerazione automatica "Nuova nota N".
+pub fn safe_new_document_path(
+    dir: &Path,
+    raw_title: &str,
+) -> Result<(String, PathBuf), &'static str> {
+    if raw_title.trim().is_empty() {
+        let (auto_title, path) = next_available_note_path_in_dir(dir);
+        return Ok((auto_title, path));
+    }
+    let clean_title = validate_document_title(raw_title)?;
+    let path = crate::canvas::unique_note_path_in_dir(dir, &clean_title);
+    Ok((clean_title, path))
+}
+
+/// Rinomina un documento su disco senza mai sovrascrivere file esistenti.
+/// Restituisce `(titolo_validato, nuovo_percorso)`.
+pub fn rename_document_safely(
+    old_path: &Path,
+    current_title: &str,
+    new_title: &str,
+) -> Result<(String, PathBuf), String> {
+    let clean_title = validate_document_title(new_title).map_err(|e| e.to_string())?;
+    if clean_title == current_title.trim() {
+        return Err("Il documento ha già questo nome".to_string());
+    }
+    if !old_path.exists() {
+        return Err("Il file del documento non esiste".to_string());
+    }
+    let parent = old_path
+        .parent()
+        .ok_or_else(|| "Percorso del documento non valido".to_string())?;
+    let ext = old_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty())
+        .unwrap_or("uninote");
+    let new_path = parent.join(format!("{}.{}", clean_title, ext));
+    if new_path == old_path {
+        return Err("Il documento ha già questo nome".to_string());
+    }
+    if new_path.exists() {
+        return Err("Esiste già un documento con questo nome".to_string());
+    }
+    rename_without_overwrite(old_path, &new_path)?;
+    Ok((clean_title, new_path))
+}
+
+/// Rinomina `src` in `dst` garantendo atomicamente l'assenza di sovrascrittura.
+fn rename_without_overwrite(src: &Path, dst: &Path) -> Result<(), String> {
+    match std::fs::hard_link(src, dst) {
+        Ok(()) => {
+            if let Err(e) = std::fs::remove_file(src) {
+                let _ = std::fs::remove_file(dst);
+                return Err(format!("Errore rinomina: {}", e));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err("Esiste già un documento con questo nome".to_string())
+        }
+        Err(_) => {
+            // Fallback per filesystem senza hard link: riserva esclusiva del nome destinazione.
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(dst)
+            {
+                Ok(_) => {
+                    if let Err(e) = std::fs::rename(src, dst) {
+                        let _ = std::fs::remove_file(dst);
+                        return Err(format!("Errore rinomina: {}", e));
+                    }
+                    Ok(())
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    Err("Esiste già un documento con questo nome".to_string())
+                }
+                Err(e) => Err(format!("Errore rinomina: {}", e)),
+            }
+        }
+    }
+}
+
+/// Copia `src` in `dst` senza mai sovrascrivere un file esistente (apertura esclusiva).
+fn copy_file_without_overwrite(src: &Path, dst: &Path) -> Result<(), String> {
+    let mut input =
+        std::fs::File::open(src).map_err(|e| format!("Errore apertura duplicato: {e}"))?;
+    let mut output = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dst)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err("Esiste già un documento con questo nome".to_string());
+        }
+        Err(e) => return Err(format!("Errore creazione duplicato: {e}")),
+    };
+    if let Err(e) = std::io::copy(&mut input, &mut output) {
+        let _ = std::fs::remove_file(dst);
+        return Err(format!("Errore copia duplicato: {e}"));
+    }
+    Ok(())
 }
 
 /// Valida e sanitizza il nome di una cartella per prevenire attacchi di path traversal o caratteri illegali.
@@ -1025,6 +1197,14 @@ impl CreateDocumentDialog {
             .build();
         main_box.append(&entry_name);
 
+        let lbl_error = Label::builder()
+            .label("")
+            .xalign(0.0)
+            .css_classes(["dms-dialog-error"])
+            .visible(false)
+            .build();
+        main_box.append(&lbl_error);
+
         // Selezione Formato
         let lbl_format = Label::builder()
             .label("Formato di Studio:")
@@ -1237,13 +1417,21 @@ impl CreateDocumentDialog {
         let callback = Rc::new(on_created);
         let folder_for_create = target_folder.clone();
         let s_bg_final = selected_bg.clone();
+        let err_label_create = lbl_error.clone();
         btn_create.connect_clicked(move |_| {
             let title = entry_name.text().to_string();
             let final_title = if title.trim().is_empty() {
                 let (auto_name, _) = next_available_note_path_in_dir(&folder_for_create);
                 auto_name
             } else {
-                title.trim().to_string()
+                match validate_document_title(&title) {
+                    Ok(clean_title) => clean_title,
+                    Err(err_msg) => {
+                        err_label_create.set_label(err_msg);
+                        err_label_create.set_visible(true);
+                        return;
+                    }
+                }
             };
             let format = *selected_format.borrow();
             let background = if format == DocumentFormat::Whiteboard {
@@ -3252,6 +3440,15 @@ impl UniNoteDashboard {
                 .build();
             dlg_box.append(&entry);
 
+            let lbl_err = Label::builder()
+                .label("")
+                .xalign(0.0)
+                .wrap(true)
+                .css_classes(["dms-dialog-error"])
+                .visible(false)
+                .build();
+            dlg_box.append(&lbl_err);
+
             let act_box = GtkBox::builder()
                 .orientation(Orientation::Horizontal)
                 .spacing(10)
@@ -3282,28 +3479,26 @@ impl UniNoteDashboard {
             let m_ren = meta_for_rename.clone();
             let st_ren = store_for_rename.clone();
             let ref_cb = ref_rename.clone();
+            let err_ren = lbl_err.clone();
             btn_ok.connect_clicked(move |_| {
-                let new_title = entry.text().trim().to_string();
-                if !new_title.is_empty() && new_title != m_ren.title {
-                    let old_path = PathBuf::from(&m_ren.file_path);
-                    if let Some(parent) = old_path.parent() {
-                        let ext = old_path
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .unwrap_or("uninote");
-                        let new_path = parent.join(format!("{}.{}", new_title, ext));
-                        if std::fs::rename(&old_path, &new_path).is_ok() {
-                            st_ren.borrow_mut().rename_recent(
-                                &m_ren.file_path,
-                                &new_path.to_string_lossy(),
-                                &new_title,
-                            );
-                            let _ = st_ren.borrow().save();
-                            ref_cb();
-                        }
+                let new_title = entry.text().to_string();
+                let old_path = PathBuf::from(&m_ren.file_path);
+                match rename_document_safely(&old_path, &m_ren.title, &new_title) {
+                    Err(err_msg) => {
+                        err_ren.set_label(&err_msg);
+                        err_ren.set_visible(true);
+                    }
+                    Ok((clean_title, new_path)) => {
+                        st_ren.borrow_mut().rename_recent(
+                            &m_ren.file_path,
+                            &new_path.to_string_lossy(),
+                            &clean_title,
+                        );
+                        let _ = st_ren.borrow().save();
+                        dlg_ok.close();
+                        ref_cb();
                     }
                 }
-                dlg_ok.close();
             });
 
             dlg.present();
@@ -3322,17 +3517,43 @@ impl UniNoteDashboard {
                     let ext = old_path
                         .extension()
                         .and_then(|e| e.to_str())
+                        .filter(|e| !e.is_empty())
                         .unwrap_or("uninote");
-                    let mut copy_idx = 1;
-                    let mut new_title = format!("{} (Copia)", meta_for_dup.title);
-                    let mut new_path = parent.join(format!("{}.{}", new_title, ext));
-                    while new_path.exists() {
-                        copy_idx += 1;
-                        new_title = format!("{} (Copia {})", meta_for_dup.title, copy_idx);
-                        new_path = parent.join(format!("{}.{}", new_title, ext));
+                    let base = crate::canvas::sanitize_note_stem(&meta_for_dup.title);
+                    let mut copy_idx = 1u64;
+                    let mut new_title = String::new();
+                    let mut new_path = PathBuf::new();
+                    loop {
+                        let suffix = if copy_idx == 1 {
+                            " (Copia)".to_string()
+                        } else {
+                            format!(" (Copia {copy_idx})")
+                        };
+                        // Riduci il titolo base se necessario per rispettare il limite di byte.
+                        let mut candidate_base = base.clone();
+                        while !candidate_base.is_empty() {
+                            let candidate = format!("{candidate_base}{suffix}");
+                            if validate_document_title(&candidate).is_ok() {
+                                new_title = candidate;
+                                break;
+                            }
+                            candidate_base.pop();
+                        }
+                        if new_title.is_empty() {
+                            break;
+                        }
+                        let candidate_path = parent.join(format!("{}.{}", new_title, ext));
+                        if !candidate_path.exists() {
+                            new_path = candidate_path;
+                            break;
+                        }
+                        copy_idx = copy_idx.saturating_add(1);
+                        new_title.clear();
                     }
 
-                    if std::fs::copy(&old_path, &new_path).is_ok() {
+                    if !new_path.as_os_str().is_empty()
+                        && copy_file_without_overwrite(&old_path, &new_path).is_ok()
+                    {
                         let new_meta = RecentDocumentMeta {
                             file_path: new_path.to_string_lossy().to_string(),
                             title: new_title,

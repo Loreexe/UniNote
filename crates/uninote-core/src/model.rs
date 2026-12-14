@@ -43,6 +43,100 @@ impl Default for PageBackground {
     }
 }
 
+/// Interlinea predefinita del foglio a righe (8 mm ≈ 22.68 pt).
+pub const DEFAULT_RULED_LINE_SPACING_PT: f64 = 22.68;
+/// Margine sinistro predefinito del foglio a righe in punti tipografici.
+pub const DEFAULT_RULED_MARGIN_LEFT_PT: f64 = 35.0;
+/// Dimensione predefinita della quadrettatura (5 mm ≈ 14.17 pt).
+pub const DEFAULT_GRID_SIZE_PT: f64 = 14.17;
+/// Passo minimo sicuro per righe/quadretti (evita loop degeneri o milioni di linee).
+pub const MIN_BACKGROUND_STEP_PT: f64 = 1.0;
+/// Passo massimo sicuro per righe/quadretti.
+pub const MAX_BACKGROUND_STEP_PT: f64 = 4096.0;
+/// Numero massimo di linee disegnate per direzione in un singolo sfondo.
+pub const MAX_BACKGROUND_LINES: usize = 4096;
+
+/// Sanifica un passo di sfondo (interlinea o quadrettatura) garantendo un valore
+/// finito, strettamente positivo e limitato a un intervallo sicuro per il rendering.
+fn sanitize_background_step(value: f64, fallback: f64) -> f64 {
+    if value.is_finite() && value > 0.0 {
+        value.clamp(MIN_BACKGROUND_STEP_PT, MAX_BACKGROUND_STEP_PT)
+    } else {
+        fallback
+    }
+}
+
+impl PageBackground {
+    /// Restituisce un'interlinea sicura (finita, positiva e limitata) con fallback a 22.68 pt.
+    pub fn safe_line_spacing(line_spacing: f64) -> f64 {
+        sanitize_background_step(line_spacing, DEFAULT_RULED_LINE_SPACING_PT)
+    }
+
+    /// Restituisce una quadratura sicura (finita, positiva e limitata) con fallback a 14.17 pt.
+    pub fn safe_grid_size(grid_size: f64) -> f64 {
+        sanitize_background_step(grid_size, DEFAULT_GRID_SIZE_PT)
+    }
+
+    /// Restituisce un margine sinistro finito e in un intervallo sicuro per il rendering.
+    pub fn safe_margin_left(margin_left: f64) -> f64 {
+        if margin_left.is_finite() {
+            margin_left.clamp(0.0, 10_000.0)
+        } else {
+            DEFAULT_RULED_MARGIN_LEFT_PT
+        }
+    }
+
+    /// Restituisce `(line_spacing, margin_left)` sanificati per lo sfondo `Ruled`.
+    pub fn ruled_metrics(&self) -> Option<(f64, f64)> {
+        match self {
+            Self::Ruled {
+                line_spacing,
+                margin_left,
+            } => Some((
+                Self::safe_line_spacing(*line_spacing),
+                Self::safe_margin_left(*margin_left),
+            )),
+            _ => None,
+        }
+    }
+
+    /// Restituisce `grid_size` sanificata per lo sfondo `Grid`.
+    pub fn grid_metrics(&self) -> Option<f64> {
+        match self {
+            Self::Grid { grid_size } => Some(Self::safe_grid_size(*grid_size)),
+            _ => None,
+        }
+    }
+
+    /// Restituisce una copia normalizzata dello sfondo con parametri grafici sicuri.
+    pub fn sanitized(&self) -> Self {
+        match self {
+            Self::Blank => Self::Blank,
+            Self::Ruled {
+                line_spacing,
+                margin_left,
+            } => Self::Ruled {
+                line_spacing: Self::safe_line_spacing(*line_spacing),
+                margin_left: Self::safe_margin_left(*margin_left),
+            },
+            Self::Grid { grid_size } => Self::Grid {
+                grid_size: Self::safe_grid_size(*grid_size),
+            },
+            Self::PdfPage {
+                source_path,
+                page_index,
+                original_width,
+                original_height,
+            } => Self::PdfPage {
+                source_path: source_path.clone(),
+                page_index: *page_index,
+                original_width: *original_width,
+                original_height: *original_height,
+            },
+        }
+    }
+}
+
 /// Pagina del documento UniNote.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Page {

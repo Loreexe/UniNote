@@ -17,16 +17,15 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Instant;
-use uninote_core::model::TextLayer;
+use uninote_core::model::{PageBackground, TextLayer, MAX_BACKGROUND_LINES};
 use uninote_core::{
-    CommandHistory, DocCommand, Document, DocumentFormat, Item, ItemId, ItemKind, PageBackground,
-    Viewport,
+    CommandHistory, DocCommand, Document, DocumentFormat, Item, ItemId, ItemKind, Viewport,
 };
 use uninote_storage::{DocumentStore, SaveStatus, StorageWorker};
 use uninote_stroke::selection::SelectionMode;
 use uninote_stroke::{
     DeviceKind, InputDisposition, InputPhase, InputSample, PalmRejectionEngine, PipelineMode, Rect,
-    Stroke, StrokeBuilder, StrokeStyle, TouchMode,
+    Stroke, StrokeBuilder, StrokeConfig, StrokeStyle, TouchMode,
 };
 
 /// Specifica dinamica procedurale della griglia Cairo in base al livello di zoom.
@@ -38,6 +37,117 @@ pub struct DynamicGridSpec {
 }
 
 /// Calcola i parametri ottimali della griglia procedurale in base al fattore di ingrandimento dello schermo.
+/// Disegna il pattern di sfondo (righe/quadretti) di una pagina Notebook con validazione
+/// difensiva dei parametri e limite massimo di linee per prevenire loop degeneri.
+pub fn draw_notebook_background(
+    cr: &gtk4::cairo::Context,
+    background: &PageBackground,
+    bounds: uninote_core::Rect2D,
+    zoom: f64,
+    is_dark: bool,
+) {
+    let sx = bounds.x;
+    let sy = bounds.y;
+    let sw = bounds.width;
+    let sh = bounds.height;
+    if !sx.is_finite()
+        || !sy.is_finite()
+        || !sw.is_finite()
+        || !sh.is_finite()
+        || sw <= 0.0
+        || sh <= 0.0
+    {
+        return;
+    }
+    let safe_zoom = if zoom.is_finite() && zoom > 0.0 {
+        zoom
+    } else {
+        1.0
+    };
+
+    match background {
+        PageBackground::Blank | PageBackground::PdfPage { .. } => {}
+        PageBackground::Ruled {
+            line_spacing,
+            margin_left,
+        } => {
+            let base_spacing = PageBackground::safe_line_spacing(*line_spacing);
+            let raw_spacing_px = base_spacing * safe_zoom;
+            let spacing_px = if raw_spacing_px.is_finite() && raw_spacing_px > 0.0 {
+                raw_spacing_px
+            } else {
+                base_spacing
+            };
+            let raw_margin_px = PageBackground::safe_margin_left(*margin_left) * safe_zoom;
+            let margin_px = if raw_margin_px.is_finite() {
+                raw_margin_px
+            } else {
+                0.0
+            };
+
+            if is_dark {
+                cr.set_source_rgba(1.0, 0.706, 0.670, 0.35); // #FFB4AB Corallo DMS
+            } else {
+                cr.set_source_rgba(0.88, 0.35, 0.35, 0.35);
+            }
+            cr.set_line_width(1.0);
+            cr.move_to(sx + margin_px, sy);
+            cr.line_to(sx + margin_px, sy + sh);
+            let _ = cr.stroke();
+
+            if is_dark {
+                cr.set_source_rgba(0.427, 0.824, 1.0, 0.18);
+            } else {
+                cr.set_source_rgba(0.35, 0.50, 0.70, 0.35);
+            }
+            cr.set_line_width(0.8);
+            let mut line_y = sy + spacing_px * 2.0;
+            let mut drawn = 0usize;
+            while line_y < sy + sh && drawn < MAX_BACKGROUND_LINES {
+                cr.move_to(sx, line_y);
+                cr.line_to(sx + sw, line_y);
+                line_y += spacing_px;
+                drawn += 1;
+            }
+            let _ = cr.stroke();
+        }
+        PageBackground::Grid { grid_size } => {
+            let base_grid = PageBackground::safe_grid_size(*grid_size);
+            let raw_grid_px = base_grid * safe_zoom;
+            let grid_px = if raw_grid_px.is_finite() && raw_grid_px > 0.0 {
+                raw_grid_px
+            } else {
+                base_grid
+            };
+            if is_dark {
+                cr.set_source_rgba(0.427, 0.824, 1.0, 0.14);
+            } else {
+                cr.set_source_rgba(0.45, 0.60, 0.80, 0.28);
+            }
+            cr.set_line_width(0.7);
+
+            let mut gx = sx + grid_px;
+            let mut drawn = 0usize;
+            while gx < sx + sw && drawn < MAX_BACKGROUND_LINES {
+                cr.move_to(gx, sy);
+                cr.line_to(gx, sy + sh);
+                gx += grid_px;
+                drawn += 1;
+            }
+
+            let mut gy = sy + grid_px;
+            drawn = 0;
+            while gy < sy + sh && drawn < MAX_BACKGROUND_LINES {
+                cr.move_to(sx, gy);
+                cr.line_to(sx + sw, gy);
+                gy += grid_px;
+                drawn += 1;
+            }
+            let _ = cr.stroke();
+        }
+    }
+}
+
 pub fn dynamic_grid_spec(zoom: f64) -> DynamicGridSpec {
     let clamped_zoom = if zoom.is_finite() {
         zoom.clamp(0.25, 10.0)
@@ -339,6 +449,8 @@ pub struct CanvasState {
     pub palm_engine: PalmRejectionEngine,
     pub pipeline_mode: PipelineMode,
     pub current_style: StrokeStyle,
+    /// Configurazione anti-hover/anti-blip applicata a ogni nuovo StrokeBuilder.
+    pub stroke_config: StrokeConfig,
     pub next_stroke_id: u64,
     pub last_sample_time: Option<Instant>,
     pub last_stylus_time: Option<Instant>,
@@ -377,6 +489,7 @@ impl CanvasState {
             palm_engine: PalmRejectionEngine::new(TouchMode::GesturesOnly),
             pipeline_mode: PipelineMode::CatmullRomSpline,
             current_style: StrokeStyle::default(),
+            stroke_config: StrokeConfig::default(),
             next_stroke_id: 1,
             last_sample_time: None,
             last_stylus_time: None,
@@ -662,12 +775,10 @@ pub fn adapt_ink_color(color: (f64, f64, f64, f64), is_dark_sheet: bool) -> (f64
 }
 
 /// Sanifica un nome derivato da titolo/PDF stem per uso come componente di percorso.
+/// Per un titolo già valido (validato da `validate_document_title`) preserva nome e lunghezza.
 pub(crate) fn sanitize_note_stem(raw: &str) -> String {
-    let mut mapped = String::with_capacity(raw.len().min(120));
-    for (index, ch) in raw.trim().chars().enumerate() {
-        if index >= 120 {
-            break;
-        }
+    let mut mapped = String::with_capacity(raw.len().min(200));
+    for ch in raw.trim().chars() {
         let safe = if ch.is_control()
             || matches!(
                 ch,
@@ -677,12 +788,12 @@ pub(crate) fn sanitize_note_stem(raw: &str) -> String {
         } else {
             ch
         };
+        if mapped.len() + safe.len_utf8() > crate::dashboard::MAX_DOCUMENT_TITLE_BYTES {
+            break;
+        }
         mapped.push(safe);
     }
     let mut cleaned = mapped.trim().trim_matches('.').trim().to_string();
-    while cleaned.contains("..") {
-        cleaned = cleaned.replace("..", "_");
-    }
     while cleaned.starts_with('.') {
         cleaned.remove(0);
     }
@@ -861,6 +972,20 @@ impl NoteCanvas {
 
         let state = Rc::new(RefCell::new(CanvasState::new()));
         state.borrow_mut().self_weak = Rc::downgrade(&state);
+        // Applica le preferenze utente anti-hover/anti-blip (FullAppSettingsModel) alla pipeline.
+        {
+            let settings = crate::preferences::FullAppSettingsModel::load();
+            let mut st = state.borrow_mut();
+            st.stroke_config = StrokeConfig {
+                anti_hover_enabled: settings.anti_hover_enabled,
+                anti_hover_blip_threshold: settings.anti_hover_blip_threshold,
+            };
+            st.tip_pressure_threshold = if settings.anti_hover_enabled {
+                settings.anti_hover_blip_threshold
+            } else {
+                0.0
+            };
+        }
         let app_start = Instant::now();
         let zoom_callbacks = Rc::new(RefCell::new(Vec::new()));
         let tool_callbacks = Rc::new(RefCell::new(Vec::new()));
@@ -2706,64 +2831,17 @@ impl NoteCanvas {
                         cr.clip();
 
                         // Disegno del pattern di sfondo della pagina
+                        draw_notebook_background(
+                            cr,
+                            &page.background,
+                            uninote_core::Rect2D::new(sx, sy, sw, sh),
+                            vp.zoom,
+                            is_dark,
+                        );
                         match &page.background {
-                            PageBackground::Blank => {}
-                            PageBackground::Ruled {
-                                line_spacing,
-                                margin_left,
-                            } => {
-                                let spacing_px = line_spacing * vp.zoom;
-                                let margin_px = margin_left * vp.zoom;
-
-                                if is_dark {
-                                    cr.set_source_rgba(1.0, 0.706, 0.670, 0.35);
-                                // #FFB4AB Corallo DMS
-                                } else {
-                                    cr.set_source_rgba(0.88, 0.35, 0.35, 0.35);
-                                }
-                                cr.set_line_width(1.0);
-                                cr.move_to(sx + margin_px, sy);
-                                cr.line_to(sx + margin_px, sy + sh);
-                                let _ = cr.stroke();
-
-                                if is_dark {
-                                    cr.set_source_rgba(0.427, 0.824, 1.0, 0.18);
-                                } else {
-                                    cr.set_source_rgba(0.35, 0.50, 0.70, 0.35);
-                                }
-                                cr.set_line_width(0.8);
-                                let mut line_y = sy + spacing_px * 2.0;
-                                while line_y < sy + sh {
-                                    cr.move_to(sx, line_y);
-                                    cr.line_to(sx + sw, line_y);
-                                    line_y += spacing_px;
-                                }
-                                let _ = cr.stroke();
-                            }
-                            PageBackground::Grid { grid_size } => {
-                                let grid_px = grid_size * vp.zoom;
-                                if is_dark {
-                                    cr.set_source_rgba(0.427, 0.824, 1.0, 0.14);
-                                } else {
-                                    cr.set_source_rgba(0.45, 0.60, 0.80, 0.28);
-                                }
-                                cr.set_line_width(0.7);
-
-                                let mut gx = sx + grid_px;
-                                while gx < sx + sw {
-                                    cr.move_to(gx, sy);
-                                    cr.line_to(gx, sy + sh);
-                                    gx += grid_px;
-                                }
-
-                                let mut gy = sy + grid_px;
-                                while gy < sy + sh {
-                                    cr.move_to(sx, gy);
-                                    cr.line_to(sx + sw, gy);
-                                    gy += grid_px;
-                                }
-                                let _ = cr.stroke();
-                            }
+                            PageBackground::Blank
+                            | PageBackground::Ruled { .. }
+                            | PageBackground::Grid { .. } => {}
                             PageBackground::PdfPage {
                                 source_path,
                                 page_index,
@@ -3885,7 +3963,8 @@ impl NoteCanvas {
                     style.base_width = 14.0;
                     style.color.3 = 0.38;
                 }
-                let mut builder = StrokeBuilder::new(id, style, st.pipeline_mode);
+                let mut builder =
+                    StrokeBuilder::with_config(id, style, st.pipeline_mode, st.stroke_config);
                 builder.process_sample(sample);
                 st.active_builder = Some(builder);
 
@@ -4032,7 +4111,12 @@ impl NoteCanvas {
                             style.base_width = 14.0;
                             style.color.3 = 0.38;
                         }
-                        let mut builder = StrokeBuilder::new(id, style, st.pipeline_mode);
+                        let mut builder = StrokeBuilder::with_config(
+                            id,
+                            style,
+                            st.pipeline_mode,
+                            st.stroke_config,
+                        );
                         builder.process_sample(sample.clone());
                         st.active_builder = Some(builder);
                         st.active_device = Some(DeviceKind::Stylus);
@@ -4411,7 +4495,8 @@ impl NoteCanvas {
                         style.base_width = 14.0;
                         style.color.3 = 0.38;
                     }
-                    let mut builder = StrokeBuilder::new(id, style, st.pipeline_mode);
+                    let mut builder =
+                        StrokeBuilder::with_config(id, style, st.pipeline_mode, st.stroke_config);
                     builder.process_sample(sample);
                     st.active_builder = Some(builder);
 
@@ -5140,7 +5225,7 @@ impl NoteCanvas {
         st.persist_changes();
     }
 
-    fn draw_whiteboard_background(
+    pub fn draw_whiteboard_background(
         cr: &gtk4::cairo::Context,
         width: f64,
         height: f64,
@@ -5149,9 +5234,43 @@ impl NoteCanvas {
         bg: &PageBackground,
         is_dark: bool,
     ) {
-        if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+        if !width.is_finite()
+            || !height.is_finite()
+            || width <= 0.0
+            || height <= 0.0
+            || !vp.zoom.is_finite()
+            || vp.zoom <= 0.0
+            || !vp.offset_x.is_finite()
+            || !vp.offset_y.is_finite()
+        {
             return;
         }
+        let step_pt = if spec.step_pt.is_finite() && spec.step_pt > 0.0 {
+            spec.step_pt
+        } else {
+            20.0
+        };
+        let major_step_pt = if spec.major_step_pt.is_finite() && spec.major_step_pt > 0.0 {
+            spec.major_step_pt.max(step_pt)
+        } else {
+            step_pt
+        };
+        let alpha = if spec.alpha.is_finite() {
+            spec.alpha.clamp(0.0, 1.0)
+        } else {
+            0.25
+        };
+        let clamp_range = |start: i64, end: i64| -> (i64, i64) {
+            if end < start {
+                return (0, -1);
+            }
+            let max_offset = MAX_BACKGROUND_LINES.saturating_sub(1) as i64;
+            if end.saturating_sub(start) > max_offset {
+                (start, start.saturating_add(max_offset))
+            } else {
+                (start, end)
+            }
+        };
 
         // 1. Desktop background flood fill
         if is_dark {
@@ -5173,10 +5292,14 @@ impl NoteCanvas {
         let doc_right = (width - vp.offset_x) / vp.zoom;
         let doc_bottom = (height - vp.offset_y) / vp.zoom;
 
-        let start_col = (doc_left / spec.step_pt).floor() as i64;
-        let end_col = (doc_right / spec.step_pt).ceil() as i64;
-        let start_row = (doc_top / spec.step_pt).floor() as i64;
-        let end_row = (doc_bottom / spec.step_pt).ceil() as i64;
+        let (start_col, end_col) = clamp_range(
+            (doc_left / step_pt).floor() as i64,
+            (doc_right / step_pt).ceil() as i64,
+        );
+        let (start_row, end_row) = clamp_range(
+            (doc_top / step_pt).floor() as i64,
+            (doc_bottom / step_pt).ceil() as i64,
+        );
 
         match bg {
             PageBackground::Blank => {
@@ -5187,29 +5310,33 @@ impl NoteCanvas {
             }
             PageBackground::Grid { .. } => {
                 // Linee di griglia minori
-                cr.set_source_rgba(grid_r, grid_g, grid_b, spec.alpha * 0.45);
+                cr.set_source_rgba(grid_r, grid_g, grid_b, alpha * 0.45);
                 cr.set_line_width(0.7);
 
                 for col in start_col..=end_col {
-                    let sx = (col as f64 * spec.step_pt) * vp.zoom + vp.offset_x;
+                    let sx = (col as f64 * step_pt) * vp.zoom + vp.offset_x;
                     cr.move_to(sx, 0.0);
                     cr.line_to(sx, height);
                 }
                 for row in start_row..=end_row {
-                    let sy = (row as f64 * spec.step_pt) * vp.zoom + vp.offset_y;
+                    let sy = (row as f64 * step_pt) * vp.zoom + vp.offset_y;
                     cr.move_to(0.0, sy);
                     cr.line_to(width, sy);
                 }
                 let _ = cr.stroke();
 
                 // Linee di griglia maggiori (major_step_pt)
-                let major_step = spec.major_step_pt.max(spec.step_pt);
-                let major_start_col = (doc_left / major_step).floor() as i64;
-                let major_end_col = (doc_right / major_step).ceil() as i64;
-                let major_start_row = (doc_top / major_step).floor() as i64;
-                let major_end_row = (doc_bottom / major_step).ceil() as i64;
+                let major_step = major_step_pt;
+                let (major_start_col, major_end_col) = clamp_range(
+                    (doc_left / major_step).floor() as i64,
+                    (doc_right / major_step).ceil() as i64,
+                );
+                let (major_start_row, major_end_row) = clamp_range(
+                    (doc_top / major_step).floor() as i64,
+                    (doc_bottom / major_step).ceil() as i64,
+                );
 
-                cr.set_source_rgba(grid_r, grid_g, grid_b, (spec.alpha * 0.9).min(0.50));
+                cr.set_source_rgba(grid_r, grid_g, grid_b, (alpha * 0.9).min(0.50));
                 cr.set_line_width(1.0);
 
                 for col in major_start_col..=major_end_col {
@@ -5254,14 +5381,16 @@ impl NoteCanvas {
             }
             PageBackground::Ruled { line_spacing, .. } => {
                 let spacing = if *line_spacing > 5.0 {
-                    *line_spacing
+                    PageBackground::safe_line_spacing(*line_spacing)
                 } else {
-                    spec.step_pt
+                    step_pt
                 };
-                let r_start = (doc_top / spacing).floor() as i64;
-                let r_end = (doc_bottom / spacing).ceil() as i64;
+                let (r_start, r_end) = clamp_range(
+                    (doc_top / spacing).floor() as i64,
+                    (doc_bottom / spacing).ceil() as i64,
+                );
 
-                cr.set_source_rgba(grid_r, grid_g, grid_b, spec.alpha * 0.55);
+                cr.set_source_rgba(grid_r, grid_g, grid_b, alpha * 0.55);
                 cr.set_line_width(0.8);
 
                 for row in r_start..=r_end {
