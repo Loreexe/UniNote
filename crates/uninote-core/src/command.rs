@@ -1,8 +1,155 @@
 use crate::model::{Document, ImageItem, Item, ItemId, ItemKind, Page, PageBackground};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use uninote_stroke::Stroke;
+use uninote_stroke::{Rect, Stroke};
 use uuid::Uuid;
+
+/// Soglia minima per i fattori di scala di `TransformItems` (stessa guardia in apply e revert).
+const TRANSFORM_SCALE_EPS: f64 = 1e-9;
+
+fn rect_is_finite(rect: Rect) -> bool {
+    rect.min_x.is_finite()
+        && rect.min_y.is_finite()
+        && rect.max_x.is_finite()
+        && rect.max_y.is_finite()
+}
+
+fn item_geometry_is_finite(item: &Item) -> bool {
+    match &item.kind {
+        ItemKind::Stroke(stroke) => {
+            if !stroke.style.base_width.is_finite()
+                || !stroke
+                    .points
+                    .iter()
+                    .all(|p| p.x.is_finite() && p.y.is_finite() && p.width.is_finite())
+                || !stroke
+                    .raw_samples
+                    .iter()
+                    .all(|s| s.position.0.is_finite() && s.position.1.is_finite())
+                || !stroke.cached_bezier.iter().all(|seg| {
+                    seg.p0.0.is_finite()
+                        && seg.p0.1.is_finite()
+                        && seg.cp1.0.is_finite()
+                        && seg.cp1.1.is_finite()
+                        && seg.cp2.0.is_finite()
+                        && seg.cp2.1.is_finite()
+                        && seg.p1.0.is_finite()
+                        && seg.p1.1.is_finite()
+                        && seg.width0.is_finite()
+                        && seg.width1.is_finite()
+                })
+            {
+                return false;
+            }
+            if let Some(bbox) = stroke.cached_bbox {
+                if !rect_is_finite(bbox) {
+                    return false;
+                }
+            }
+            match stroke.bounding_box() {
+                Some(bbox) => rect_is_finite(bbox),
+                None => true,
+            }
+        }
+        ItemKind::Image(image) => rect_is_finite(image.bbox),
+        ItemKind::Text(text) => rect_is_finite(text.bbox) && text.font_size.is_finite(),
+    }
+}
+
+fn transform_params_valid(
+    origin_x: f64,
+    origin_y: f64,
+    scale_x: f64,
+    scale_y: f64,
+    rotation_rad: f64,
+    item_ids: &[ItemId],
+) -> bool {
+    origin_x.is_finite()
+        && origin_y.is_finite()
+        && scale_x.is_finite()
+        && scale_y.is_finite()
+        && rotation_rad.is_finite()
+        && !item_ids.is_empty()
+        && scale_x.abs() >= TRANSFORM_SCALE_EPS
+        && scale_y.abs() >= TRANSFORM_SCALE_EPS
+}
+
+fn apply_geometry_transform(
+    item: &mut Item,
+    scale_x: f64,
+    scale_y: f64,
+    origin_x: f64,
+    origin_y: f64,
+    rotation_rad: f64,
+) {
+    match &mut item.kind {
+        ItemKind::Stroke(stroke) => {
+            if (scale_x - 1.0).abs() > TRANSFORM_SCALE_EPS
+                || (scale_y - 1.0).abs() > TRANSFORM_SCALE_EPS
+            {
+                stroke.scale(scale_x, scale_y, origin_x, origin_y);
+            }
+            if rotation_rad.abs() > TRANSFORM_SCALE_EPS {
+                stroke.rotate(rotation_rad, origin_x, origin_y);
+            }
+        }
+        ItemKind::Image(image) => {
+            if (scale_x - 1.0).abs() > TRANSFORM_SCALE_EPS
+                || (scale_y - 1.0).abs() > TRANSFORM_SCALE_EPS
+            {
+                image.scale(scale_x, scale_y, origin_x, origin_y);
+            }
+        }
+        ItemKind::Text(text) => {
+            if (scale_x - 1.0).abs() > TRANSFORM_SCALE_EPS
+                || (scale_y - 1.0).abs() > TRANSFORM_SCALE_EPS
+            {
+                text.scale(scale_x, scale_y, origin_x, origin_y);
+            }
+        }
+    }
+}
+
+fn revert_geometry_transform(
+    item: &mut Item,
+    scale_x: f64,
+    scale_y: f64,
+    origin_x: f64,
+    origin_y: f64,
+    rotation_rad: f64,
+) {
+    let inv_sx = 1.0 / scale_x;
+    let inv_sy = 1.0 / scale_y;
+    let inv_rot = -rotation_rad;
+
+    match &mut item.kind {
+        ItemKind::Stroke(stroke) => {
+            // Inverti rotazione prima e poi scala
+            if inv_rot.abs() > TRANSFORM_SCALE_EPS {
+                stroke.rotate(inv_rot, origin_x, origin_y);
+            }
+            if (inv_sx - 1.0).abs() > TRANSFORM_SCALE_EPS
+                || (inv_sy - 1.0).abs() > TRANSFORM_SCALE_EPS
+            {
+                stroke.scale(inv_sx, inv_sy, origin_x, origin_y);
+            }
+        }
+        ItemKind::Image(image) => {
+            if (inv_sx - 1.0).abs() > TRANSFORM_SCALE_EPS
+                || (inv_sy - 1.0).abs() > TRANSFORM_SCALE_EPS
+            {
+                image.scale(inv_sx, inv_sy, origin_x, origin_y);
+            }
+        }
+        ItemKind::Text(text) => {
+            if (inv_sx - 1.0).abs() > TRANSFORM_SCALE_EPS
+                || (inv_sy - 1.0).abs() > TRANSFORM_SCALE_EPS
+            {
+                text.scale(inv_sx, inv_sy, origin_x, origin_y);
+            }
+        }
+    }
+}
 
 /// Comando reversibile sul documento UniNote.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -222,7 +369,9 @@ impl CommandHistory {
     /// e accumulato nel batch in attesa di `end_batch()`.
     pub fn execute(&mut self, mut cmd: DocCommand, doc: &mut Document) {
         self.resolve_command_ids(&mut cmd);
-        self.apply_command(&cmd, doc);
+        if !self.apply_command(&cmd, doc) {
+            return;
+        }
         if let Some(ref mut batch) = self.active_batch {
             batch.push(cmd);
         } else {
@@ -242,7 +391,10 @@ impl CommandHistory {
             self.end_batch();
         }
         if let Some(cmd) = self.undo_stack.pop() {
-            self.revert_command(&cmd, doc);
+            if !self.revert_command(&cmd, doc) {
+                self.undo_stack.push(cmd);
+                return false;
+            }
             self.redo_stack.push(cmd);
             self.current_revision += 1;
             true
@@ -257,7 +409,10 @@ impl CommandHistory {
             self.end_batch();
         }
         if let Some(cmd) = self.redo_stack.pop() {
-            self.apply_command(&cmd, doc);
+            if !self.apply_command(&cmd, doc) {
+                self.redo_stack.push(cmd);
+                return false;
+            }
             self.undo_stack.push(cmd);
             self.current_revision += 1;
             true
@@ -289,7 +444,7 @@ impl CommandHistory {
         }
     }
 
-    fn apply_command(&mut self, cmd: &DocCommand, doc: &mut Document) {
+    fn apply_command(&mut self, cmd: &DocCommand, doc: &mut Document) -> bool {
         match cmd {
             DocCommand::AddStroke {
                 page_id,
@@ -306,18 +461,21 @@ impl CommandHistory {
                     page.spatial_index.insert(&item);
                     page.items.push(item);
                 }
+                true
             }
             DocCommand::AddImage { page_id, item } => {
                 if let Some(page) = doc.get_page_mut(*page_id) {
                     page.spatial_index.insert(item);
                     page.items.push(item.clone());
                 }
+                true
             }
             DocCommand::AddText { page_id, item } => {
                 if let Some(page) = doc.get_page_mut(*page_id) {
                     page.spatial_index.insert(item);
                     page.items.push(item.clone());
                 }
+                true
             }
             DocCommand::EditText {
                 page_id,
@@ -338,6 +496,7 @@ impl CommandHistory {
                         page.spatial_index.insert(&page.items[pos]);
                     }
                 }
+                true
             }
             DocCommand::EraseItems {
                 page_id,
@@ -351,9 +510,11 @@ impl CommandHistory {
                     }
                     page.items.retain(|it| !ids_to_remove.contains(&it.id));
                 }
+                true
             }
             DocCommand::AddPage { page } => {
                 doc.pages.push(page.clone());
+                true
             }
             DocCommand::ChangeBackground {
                 page_id, new_bg, ..
@@ -361,6 +522,7 @@ impl CommandHistory {
                 if let Some(page) = doc.get_page_mut(*page_id) {
                     page.background = new_bg.clone();
                 }
+                true
             }
             DocCommand::MoveItems {
                 page_id,
@@ -369,7 +531,7 @@ impl CommandHistory {
                 delta_y,
             } => {
                 if !delta_x.is_finite() || !delta_y.is_finite() || item_ids.is_empty() {
-                    return;
+                    return true;
                 }
                 if let Some(page) = doc.get_page_mut(*page_id) {
                     let id_set: HashSet<ItemId> = item_ids.iter().copied().collect();
@@ -393,6 +555,7 @@ impl CommandHistory {
                         }
                     }
                 }
+                true
             }
             DocCommand::PasteItems { page_id, items } => {
                 if let Some(page) = doc.get_page_mut(*page_id) {
@@ -402,6 +565,7 @@ impl CommandHistory {
                     }
                     page.items.sort_by_key(|it| it.z_index);
                 }
+                true
             }
             DocCommand::TransformItems {
                 page_id,
@@ -412,52 +576,51 @@ impl CommandHistory {
                 scale_y,
                 rotation_rad,
             } => {
-                if !origin_x.is_finite()
-                    || !origin_y.is_finite()
-                    || !scale_x.is_finite()
-                    || !scale_y.is_finite()
-                    || !rotation_rad.is_finite()
-                    || item_ids.is_empty()
-                {
-                    return;
+                if !transform_params_valid(
+                    *origin_x,
+                    *origin_y,
+                    *scale_x,
+                    *scale_y,
+                    *rotation_rad,
+                    item_ids,
+                ) {
+                    return false;
                 }
-                if let Some(page) = doc.get_page_mut(*page_id) {
-                    let id_set: HashSet<ItemId> = item_ids.iter().copied().collect();
-                    for item in &mut page.items {
-                        if id_set.contains(&item.id) {
-                            if let Some(old_bbox) = item.bounding_box() {
-                                page.spatial_index.remove(item.id, &old_bbox);
-                            }
-                            match &mut item.kind {
-                                ItemKind::Stroke(stroke) => {
-                                    if (*scale_x - 1.0).abs() > 1e-9
-                                        || (*scale_y - 1.0).abs() > 1e-9
-                                    {
-                                        stroke.scale(*scale_x, *scale_y, *origin_x, *origin_y);
-                                    }
-                                    if rotation_rad.abs() > 1e-9 {
-                                        stroke.rotate(*rotation_rad, *origin_x, *origin_y);
-                                    }
-                                }
-                                ItemKind::Image(image) => {
-                                    if (*scale_x - 1.0).abs() > 1e-9
-                                        || (*scale_y - 1.0).abs() > 1e-9
-                                    {
-                                        image.scale(*scale_x, *scale_y, *origin_x, *origin_y);
-                                    }
-                                }
-                                ItemKind::Text(text) => {
-                                    if (*scale_x - 1.0).abs() > 1e-9
-                                        || (*scale_y - 1.0).abs() > 1e-9
-                                    {
-                                        text.scale(*scale_x, *scale_y, *origin_x, *origin_y);
-                                    }
-                                }
-                            }
-                            page.spatial_index.insert(item);
-                        }
+                let page = match doc.get_page_mut(*page_id) {
+                    Some(page) => page,
+                    None => return true,
+                };
+                let id_set: HashSet<ItemId> = item_ids.iter().copied().collect();
+
+                // Calcola e valida tutte le trasformazioni prima di mutare il documento.
+                let mut updates: Vec<(usize, Item)> = Vec::new();
+                for (idx, item) in page.items.iter().enumerate() {
+                    if !id_set.contains(&item.id) {
+                        continue;
                     }
+                    let mut transformed = item.clone();
+                    apply_geometry_transform(
+                        &mut transformed,
+                        *scale_x,
+                        *scale_y,
+                        *origin_x,
+                        *origin_y,
+                        *rotation_rad,
+                    );
+                    if !item_geometry_is_finite(&transformed) {
+                        return false;
+                    }
+                    updates.push((idx, transformed));
                 }
+
+                for (idx, transformed) in updates {
+                    if let Some(old_bbox) = page.items[idx].bounding_box() {
+                        page.spatial_index.remove(page.items[idx].id, &old_bbox);
+                    }
+                    page.items[idx] = transformed;
+                    page.spatial_index.insert(&page.items[idx]);
+                }
+                true
             }
             DocCommand::ModifyItemsStyle {
                 page_id,
@@ -478,6 +641,7 @@ impl CommandHistory {
                         }
                     }
                 }
+                true
             }
             DocCommand::SliceStroke {
                 page_id,
@@ -507,6 +671,7 @@ impl CommandHistory {
                         page.items.sort_by_key(|it| it.z_index);
                     }
                 }
+                true
             }
             DocCommand::ReorderItemsZIndex { page_id, changes } => {
                 if let Some(page) = doc.get_page_mut(*page_id) {
@@ -525,16 +690,27 @@ impl CommandHistory {
                     page.items.sort_by_key(|it| it.z_index);
                     page.rebuild_spatial_index();
                 }
+                true
             }
             DocCommand::Batch { commands } => {
-                for c in commands {
-                    self.apply_command(c, doc);
+                if commands.is_empty() {
+                    return true;
                 }
+                // Applicazione atomica: se un sotto-comando fallisce ripristiniamo lo stato
+                // precedente al batch per evitare applicazioni parziali incoerenti.
+                let backup = doc.clone();
+                for c in commands {
+                    if !self.apply_command(c, doc) {
+                        *doc = backup;
+                        return false;
+                    }
+                }
+                true
             }
         }
     }
 
-    fn revert_command(&mut self, cmd: &DocCommand, doc: &mut Document) {
+    fn revert_command(&mut self, cmd: &DocCommand, doc: &mut Document) -> bool {
         match cmd {
             DocCommand::AddStroke {
                 page_id, item_id, ..
@@ -545,18 +721,21 @@ impl CommandHistory {
                         page.spatial_index.remove_item(&item);
                     }
                 }
+                true
             }
             DocCommand::AddImage { page_id, item } => {
                 if let Some(page) = doc.get_page_mut(*page_id) {
                     page.spatial_index.remove_item(item);
                     page.items.retain(|it| it.id != item.id);
                 }
+                true
             }
             DocCommand::AddText { page_id, item } => {
                 if let Some(page) = doc.get_page_mut(*page_id) {
                     page.spatial_index.remove_item(item);
                     page.items.retain(|it| it.id != item.id);
                 }
+                true
             }
             DocCommand::EditText {
                 page_id,
@@ -577,6 +756,7 @@ impl CommandHistory {
                         page.spatial_index.insert(&page.items[pos]);
                     }
                 }
+                true
             }
             DocCommand::EraseItems {
                 page_id,
@@ -590,9 +770,11 @@ impl CommandHistory {
                     // Ripristina l'ordine corretto tramite z_index
                     page.items.sort_by_key(|it| it.z_index);
                 }
+                true
             }
             DocCommand::AddPage { page } => {
                 doc.pages.retain(|p| p.id != page.id);
+                true
             }
             DocCommand::ChangeBackground {
                 page_id, old_bg, ..
@@ -600,6 +782,7 @@ impl CommandHistory {
                 if let Some(page) = doc.get_page_mut(*page_id) {
                     page.background = old_bg.clone();
                 }
+                true
             }
             DocCommand::MoveItems {
                 page_id,
@@ -608,7 +791,7 @@ impl CommandHistory {
                 delta_y,
             } => {
                 if !delta_x.is_finite() || !delta_y.is_finite() || item_ids.is_empty() {
-                    return;
+                    return true;
                 }
                 if let Some(page) = doc.get_page_mut(*page_id) {
                     let id_set: HashSet<ItemId> = item_ids.iter().copied().collect();
@@ -632,6 +815,7 @@ impl CommandHistory {
                         }
                     }
                 }
+                true
             }
             DocCommand::PasteItems { page_id, items } => {
                 if let Some(page) = doc.get_page_mut(*page_id) {
@@ -641,6 +825,7 @@ impl CommandHistory {
                     }
                     page.items.retain(|it| !ids_to_remove.contains(&it.id));
                 }
+                true
             }
             DocCommand::TransformItems {
                 page_id,
@@ -651,53 +836,50 @@ impl CommandHistory {
                 scale_y,
                 rotation_rad,
             } => {
-                if !origin_x.is_finite()
-                    || !origin_y.is_finite()
-                    || !scale_x.is_finite()
-                    || !scale_y.is_finite()
-                    || !rotation_rad.is_finite()
-                    || item_ids.is_empty()
-                    || scale_x.abs() < 1e-9
-                    || scale_y.abs() < 1e-9
-                {
-                    return;
+                if !transform_params_valid(
+                    *origin_x,
+                    *origin_y,
+                    *scale_x,
+                    *scale_y,
+                    *rotation_rad,
+                    item_ids,
+                ) {
+                    return false;
                 }
-                let inv_sx = 1.0 / scale_x;
-                let inv_sy = 1.0 / scale_y;
-                let inv_rot = -rotation_rad;
+                let page = match doc.get_page_mut(*page_id) {
+                    Some(page) => page,
+                    None => return true,
+                };
+                let id_set: HashSet<ItemId> = item_ids.iter().copied().collect();
 
-                if let Some(page) = doc.get_page_mut(*page_id) {
-                    let id_set: HashSet<ItemId> = item_ids.iter().copied().collect();
-                    for item in &mut page.items {
-                        if id_set.contains(&item.id) {
-                            if let Some(cur_bbox) = item.bounding_box() {
-                                page.spatial_index.remove(item.id, &cur_bbox);
-                            }
-                            match &mut item.kind {
-                                ItemKind::Stroke(stroke) => {
-                                    // Inverti rotazione prima e poi scala
-                                    if inv_rot.abs() > 1e-9 {
-                                        stroke.rotate(inv_rot, *origin_x, *origin_y);
-                                    }
-                                    if (inv_sx - 1.0).abs() > 1e-9 || (inv_sy - 1.0).abs() > 1e-9 {
-                                        stroke.scale(inv_sx, inv_sy, *origin_x, *origin_y);
-                                    }
-                                }
-                                ItemKind::Image(image) => {
-                                    if (inv_sx - 1.0).abs() > 1e-9 || (inv_sy - 1.0).abs() > 1e-9 {
-                                        image.scale(inv_sx, inv_sy, *origin_x, *origin_y);
-                                    }
-                                }
-                                ItemKind::Text(text) => {
-                                    if (inv_sx - 1.0).abs() > 1e-9 || (inv_sy - 1.0).abs() > 1e-9 {
-                                        text.scale(inv_sx, inv_sy, *origin_x, *origin_y);
-                                    }
-                                }
-                            }
-                            page.spatial_index.insert(item);
-                        }
+                let mut updates: Vec<(usize, Item)> = Vec::new();
+                for (idx, item) in page.items.iter().enumerate() {
+                    if !id_set.contains(&item.id) {
+                        continue;
                     }
+                    let mut reverted = item.clone();
+                    revert_geometry_transform(
+                        &mut reverted,
+                        *scale_x,
+                        *scale_y,
+                        *origin_x,
+                        *origin_y,
+                        *rotation_rad,
+                    );
+                    if !item_geometry_is_finite(&reverted) {
+                        return false;
+                    }
+                    updates.push((idx, reverted));
                 }
+
+                for (idx, reverted) in updates {
+                    if let Some(cur_bbox) = page.items[idx].bounding_box() {
+                        page.spatial_index.remove(page.items[idx].id, &cur_bbox);
+                    }
+                    page.items[idx] = reverted;
+                    page.spatial_index.insert(&page.items[idx]);
+                }
+                true
             }
             DocCommand::ModifyItemsStyle {
                 page_id,
@@ -718,6 +900,7 @@ impl CommandHistory {
                         }
                     }
                 }
+                true
             }
             DocCommand::SliceStroke {
                 page_id,
@@ -753,6 +936,7 @@ impl CommandHistory {
                     // 4. Ripristina original_stroke nell'indice spaziale
                     page.spatial_index.insert(original_stroke);
                 }
+                true
             }
             DocCommand::ReorderItemsZIndex { page_id, changes } => {
                 if let Some(page) = doc.get_page_mut(*page_id) {
@@ -771,11 +955,20 @@ impl CommandHistory {
                     page.items.sort_by_key(|it| it.z_index);
                     page.rebuild_spatial_index();
                 }
+                true
             }
             DocCommand::Batch { commands } => {
-                for c in commands.iter().rev() {
-                    self.revert_command(c, doc);
+                if commands.is_empty() {
+                    return true;
                 }
+                let backup = doc.clone();
+                for c in commands.iter().rev() {
+                    if !self.revert_command(c, doc) {
+                        *doc = backup;
+                        return false;
+                    }
+                }
+                true
             }
         }
     }

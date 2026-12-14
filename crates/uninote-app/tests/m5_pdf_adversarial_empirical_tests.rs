@@ -744,6 +744,7 @@ fn test_m5_pdf_cache_lru_strict_deterministic_eviction() {
     let mut cache = PdfCacheManager::new(PdfCacheConfig {
         default_hidpi_scale: 2.0,
         max_raster_surfaces: 3,
+        max_raster_bytes: uninote_app::pdf_cache::DEFAULT_MAX_RASTER_BYTES,
         max_vector_docs: 2,
     });
 
@@ -824,10 +825,11 @@ fn test_m5_pdf_cache_sharpness_at_rest_and_scale_clamping() {
     assert_eq!(s_zoom.width(), 1750); // 500 * 3.5
     assert_eq!(s_zoom.height(), 2450); // 700 * 3.5
 
-    // 3. Lower bound clamp (0.2x clamped to 1.0x)
+    // 3. Richiesta di scala inferiore (0.2x clampata a 1.0x): la superficie
+    // già in cache a 3.5x è riutilizzata senza downgrade/rasterizzazione.
     let s_low = cache.update_raster_scale(&temp_pdf, 0, 0.2).unwrap();
-    assert_eq!(s_low.width(), 500); // 500 * 1.0
-    assert_eq!(s_low.height(), 700); // 700 * 1.0
+    assert_eq!(s_low.width(), 1750); // riuso della superficie 3.5x
+    assert_eq!(s_low.height(), 2450); // riuso della superficie 3.5x
 
     // 4. Upper bound clamp (15.0x clamped to 10.0x)
     let s_high = cache.update_raster_scale(&temp_pdf, 0, 15.0).unwrap();

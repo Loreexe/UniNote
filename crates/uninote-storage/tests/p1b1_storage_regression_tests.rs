@@ -557,18 +557,26 @@ fn s13_backup_rejects_missing_parent_directory() {
 }
 
 #[test]
-fn s04_rejects_non_finite_page_dimensions() {
+fn s04_rejects_nan_page_dimensions_and_accepts_infinite_whiteboard() {
     let mut store = DocumentStore::open_in_memory().expect("store in memoria");
-    let mut doc = Document::new_empty("Dimensioni non finite");
-    doc.pages[0].width = f64::INFINITY;
+    let mut doc = Document::new_empty("Dimensioni non valide");
+    doc.pages[0].width = f64::NAN;
     let err = store
         .save_document(&doc)
-        .expect_err("page.width infinito deve essere rifiutato");
+        .expect_err("page.width NaN deve essere rifiutato");
     assert!(
-        err.to_string().to_lowercase().contains("non finit")
-            || err.to_string().contains("page.width"),
+        err.to_string().to_lowercase().contains("nan") || err.to_string().contains("page.width"),
         "errore esplicito atteso, ottenuto: {err}"
     );
     let remaining = store.load_document().expect("load dopo rollback");
     assert_eq!(remaining.pages.len(), 1);
+
+    // La lavagna infinita usa width/height = INFINITY: deve restare persistibile.
+    let whiteboard = Document::new_whiteboard(PageBackground::Blank);
+    store
+        .save_document(&whiteboard)
+        .expect("whiteboard con dimensioni infinite deve essere salvabile");
+    let loaded = store.load_document().expect("load whiteboard");
+    assert!(loaded.pages[0].width.is_infinite());
+    assert!(loaded.pages[0].height.is_infinite());
 }

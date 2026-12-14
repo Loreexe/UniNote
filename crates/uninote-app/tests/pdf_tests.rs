@@ -998,6 +998,7 @@ fn test_production_pdf_cache_manager_lru_and_rendering() {
         uninote_app::pdf_cache::PdfCacheManager::new(uninote_app::pdf_cache::PdfCacheConfig {
             default_hidpi_scale: 2.0,
             max_raster_surfaces: 2,
+            max_raster_bytes: uninote_app::pdf_cache::DEFAULT_MAX_RASTER_BYTES,
             max_vector_docs: 2,
         });
 

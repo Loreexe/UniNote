@@ -734,7 +734,7 @@ fn test_move_document_to_folder_and_deduplication() {
     fs::write(&file_2, "note data 2").unwrap();
 
     let moved_2 = uninote_app::dashboard::move_document_to_folder(&file_2, &folder_b).unwrap();
-    assert_eq!(moved_2, folder_b.join("Esercizio (2).uninote"));
+    assert_eq!(moved_2, folder_b.join("Esercizio (1).uninote"));
     assert!(!file_2.exists());
     assert!(moved_2.exists());
     assert_eq!(fs::read_to_string(&moved_2).unwrap(), "note data 2");

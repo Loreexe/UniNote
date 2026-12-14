@@ -333,6 +333,10 @@ impl SelectionState {
             Some(ref b) => b,
             None => return SelectionHitTestResult::None,
         };
+        if !vp.zoom.is_finite() || vp.zoom <= 0.0 || !doc_pt.0.is_finite() || !doc_pt.1.is_finite()
+        {
+            return SelectionHitTestResult::None;
+        }
 
         let screen_pt = vp.document_to_screen(doc_pt);
         let s_min = vp.document_to_screen((bbox.min_x, bbox.min_y));
@@ -344,12 +348,23 @@ impl SelectionState {
         let sw = s_right - s_left;
         let sh = s_bottom - s_top;
 
-        // Raggi di aggancio tattili (pixel schermo)
-        const CORNER_HIT_RADIUS_SQ: f64 = 15.0 * 15.0; // 15 px
+        // Raggi di aggancio tattili (pixel schermo). Per selezioni piccole a schermo
+        // il raggio degli angoli viene ridotto in proporzione alla dimensione minore,
+        // così il grip centrale e il corpo restano raggiungibili per la traslazione
+        // (S01: evita che i 4 angoli da 15 px coprano l'intero box).
+        const CORNER_MAX_RADIUS: f64 = 15.0;
+        const CORNER_MIN_RADIUS: f64 = 4.0;
+        let min_side = sw.min(sh);
+        let corner_radius = if min_side.is_finite() {
+            (min_side * 0.4).clamp(CORNER_MIN_RADIUS, CORNER_MAX_RADIUS)
+        } else {
+            CORNER_MAX_RADIUS
+        };
+        let corner_hit_radius_sq = corner_radius * corner_radius;
         const PILL_HIT_X: f64 = 14.0;
         const PILL_HIT_Y: f64 = 10.0;
 
-        // 1. Priorità assoluta: i 4 vertici d'angolo
+        // 1. Priorità assoluta: i 4 vertici d'angolo (entro il raggio effettivo)
         let corners = [
             (HandleId::TopLeft, s_left, s_top),
             (HandleId::TopRight, s_right, s_top),
@@ -359,7 +374,7 @@ impl SelectionState {
         for (id, cx, cy) in corners {
             let dx = screen_pt.0 - cx;
             let dy = screen_pt.1 - cy;
-            if dx * dx + dy * dy <= CORNER_HIT_RADIUS_SQ {
+            if dx * dx + dy * dy <= corner_hit_radius_sq {
                 return SelectionHitTestResult::Handle(id);
             }
         }
@@ -1101,9 +1116,7 @@ impl NoteCanvas {
 
         let page_index = match st.document.format {
             DocumentFormat::Whiteboard => 0,
-            DocumentFormat::Notebook => {
-                Viewport::find_page_index_at_y(doc_pt.1, st.document.pages.len())
-            }
+            DocumentFormat::Notebook => st.document.find_page_index_at_y(doc_pt.1).unwrap_or(0),
         }
         .min(st.document.pages.len().saturating_sub(1));
 
@@ -1111,6 +1124,10 @@ impl NoteCanvas {
             return;
         };
         let page_id = page.id;
+        let page_rect = st
+            .document
+            .page_rect(page_index)
+            .unwrap_or_else(|| Viewport::page_rect(page_index));
 
         let existing: Option<(ItemId, uninote_core::model::TextItem)> =
             if layer == TextLayer::Underlay {
@@ -1139,7 +1156,7 @@ impl NoteCanvas {
 
         let new_editor = match existing {
             Some((item_id, text)) => {
-                let mut editor = InlineTextEditor::activate_existing(
+                let mut editor = InlineTextEditor::activate_existing_on_page(
                     page_index,
                     page_id,
                     item_id,
@@ -1149,6 +1166,7 @@ impl NoteCanvas {
                     text.font_size,
                     text.text_color,
                     Some(doc_pt),
+                    page_rect,
                 );
                 // Lo z-index originale non fa parte della firma congelata di activate_existing,
                 // ma serve al TextItem live costruito da build_display_item.
@@ -1156,10 +1174,12 @@ impl NoteCanvas {
                 editor
             }
             None => match layer {
-                TextLayer::Underlay => InlineTextEditor::activate_underlay(page_index, page_id),
-                TextLayer::Normal => {
-                    InlineTextEditor::activate_text_box(page_index, page_id, doc_pt)
+                TextLayer::Underlay => {
+                    InlineTextEditor::activate_underlay_on_page(page_index, page_id, page_rect)
                 }
+                TextLayer::Normal => InlineTextEditor::activate_text_box_on_page(
+                    page_index, page_id, doc_pt, page_rect,
+                ),
             },
         };
 
@@ -1662,12 +1682,17 @@ impl NoteCanvas {
                 (0, page_id, b)
             }
             DocumentFormat::Notebook => {
-                let page_idx =
-                    Viewport::find_page_index_at_y(vp_center_y, st_ref.document.pages.len())
-                        .min(st_ref.document.pages.len().saturating_sub(1));
+                let page_idx = st_ref
+                    .document
+                    .find_page_index_at_y(vp_center_y)
+                    .unwrap_or(0)
+                    .min(st_ref.document.pages.len().saturating_sub(1));
                 let page = &st_ref.document.pages[page_idx];
                 let page_id = page.id;
-                let page_rect = Viewport::page_rect(page_idx);
+                let page_rect = st_ref
+                    .document
+                    .page_rect(page_idx)
+                    .unwrap_or_else(|| Viewport::page_rect(page_idx));
 
                 let max_w = (page_rect.width - 20.0).max(100.0);
                 let max_h = (page_rect.height - 20.0).max(100.0);
@@ -1865,18 +1890,25 @@ impl NoteCanvas {
         };
 
         // 1. Risoluzione della pagina di destinazione
-        let page_at_vp_center =
-            Viewport::find_page_index_at_y(vp_center_y, st.document.pages.len());
+        let page_at_vp_center = st
+            .document
+            .find_page_index_at_y(vp_center_y)
+            .unwrap_or(0)
+            .min(st.document.pages.len().saturating_sub(1));
 
         let target_page_idx = if st.document.format == DocumentFormat::Whiteboard {
             0
         } else if is_same_doc && !pan_moved {
             if let Some(sel_idx) = st.selection.page_index {
-                let sel_rect = Viewport::page_rect(sel_idx);
+                let sel_idx = sel_idx.min(st.document.pages.len().saturating_sub(1));
+                let sel_rect = st
+                    .document
+                    .page_rect(sel_idx)
+                    .unwrap_or_else(|| Viewport::page_rect(sel_idx));
                 let vp_in_sel_page = vp_center_y >= sel_rect.y
                     && vp_center_y <= sel_rect.y + sel_rect.height + uninote_core::PAGE_GAP_PT;
                 if vp_in_sel_page {
-                    sel_idx.min(st.document.pages.len().saturating_sub(1))
+                    sel_idx
                 } else {
                     page_at_vp_center
                 }
@@ -2101,7 +2133,10 @@ impl NoteCanvas {
         let new_page = uninote_core::Page::new_a4(idx, bg);
         st.add_page(new_page);
         let count = st.document.pages.len();
-        let page_rect = Viewport::page_rect(idx);
+        let page_rect = st
+            .document
+            .page_rect(idx)
+            .unwrap_or_else(|| Viewport::page_rect(idx));
         st.viewport.offset_y = -page_rect.y * st.viewport.zoom + 40.0;
         drop(st);
         self.hud.update_metrics(|m| m.page_count = count);
@@ -2179,10 +2214,11 @@ impl NoteCanvas {
         }
         let center_screen_y = (self.area.height() as f64) / 2.0;
         let (_doc_x, doc_y) = st.viewport.screen_to_document((0.0, center_screen_y));
-        for (i, _) in st.document.pages.iter().enumerate() {
-            let rect = Viewport::page_rect(i);
-            if doc_y >= rect.y && doc_y <= rect.y + rect.height {
-                return i;
+        for i in 0..st.document.pages.len() {
+            if let Some(rect) = st.document.page_rect(i) {
+                if doc_y >= rect.y && doc_y <= rect.y + rect.height {
+                    return i;
+                }
             }
         }
         0
@@ -2195,7 +2231,10 @@ impl NoteCanvas {
         }
         let count = st.document.pages.len();
         if page_idx < count {
-            let page_rect = Viewport::page_rect(page_idx);
+            let page_rect = st
+                .document
+                .page_rect(page_idx)
+                .unwrap_or_else(|| Viewport::page_rect(page_idx));
             st.viewport.offset_y = -page_rect.y * st.viewport.zoom + 40.0;
             drop(st);
             self.area.queue_draw();
@@ -2228,11 +2267,12 @@ impl NoteCanvas {
             let center_screen_y = (self.area.height() as f64) / 2.0;
             let (_doc_x, doc_y) = st.viewport.screen_to_document((0.0, center_screen_y));
             let mut found = 0;
-            for (i, _) in st.document.pages.iter().enumerate() {
-                let rect = Viewport::page_rect(i);
-                if doc_y >= rect.y && doc_y <= rect.y + rect.height {
-                    found = i;
-                    break;
+            for i in 0..st.document.pages.len() {
+                if let Some(rect) = st.document.page_rect(i) {
+                    if doc_y >= rect.y && doc_y <= rect.y + rect.height {
+                        found = i;
+                        break;
+                    }
                 }
             }
             found
@@ -2444,6 +2484,25 @@ impl NoteCanvas {
         };
 
         let loaded = (|| -> Result<(Document, u64), String> {
+            // Non creare né inizializzare file inesistenti/vuoti durante l'apertura.
+            let metadata = std::fs::metadata(&path).map_err(|e| {
+                format!(
+                    "File documento non trovato o non accessibile {}: {e}",
+                    path.display()
+                )
+            })?;
+            if !metadata.is_file() {
+                return Err(format!(
+                    "Il percorso non è un file documento valido: {}",
+                    path.display()
+                ));
+            }
+            if metadata.len() == 0 {
+                return Err(format!(
+                    "Il file documento è vuoto o corrotto: {}",
+                    path.display()
+                ));
+            }
             let store = DocumentStore::open_or_create(&path).map_err(|e| e.to_string())?;
             let doc = store.load_document().map_err(|e| e.to_string())?;
             let max_id = doc.max_item_id();
@@ -2775,12 +2834,11 @@ impl NoteCanvas {
                     }
                     let _ = cr.paint();
 
-                    // 2. Rendering di ciascuna pagina A4
-                    for page in &st.document.pages {
-                        let doc_rect = st
-                            .document
-                            .page_rect(page.index)
-                            .unwrap_or_else(|| Viewport::page_rect(page.index));
+                    // 2. Rendering di ciascuna pagina (geometria reale, anche eterogenea)
+                    for (page_pos, page) in st.document.pages.iter().enumerate() {
+                        let Some(doc_rect) = st.document.page_rect(page_pos) else {
+                            continue;
+                        };
                         let (sx, sy) = vp.document_to_screen((doc_rect.x, doc_rect.y));
                         let sw = doc_rect.width * vp.zoom;
                         let sh = doc_rect.height * vp.zoom;
@@ -2849,11 +2907,21 @@ impl NoteCanvas {
                                 original_height,
                             } => {
                                 let path = std::path::Path::new(source_path);
-                                let rendered = if let Ok(surface) = st
-                                    .pdf_cache
-                                    .borrow_mut()
-                                    .get_or_render_raster(path, *page_index)
-                                {
+                                let surface_result = {
+                                    let mut pdf_cache = st.pdf_cache.borrow_mut();
+                                    if vp.zoom > 2.0 {
+                                        // Sharpness at Rest: ad alto zoom rigenera il raster alla
+                                        // scala corrente (clampata a 10x) e riusa la cache se già >=.
+                                        pdf_cache.update_raster_scale(
+                                            path,
+                                            *page_index,
+                                            vp.zoom.min(10.0),
+                                        )
+                                    } else {
+                                        pdf_cache.get_or_render_raster(path, *page_index)
+                                    }
+                                };
+                                let rendered = if let Ok(surface) = surface_result {
                                     let _ = cr.save();
                                     cr.translate(sx, sy);
                                     let surf_w = surface.width() as f64;
@@ -2958,7 +3026,7 @@ impl NoteCanvas {
                                 Self::draw_inline_editor_item(
                                     cr,
                                     &st,
-                                    page.index,
+                                    page_pos,
                                     TextLayer::Underlay,
                                     is_dark,
                                 );
@@ -2999,13 +3067,13 @@ impl NoteCanvas {
                                 Self::draw_inline_editor_item(
                                     cr,
                                     &st,
-                                    page.index,
+                                    page_pos,
                                     TextLayer::Normal,
                                     is_dark,
                                 );
 
                                 if st.selection.is_dragging
-                                    && st.selection.page_index == Some(page.index)
+                                    && st.selection.page_index == Some(page_pos)
                                 {
                                     for &sel_id in &st.selection.selected_ids {
                                         if !visible_items.iter().any(|si| si.item_id == sel_id) {
@@ -3046,7 +3114,7 @@ impl NoteCanvas {
                             Self::draw_inline_editor_item(
                                 cr,
                                 &st,
-                                page.index,
+                                page_pos,
                                 TextLayer::Underlay,
                                 is_dark,
                             );
@@ -3067,7 +3135,7 @@ impl NoteCanvas {
                             Self::draw_inline_editor_item(
                                 cr,
                                 &st,
-                                page.index,
+                                page_pos,
                                 TextLayer::Normal,
                                 is_dark,
                             );
@@ -3076,10 +3144,10 @@ impl NoteCanvas {
 
                         let _ = cr.restore(); // Fine clip pagina
 
-                        if page.index + 1 < st.document.pages.len() {
+                        if page_pos + 1 < st.document.pages.len() {
                             cr.set_source_rgba(0.50, 0.54, 0.62, 0.70);
                             cr.set_font_size(11.0);
-                            let label = format!("— Inizio Pagina {} —", page.index + 2);
+                            let label = format!("— Inizio Pagina {} —", page_pos + 2);
                             let text_w = cr.text_extents(&label).map(|e| e.width()).unwrap_or(90.0);
                             cr.move_to(sx + (sw - text_w) / 2.0, sy + sh + 24.0);
                             let _ = cr.show_text(&label);
@@ -3585,10 +3653,15 @@ impl NoteCanvas {
         }
     }
 
+    /// Disegna un tratto vettoriale usando sempre la modalità salvata in `stroke.mode`.
+    ///
+    /// Il parametro `_mode` è mantenuto solo per compatibilità dell'API pubblica
+    /// (test e benchmark esistenti): la modalità globale corrente non deve deformare
+    /// i tratti esistenti o le forme riconosciute (AC-05).
     pub fn draw_stroke(
         cr: &gtk4::cairo::Context,
         stroke: &Stroke,
-        mode: PipelineMode,
+        _mode: PipelineMode,
         is_dark: bool,
     ) {
         if stroke.points.is_empty() {
@@ -3618,7 +3691,7 @@ impl NoteCanvas {
             return;
         }
 
-        match mode {
+        match stroke.mode {
             PipelineMode::Baseline => {
                 for w in stroke.points.windows(2) {
                     let p0 = &w[0];
@@ -4379,9 +4452,11 @@ impl NoteCanvas {
                 if !hit_selection {
                     let page_idx = match st.document.format {
                         DocumentFormat::Whiteboard => 0,
-                        DocumentFormat::Notebook => {
-                            Viewport::find_page_index_at_y(doc_y, st.document.pages.len())
-                        }
+                        DocumentFormat::Notebook => st
+                            .document
+                            .find_page_index_at_y(doc_y)
+                            .unwrap_or(0)
+                            .min(st.document.pages.len().saturating_sub(1)),
                     };
                     let mut found_image = None;
                     if let Some(page) = st.document.pages.get(page_idx) {
@@ -4735,9 +4810,11 @@ impl NoteCanvas {
                 let (doc_x, doc_y) = st.viewport.screen_to_document((x, y));
                 let page_idx = match st.document.format {
                     DocumentFormat::Whiteboard => 0,
-                    DocumentFormat::Notebook => {
-                        Viewport::find_page_index_at_y(doc_y, st.document.pages.len())
-                    }
+                    DocumentFormat::Notebook => st
+                        .document
+                        .find_page_index_at_y(doc_y)
+                        .unwrap_or(0)
+                        .min(st.document.pages.len().saturating_sub(1)),
                 };
                 let hit_layer = st.document.pages.get(page_idx).and_then(|page| {
                     page.items.iter().rev().find_map(|it| match &it.kind {
@@ -4785,9 +4862,11 @@ impl NoteCanvas {
             if !hit_selection {
                 let page_idx = match st.document.format {
                     DocumentFormat::Whiteboard => 0,
-                    DocumentFormat::Notebook => {
-                        Viewport::find_page_index_at_y(doc_y, st.document.pages.len())
-                    }
+                    DocumentFormat::Notebook => st
+                        .document
+                        .find_page_index_at_y(doc_y)
+                        .unwrap_or(0)
+                        .min(st.document.pages.len().saturating_sub(1)),
                 };
                 let mut found_image = None;
                 if let Some(page) = st.document.pages.get(page_idx) {
@@ -5036,7 +5115,10 @@ impl NoteCanvas {
         let page_idx = if st.document.format == DocumentFormat::Whiteboard {
             0
         } else {
-            Viewport::find_page_index_at_y(doc_pt.1, st.document.pages.len())
+            st.document
+                .find_page_index_at_y(doc_pt.1)
+                .unwrap_or(0)
+                .min(st.document.pages.len().saturating_sub(1))
         };
         if let Some(page) = st.document.pages.get_mut(page_idx) {
             // Auto-reidratazione difensiva se l'indice spaziale è vuoto ma ci sono elementi
@@ -5481,8 +5563,12 @@ impl NoteCanvas {
         }
 
         if is_underlay {
-            // Clamp del bordo destro al margine destro A4, preservando la larghezza minima.
-            let page_rect = Viewport::page_rect(page_index);
+            // Clamp del bordo destro al margine destro della pagina reale, preservando
+            // la larghezza minima.
+            let page_rect = st
+                .document
+                .page_rect(page_index)
+                .unwrap_or_else(|| Viewport::page_rect(page_index));
             let min_right = new_bbox.min_x + MIN_TEXT_BOX_WIDTH_PT;
             let max_right = (page_rect.x + page_rect.width - A4_MARGIN_PT).max(min_right);
             new_bbox.max_x = new_bbox.max_x.clamp(min_right, max_right);
@@ -5558,7 +5644,9 @@ impl NoteCanvas {
                     let est_idx = if st.document.format == DocumentFormat::Whiteboard {
                         0
                     } else {
-                        Viewport::find_page_index_at_y(doc_pt.1, st.document.pages.len())
+                        st.document
+                            .find_page_index_at_y(doc_pt.1)
+                            .unwrap_or(0)
                             .min(st.document.pages.len().saturating_sub(1))
                     };
 
@@ -5773,7 +5861,10 @@ impl NoteCanvas {
                 let page_idx = if st.document.format == DocumentFormat::Whiteboard {
                     0
                 } else {
-                    Viewport::find_page_index_at_y(center_y, st.document.pages.len())
+                    st.document
+                        .find_page_index_at_y(center_y)
+                        .unwrap_or(0)
+                        .min(st.document.pages.len().saturating_sub(1))
                 };
                 let page = &st.document.pages[page_idx];
 
@@ -5808,7 +5899,10 @@ impl NoteCanvas {
                 let page_idx = if st.document.format == DocumentFormat::Whiteboard {
                     0
                 } else {
-                    Viewport::find_page_index_at_y(center_y, st.document.pages.len())
+                    st.document
+                        .find_page_index_at_y(center_y)
+                        .unwrap_or(0)
+                        .min(st.document.pages.len().saturating_sub(1))
                 };
                 let page = &st.document.pages[page_idx];
 
@@ -6643,7 +6737,7 @@ mod tests {
     #[test]
     fn text_resize_underlay_clampa_al_margine_a4() {
         let mut st = inline_test_state();
-        let page_rect = Viewport::page_rect(0);
+        let page_rect = st.document.page_rect(0).expect("pagina A4 di test");
         let anchor_x = page_rect.x + A4_MARGIN_PT;
         let anchor_y = page_rect.y + A4_MARGIN_PT;
         let bbox = Rect::new(anchor_x, anchor_y, anchor_x + 200.0, anchor_y + 40.0);

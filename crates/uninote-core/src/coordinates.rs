@@ -174,13 +174,32 @@ impl Viewport {
         self.offset_y = win_h / 2.0 - center_y * self.zoom;
     }
 
-    /// Calcola il rettangolo globale della pagina dato il suo indice sequenziale.
+    /// Calcola il rettangolo globale della pagina dato il suo indice sequenziale
+    /// assumendo un quaderno A4 uniforme.
+    ///
+    /// LEGACY (C-03): non conosce le dimensioni reali delle pagine. Per documenti
+    /// con pagine eterogenee (es. PDF 960×540) usare [`Self::page_rect_in_document`]
+    /// oppure direttamente [`crate::model::Document::page_rect`].
     pub fn page_rect(page_index: usize) -> Rect2D {
         let top = PAGE_TOP_MARGIN_PT + (page_index as f64) * (A4_HEIGHT_PT + PAGE_GAP_PT);
         Rect2D::new(0.0, top, A4_WIDTH_PT, A4_HEIGHT_PT)
     }
 
-    /// Individua l'indice della pagina associata a una data coordinata Y del documento.
+    /// Variante document-aware di [`Self::page_rect`]: calcola il rettangolo reale
+    /// della pagina rispettando altezze e larghezze eterogenee.
+    pub fn page_rect_in_document(
+        document: &crate::model::Document,
+        page_index: usize,
+    ) -> Option<Rect2D> {
+        document.page_rect(page_index)
+    }
+
+    /// Individua l'indice della pagina associata a una data coordinata Y del documento
+    /// assumendo un quaderno A4 uniforme.
+    ///
+    /// LEGACY (C-03): non conosce le altezze reali delle pagine. Per documenti
+    /// eterogenei usare [`Self::find_page_index_at_y_in_document`] oppure
+    /// direttamente [`crate::model::Document::find_page_index_at_y`].
     pub fn find_page_index_at_y(doc_y: f64, total_pages: usize) -> usize {
         if total_pages <= 1 {
             return 0;
@@ -190,5 +209,14 @@ impl Viewport {
         let adjusted_y = (doc_y - PAGE_TOP_MARGIN_PT).max(0.0);
         let index = (adjusted_y / stride).floor() as usize;
         index.min(total_pages - 1)
+    }
+
+    /// Variante document-aware di [`Self::find_page_index_at_y`]: usa le altezze
+    /// reali delle pagine del documento.
+    pub fn find_page_index_at_y_in_document(
+        document: &crate::model::Document,
+        doc_y: f64,
+    ) -> Option<usize> {
+        document.find_page_index_at_y(doc_y)
     }
 }

@@ -221,7 +221,8 @@ fn calculate_page_geometry(document: &Document, page: &Page) -> (f64, f64, f64, 
         return (page.width, page.height, -page_rect.x, -page_rect.y);
     }
 
-    // Modalità Lavagna Infinita: calcola il bounding box effettivo di tutti i tratti
+    // Modalità Lavagna Infinita: calcola il bounding box effettivo di tutti gli
+    // elementi (tratti, immagini e caselle di testo), non solo dei tratti.
     if document.format == DocumentFormat::Whiteboard
         || page.width.is_infinite()
         || page.height.is_infinite()
@@ -232,19 +233,42 @@ fn calculate_page_geometry(document: &Document, page: &Page) -> (f64, f64, f64, 
         let mut max_y = f64::NEG_INFINITY;
 
         for item in &page.items {
-            if let ItemKind::Stroke(ref s) = item.kind {
-                for p in &s.points {
-                    min_x = min_x.min(p.x);
-                    min_y = min_y.min(p.y);
-                    max_x = max_x.max(p.x);
-                    max_y = max_y.max(p.y);
-                }
-            } else if let ItemKind::Image(ref img) = item.kind {
-                min_x = min_x.min(img.bbox.min_x);
-                min_y = min_y.min(img.bbox.min_y);
-                max_x = max_x.max(img.bbox.max_x);
-                max_y = max_y.max(img.bbox.max_y);
+            // `Item::bounding_box` gestisce Stroke, Image e Text; normalizziamo
+            // il rettangolo e scartiamo i valori non finiti.
+            let Some(bounds) = item.bounding_box() else {
+                continue;
+            };
+            let bounds = bounds.normalized();
+            if !bounds.min_x.is_finite()
+                || !bounds.min_y.is_finite()
+                || !bounds.max_x.is_finite()
+                || !bounds.max_y.is_finite()
+            {
+                continue;
             }
+
+            // I tratti possono estendersi oltre i punti per lo spessore: il
+            // bounding box include già i raggi dei punti, ma non il fallback
+            // `base_width` (usato ad esempio per i dot con larghezza nulla).
+            let mut bounds = bounds;
+            if let ItemKind::Stroke(ref stroke) = item.kind {
+                let mut radius = if stroke.style.base_width.is_finite() {
+                    stroke.style.base_width.abs() / 2.0
+                } else {
+                    0.0
+                };
+                for point in &stroke.points {
+                    if point.width.is_finite() {
+                        radius = radius.max(point.width.abs() / 2.0);
+                    }
+                }
+                bounds = bounds.expand(radius.max(0.5));
+            }
+
+            min_x = min_x.min(bounds.min_x);
+            min_y = min_y.min(bounds.min_y);
+            max_x = max_x.max(bounds.max_x);
+            max_y = max_y.max(bounds.max_y);
         }
 
         if min_x.is_finite() && max_x.is_finite() && min_y.is_finite() && max_y.is_finite() {

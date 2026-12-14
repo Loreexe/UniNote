@@ -23,7 +23,7 @@ use glib;
 use gtk4::pango;
 use pangocairo;
 use uninote_core::command::DocCommand;
-use uninote_core::coordinates::Viewport;
+use uninote_core::coordinates::{Rect2D, Viewport};
 use uninote_core::model::{Item, ItemId, TextItem, TextLayer, A4_WIDTH_PT};
 use uninote_stroke::types::Rect;
 use uuid::Uuid;
@@ -112,6 +112,30 @@ fn sanitize_box_width(width: f64) -> f64 {
     } else {
         DEFAULT_TEXT_BOX_WIDTH_PT
     }
+}
+
+/// Normalizza il rettangolo di pagina per l'editor: se non valido ripiega sulla
+/// geometria A4 storica della pagina indicata.
+fn safe_page_rect(page_index: usize, page: Rect2D) -> Rect2D {
+    if page.x.is_finite()
+        && page.y.is_finite()
+        && page.width.is_finite()
+        && page.height.is_finite()
+        && page.width > 0.0
+        && page.height > 0.0
+    {
+        page
+    } else {
+        Viewport::page_rect(page_index)
+    }
+}
+
+/// Calcola ancoraggio e larghezza utile del layer Underlay sul rettangolo reale
+/// della pagina (margini tipografici costanti, larghezza derivata dal foglio).
+fn underlay_metrics(page: &Rect2D) -> ((f64, f64), f64) {
+    let anchor = (page.x + A4_MARGIN_PT, page.y + A4_MARGIN_PT);
+    let usable_width = (page.width - 2.0 * A4_MARGIN_PT).max(MIN_TEXT_BOX_WIDTH_PT);
+    (anchor, usable_width)
 }
 
 /// Sostituisce con un ripiego le coordinate di ancoraggio non finite.
@@ -244,23 +268,47 @@ impl InlineTextEditor {
     ///
     /// L'ancoraggio è il margine interno del foglio (`page.x + 54`, `page.y + 54`)
     /// e la larghezza è l'intera area utile A4 (487,28 pt).
+    /// Variante legacy per documenti A4 uniformi: il canvas usa
+    /// [`Self::activate_underlay_on_page`] con il rettangolo reale della pagina.
     pub fn activate_underlay(page_index: usize, page_id: Uuid) -> Self {
-        let page = Viewport::page_rect(page_index);
-        let anchor = (page.x + A4_MARGIN_PT, page.y + A4_MARGIN_PT);
+        Self::activate_underlay_on_page(page_index, page_id, Viewport::page_rect(page_index))
+    }
+
+    /// Attiva l'editor Underlay sul rettangolo reale della pagina (anche eterogenea).
+    pub fn activate_underlay_on_page(page_index: usize, page_id: Uuid, page: Rect2D) -> Self {
+        let page = safe_page_rect(page_index, page);
+        let (anchor, width) = underlay_metrics(&page);
         Self::activate_base(
             page_index,
             page_id,
             TextLayer::Underlay,
             anchor,
-            A4_USABLE_WIDTH_PT,
+            width,
             DEFAULT_FONT_SIZE_PT,
             DEFAULT_TEXT_COLOR,
         )
     }
 
     /// Attiva l'editor su una nuova casella di testo trasparente nel punto cliccato.
+    /// Variante legacy per documenti A4 uniformi.
     pub fn activate_text_box(page_index: usize, page_id: Uuid, click_pt: (f64, f64)) -> Self {
-        let page = Viewport::page_rect(page_index);
+        Self::activate_text_box_on_page(
+            page_index,
+            page_id,
+            click_pt,
+            Viewport::page_rect(page_index),
+        )
+    }
+
+    /// Attiva l'editor su una nuova casella di testo trasparente nel punto cliccato,
+    /// usando la geometria reale della pagina per i fallback.
+    pub fn activate_text_box_on_page(
+        page_index: usize,
+        page_id: Uuid,
+        click_pt: (f64, f64),
+        page: Rect2D,
+    ) -> Self {
+        let page = safe_page_rect(page_index, page);
         let fallback = (page.x + A4_MARGIN_PT, page.y + A4_MARGIN_PT);
         let anchor = sanitize_anchor(click_pt, fallback);
         Self::activate_base(
@@ -294,12 +342,41 @@ impl InlineTextEditor {
         text_color: [f64; 4],
         click_pt: Option<(f64, f64)>,
     ) -> Self {
-        let page = Viewport::page_rect(page_index);
+        Self::activate_existing_on_page(
+            page_index,
+            page_id,
+            item_id,
+            text,
+            bbox,
+            layer,
+            font_size,
+            text_color,
+            click_pt,
+            Viewport::page_rect(page_index),
+        )
+    }
+
+    /// Riapre un elemento testuale esistente usando la geometria reale della pagina
+    /// per i fallback di ancoraggio e larghezza.
+    #[allow(clippy::too_many_arguments)]
+    pub fn activate_existing_on_page(
+        page_index: usize,
+        page_id: Uuid,
+        item_id: ItemId,
+        text: &str,
+        bbox: Rect,
+        layer: TextLayer,
+        font_size: f64,
+        text_color: [f64; 4],
+        click_pt: Option<(f64, f64)>,
+        page: Rect2D,
+    ) -> Self {
+        let page = safe_page_rect(page_index, page);
         let fallback = (page.x + A4_MARGIN_PT, page.y + A4_MARGIN_PT);
         let normalized = bbox.normalized();
         let anchor = sanitize_anchor((normalized.min_x, normalized.min_y), fallback);
         let fallback_width = if layer == TextLayer::Underlay {
-            A4_USABLE_WIDTH_PT
+            underlay_metrics(&page).1
         } else {
             DEFAULT_TEXT_BOX_WIDTH_PT
         };
@@ -1252,7 +1329,7 @@ mod tests {
         let mut editor = underlay_editor();
         editor.insert_str("Formula $x^2$");
         let page_id = editor.page_id;
-        let bbox = editor.current_bbox();
+        let bbox = editor.commit_bbox();
         match editor.commit_command(9) {
             Some(DocCommand::AddText { page_id: pid, item }) => {
                 assert_eq!(pid, page_id);
@@ -1296,7 +1373,7 @@ mod tests {
             None,
         );
         editor.insert_char('d');
-        let new_bbox = editor.current_bbox();
+        let new_bbox = editor.commit_bbox();
         match editor.commit_command(99) {
             Some(DocCommand::EditText {
                 item_id,

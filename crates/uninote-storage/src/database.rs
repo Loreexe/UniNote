@@ -286,8 +286,14 @@ impl DocumentStore {
                 }
             };
 
-            ensure_finite(page.width, "page.width")?;
-            ensure_finite(page.height, "page.height")?;
+            // Le pagine Whiteboard usano legittimamente dimensioni infinite; SQLite gestisce
+            // f64::INFINITY in REAL, mentre NaN verrebbe convertito in NULL (vietato NOT NULL).
+            if page.width.is_nan() {
+                return Err(storage_error("Valore non valido per page.width: NaN"));
+            }
+            if page.height.is_nan() {
+                return Err(storage_error("Valore non valido per page.height: NaN"));
+            }
             page_id_buf.clear();
             let _ = write!(&mut page_id_buf, "{}", page.id);
 

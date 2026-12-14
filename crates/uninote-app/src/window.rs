@@ -130,25 +130,41 @@ impl UniNoteWindow {
 
         badge_btn.set_child(Some(&badge_box));
 
-        let win_nav = window.clone();
-        let c_nav = canvas.clone();
-        let d_nav = dashboard.clone();
-        let s_nav = stack.clone();
+        let win_nav = window.downgrade();
+        let c_nav = Rc::downgrade(&canvas);
+        let d_nav = Rc::downgrade(&dashboard);
+        let s_nav = stack.downgrade();
         badge_btn.connect_clicked(move |_| {
+            let Some(win_nav) = win_nav.upgrade() else {
+                return;
+            };
+            let Some(c_nav) = c_nav.upgrade() else {
+                return;
+            };
+            let Some(d_nav) = d_nav.upgrade() else {
+                return;
+            };
+            let Some(s_nav) = s_nav.upgrade() else {
+                return;
+            };
             let doc_title = c_nav.document_title();
             let file_path = c_nav.file_path();
-            let is_auto_named = doc_title.starts_with("Nuova nota");
+            let is_auto_named = is_auto_named_document(&doc_title, file_path.as_deref());
 
             if is_auto_named {
-                let win_for_dlg = win_nav.clone();
-                let c_for_dlg = c_nav.clone();
-                let d_for_dlg = d_nav.clone();
-                let s_for_dlg = s_nav.clone();
+                let w_discard = win_nav.downgrade();
+                let w_save = win_nav.downgrade();
+                let c_discard = Rc::downgrade(&c_nav);
+                let c_save = Rc::downgrade(&c_nav);
+                let d_discard = Rc::downgrade(&d_nav);
+                let d_save = Rc::downgrade(&d_nav);
+                let s_discard = s_nav.downgrade();
+                let s_save = s_nav.downgrade();
                 let path_to_remove = file_path.clone();
 
                 let dlg = gtk4::Window::builder()
                     .title("Salvare il documento? — UniNote")
-                    .transient_for(&win_for_dlg)
+                    .transient_for(&win_nav)
                     .modal(true)
                     .default_width(440)
                     .default_height(220)
@@ -206,9 +222,11 @@ impl UniNoteWindow {
                     .css_classes(["suggested-action", "dms-btn-primary"])
                     .build();
 
-                let dlg_cancel = dlg.clone();
+                let dlg_cancel = dlg.downgrade();
                 btn_cancel.connect_clicked(move |_| {
-                    dlg_cancel.close();
+                    if let Some(dlg_cancel) = dlg_cancel.upgrade() {
+                        dlg_cancel.close();
+                    }
                 });
 
                 act_box.append(&btn_cancel);
@@ -220,14 +238,38 @@ impl UniNoteWindow {
                 box_content.append(&act_box);
                 dlg.set_child(Some(&box_content));
 
-                let dlg_d = dlg.clone();
+                let dlg_d = dlg.downgrade();
                 let path_d = path_to_remove.clone();
-                let d_d = d_for_dlg.clone();
-                let s_d = s_for_dlg.clone();
-                let w_d = win_for_dlg.clone();
                 btn_discard.connect_clicked(move |_| {
+                    let Some(dlg_d) = dlg_d.upgrade() else {
+                        return;
+                    };
+                    let Some(w_d) = w_discard.upgrade() else {
+                        dlg_d.close();
+                        return;
+                    };
+                    let Some(c_d) = c_discard.upgrade() else {
+                        dlg_d.close();
+                        return;
+                    };
+                    let Some(d_d) = d_discard.upgrade() else {
+                        dlg_d.close();
+                        return;
+                    };
+                    let Some(s_d) = s_discard.upgrade() else {
+                        dlg_d.close();
+                        return;
+                    };
                     if let Some(ref p) = path_d {
-                        let _ = std::fs::remove_file(p);
+                        if let Err(err) = delete_auto_named_document(&c_d, p) {
+                            eprintln!("[UniNote] Impossibile eliminare la nota: {err}");
+                            show_error_dialog(
+                                &dlg_d,
+                                "Impossibile eliminare il documento",
+                                &err,
+                            );
+                            return;
+                        }
                         d_d.store().borrow_mut().sanitize_existing_files();
                         let _ = d_d.store().borrow().save();
                     }
@@ -237,12 +279,27 @@ impl UniNoteWindow {
                     s_d.set_visible_child_name("dashboard");
                 });
 
-                let dlg_s = dlg.clone();
-                let c_s = c_for_dlg.clone();
-                let d_s = d_for_dlg.clone();
-                let s_s = s_for_dlg.clone();
-                let w_s = win_for_dlg.clone();
+                let dlg_s = dlg.downgrade();
                 btn_save.connect_clicked(move |_| {
+                    let Some(dlg_s) = dlg_s.upgrade() else {
+                        return;
+                    };
+                    let Some(c_s) = c_save.upgrade() else {
+                        dlg_s.close();
+                        return;
+                    };
+                    let Some(d_s) = d_save.upgrade() else {
+                        dlg_s.close();
+                        return;
+                    };
+                    let Some(w_s) = w_save.upgrade() else {
+                        dlg_s.close();
+                        return;
+                    };
+                    let Some(s_s) = s_save.upgrade() else {
+                        dlg_s.close();
+                        return;
+                    };
                     c_s.persist_changes();
                     c_s.update_thumbnail();
                     dlg_s.close();
@@ -281,9 +338,11 @@ impl UniNoteWindow {
             .tooltip_text("Annulla (Ctrl+Z)")
             .css_classes(["dms-tool-btn"])
             .build();
-        let c_undo = canvas.clone();
+        let c_undo = Rc::downgrade(&canvas);
         btn_undo.connect_clicked(move |_| {
-            c_undo.undo();
+            if let Some(c_undo) = c_undo.upgrade() {
+                c_undo.undo();
+            }
         });
         island_box.append(&btn_undo);
 
@@ -292,9 +351,11 @@ impl UniNoteWindow {
             .tooltip_text("Ripeti (Ctrl+Y)")
             .css_classes(["dms-tool-btn"])
             .build();
-        let c_redo = canvas.clone();
+        let c_redo = Rc::downgrade(&canvas);
         btn_redo.connect_clicked(move |_| {
-            c_redo.redo();
+            if let Some(c_redo) = c_redo.upgrade() {
+                c_redo.redo();
+            }
         });
         island_box.append(&btn_redo);
 
@@ -363,9 +424,14 @@ impl UniNoteWindow {
         thick_scale.set_width_request(220);
         thick_scale.set_css_classes(&["dms-pill-scale"]);
 
-        let canvas_prev = canvas.clone();
-        let scale_prev = thick_scale.clone();
+        let canvas_prev = Rc::downgrade(&canvas);
+        let scale_prev = thick_scale.downgrade();
         stroke_preview.set_draw_func(move |_area, cr, width, height| {
+            let (Some(canvas_prev), Some(scale_prev)) =
+                (canvas_prev.upgrade(), scale_prev.upgrade())
+            else {
+                return;
+            };
             let w = width as f64;
             let h = height as f64;
             let stroke_w = scale_prev.value();
@@ -399,6 +465,7 @@ impl UniNoteWindow {
         ];
 
         let preset_buttons: Rc<RefCell<Vec<(Button, f64)>>> = Rc::new(RefCell::new(Vec::new()));
+        let thick_preset_anchor = preset_buttons.clone();
 
         for (name, preset_val) in preset_chips_data {
             let p_btn = Button::builder()
@@ -418,23 +485,27 @@ impl UniNoteWindow {
         }
         thick_pop_box.append(&presets_box);
 
-        let c_scale = canvas.clone();
+        let c_scale = Rc::downgrade(&canvas);
         let val_lbl_clone = caliber_val.clone();
         let stroke_prev_clone = stroke_preview.clone();
-        let preset_btns_clone = preset_buttons.clone();
+        let preset_btns_clone = Rc::downgrade(&preset_buttons);
         let prefs_scale = prefs.clone();
 
         thick_scale.connect_value_changed(move |scale| {
             let val = scale.value();
-            c_scale.set_pen_width(val);
+            if let Some(c_scale) = c_scale.upgrade() {
+                c_scale.set_pen_width(val);
+            }
             val_lbl_clone.set_label(&format!("{:.1}", val));
             stroke_prev_clone.queue_draw();
 
-            for (btn, preset_val) in preset_btns_clone.borrow().iter() {
-                if (val - preset_val).abs() < 0.15 {
-                    btn.add_css_class("active");
-                } else {
-                    btn.remove_css_class("active");
+            if let Some(preset_btns_clone) = preset_btns_clone.upgrade() {
+                for (btn, preset_val) in preset_btns_clone.borrow().iter() {
+                    if (val - preset_val).abs() < 0.15 {
+                        btn.add_css_class("active");
+                    } else {
+                        btn.remove_css_class("active");
+                    }
                 }
             }
 
@@ -444,9 +515,11 @@ impl UniNoteWindow {
 
         thick_popover.set_child(Some(&thick_pop_box));
 
-        let t_pop_ref = thick_popover.clone();
+        let t_pop_ref = thick_popover.downgrade();
         btn_thick_chip.connect_clicked(move |_| {
-            t_pop_ref.popup();
+            if let Some(pop) = t_pop_ref.upgrade() {
+                pop.popup();
+            }
         });
         island_box.append(&btn_thick_chip);
 
@@ -496,6 +569,7 @@ impl UniNoteWindow {
         ];
 
         let tool_buttons: Rc<RefCell<Vec<Button>>> = Rc::new(RefCell::new(Vec::new()));
+        let tool_buttons_anchor = tool_buttons.clone();
         let eraser_popover = Popover::builder().css_classes(["dms-popover"]).build();
         let mut eraser_btn_opt: Option<Button> = None;
         let laser_popover = Popover::builder().css_classes(["dms-popover"]).build();
@@ -528,13 +602,22 @@ impl UniNoteWindow {
                 btn.add_css_class("active");
             }
 
-            let c_tool = canvas.clone();
-            let all_tools = tool_buttons.clone();
-            let btn_self = btn.clone();
-            let pop_click = eraser_popover.clone();
-            let laser_pop_click = laser_popover.clone();
+            let c_tool = Rc::downgrade(&canvas);
+            let all_tools = Rc::downgrade(&tool_buttons);
+            let btn_self = btn.downgrade();
+            let pop_click = eraser_popover.downgrade();
+            let laser_pop_click = laser_popover.downgrade();
 
             btn.connect_clicked(move |_| {
+                let Some(c_tool) = c_tool.upgrade() else {
+                    return;
+                };
+                let Some(btn_self) = btn_self.upgrade() else {
+                    return;
+                };
+                let Some(all_tools) = all_tools.upgrade() else {
+                    return;
+                };
                 let is_already_active = btn_self.has_css_class("active");
                 for b in all_tools.borrow().iter() {
                     b.remove_css_class("active");
@@ -564,9 +647,13 @@ impl UniNoteWindow {
                     btn_self.set_tooltip_text(Some(tip));
                     btn_self.set_child(Some(&create_icon(sel_icon, 16, None)));
                 } else if tool_kind == ActiveTool::Eraser && is_already_active {
-                    pop_click.popup();
+                    if let Some(pop) = pop_click.upgrade() {
+                        pop.popup();
+                    }
                 } else if tool_kind == ActiveTool::LaserPointer && is_already_active {
-                    laser_pop_click.popup();
+                    if let Some(pop) = laser_pop_click.upgrade() {
+                        pop.popup();
+                    }
                 } else {
                     c_tool.set_active_tool(tool_kind);
                 }
@@ -577,7 +664,7 @@ impl UniNoteWindow {
         }
 
         // Sincronizzazione automatica dell'isola degli strumenti quando lo strumento attivo cambia nel canvas
-        let all_tools_sync = tool_buttons.clone();
+        let all_tools_sync = Rc::downgrade(&tool_buttons);
         canvas.connect_tool_changed(move |active_tool| {
             let target_idx = match active_tool {
                 ActiveTool::Pen => 0,
@@ -590,11 +677,13 @@ impl UniNoteWindow {
                 ActiveTool::Shapes => 7,
                 ActiveTool::LaserPointer => 8,
             };
-            for (idx, b) in all_tools_sync.borrow().iter().enumerate() {
-                if idx == target_idx {
-                    b.add_css_class("active");
-                } else {
-                    b.remove_css_class("active");
+            if let Some(all_tools_sync) = all_tools_sync.upgrade() {
+                for (idx, b) in all_tools_sync.borrow().iter().enumerate() {
+                    if idx == target_idx {
+                        b.add_css_class("active");
+                    } else {
+                        b.remove_css_class("active");
+                    }
                 }
             }
         });
@@ -606,34 +695,50 @@ impl UniNoteWindow {
         let right_click = GestureClick::builder()
             .button(gdk::BUTTON_SECONDARY)
             .build();
-        let pop_rc = eraser_popover.clone();
-        let tools_rc = tool_buttons.clone();
-        let btn_rc = eraser_btn.clone();
-        let canvas_rc = canvas.clone();
+        let pop_rc = eraser_popover.downgrade();
+        let tools_rc = Rc::downgrade(&tool_buttons);
+        let btn_rc = eraser_btn.downgrade();
+        let canvas_rc = Rc::downgrade(&canvas);
         right_click.connect_pressed(move |gesture, _n, _x, _y| {
             gesture.set_state(gtk4::EventSequenceState::Claimed);
-            for b in tools_rc.borrow().iter() {
-                b.remove_css_class("active");
+            if let Some(tools_rc) = tools_rc.upgrade() {
+                for b in tools_rc.borrow().iter() {
+                    b.remove_css_class("active");
+                }
             }
-            btn_rc.add_css_class("active");
-            canvas_rc.set_active_tool(ActiveTool::Eraser);
-            pop_rc.popup();
+            if let Some(btn_rc) = btn_rc.upgrade() {
+                btn_rc.add_css_class("active");
+            }
+            if let Some(canvas_rc) = canvas_rc.upgrade() {
+                canvas_rc.set_active_tool(ActiveTool::Eraser);
+            }
+            if let Some(pop_rc) = pop_rc.upgrade() {
+                pop_rc.popup();
+            }
         });
         eraser_btn.add_controller(right_click);
 
         let long_press = GestureLongPress::new();
         long_press.set_touch_only(false);
-        let pop_lp = eraser_popover.clone();
-        let tools_lp = tool_buttons.clone();
-        let btn_lp = eraser_btn.clone();
-        let canvas_lp = canvas.clone();
+        let pop_lp = eraser_popover.downgrade();
+        let tools_lp = Rc::downgrade(&tool_buttons);
+        let btn_lp = eraser_btn.downgrade();
+        let canvas_lp = Rc::downgrade(&canvas);
         long_press.connect_pressed(move |_gesture, _x, _y| {
-            for b in tools_lp.borrow().iter() {
-                b.remove_css_class("active");
+            if let Some(tools_lp) = tools_lp.upgrade() {
+                for b in tools_lp.borrow().iter() {
+                    b.remove_css_class("active");
+                }
             }
-            btn_lp.add_css_class("active");
-            canvas_lp.set_active_tool(ActiveTool::Eraser);
-            pop_lp.popup();
+            if let Some(btn_lp) = btn_lp.upgrade() {
+                btn_lp.add_css_class("active");
+            }
+            if let Some(canvas_lp) = canvas_lp.upgrade() {
+                canvas_lp.set_active_tool(ActiveTool::Eraser);
+            }
+            if let Some(pop_lp) = pop_lp.upgrade() {
+                pop_lp.popup();
+            }
         });
         eraser_btn.add_controller(long_press);
 
@@ -689,41 +794,57 @@ impl UniNoteWindow {
             .build();
 
         let update_mode_ui = {
-            let b_whole = btn_mode_whole.clone();
-            let b_seg = btn_mode_segment.clone();
-            let btn_eraser_ref = eraser_btn.clone();
+            let b_whole = btn_mode_whole.downgrade();
+            let b_seg = btn_mode_segment.downgrade();
+            let btn_eraser_ref = eraser_btn.downgrade();
             move |mode: EraserMode| {
-                b_whole.remove_css_class("active");
-                b_seg.remove_css_class("active");
+                if let Some(b_whole) = b_whole.upgrade() {
+                    b_whole.remove_css_class("active");
+                }
+                if let Some(b_seg) = b_seg.upgrade() {
+                    b_seg.remove_css_class("active");
+                }
                 match mode {
                     EraserMode::WholeStroke => {
-                        b_whole.add_css_class("active");
-                        btn_eraser_ref.set_tooltip_text(Some("Gomma (Tratto Intero)"));
+                        if let Some(b_whole) = b_whole.upgrade() {
+                            b_whole.add_css_class("active");
+                        }
+                        if let Some(btn_eraser_ref) = btn_eraser_ref.upgrade() {
+                            btn_eraser_ref.set_tooltip_text(Some("Gomma (Tratto Intero)"));
+                        }
                     }
                     EraserMode::Segment => {
-                        b_seg.add_css_class("active");
-                        btn_eraser_ref.set_tooltip_text(Some("Gomma (Per Segmento)"));
+                        if let Some(b_seg) = b_seg.upgrade() {
+                            b_seg.add_css_class("active");
+                        }
+                        if let Some(btn_eraser_ref) = btn_eraser_ref.upgrade() {
+                            btn_eraser_ref.set_tooltip_text(Some("Gomma (Per Segmento)"));
+                        }
                     }
                 }
             }
         };
         update_mode_ui(initial_eraser_mode);
 
-        let c_mode_w = canvas.clone();
+        let c_mode_w = Rc::downgrade(&canvas);
         let p_mode_w = prefs.clone();
         let u_mode_w = update_mode_ui.clone();
         btn_mode_whole.connect_clicked(move |_| {
-            c_mode_w.set_eraser_mode(EraserMode::WholeStroke);
+            if let Some(c_mode_w) = c_mode_w.upgrade() {
+                c_mode_w.set_eraser_mode(EraserMode::WholeStroke);
+            }
             u_mode_w(EraserMode::WholeStroke);
             p_mode_w.borrow_mut().eraser_mode = EraserMode::WholeStroke;
             let _ = p_mode_w.borrow().save();
         });
 
-        let c_mode_s = canvas.clone();
+        let c_mode_s = Rc::downgrade(&canvas);
         let p_mode_s = prefs.clone();
         let u_mode_s = update_mode_ui.clone();
         btn_mode_segment.connect_clicked(move |_| {
-            c_mode_s.set_eraser_mode(EraserMode::Segment);
+            if let Some(c_mode_s) = c_mode_s.upgrade() {
+                c_mode_s.set_eraser_mode(EraserMode::Segment);
+            }
             u_mode_s(EraserMode::Segment);
             p_mode_s.borrow_mut().eraser_mode = EraserMode::Segment;
             let _ = p_mode_s.borrow().save();
@@ -758,6 +879,7 @@ impl UniNoteWindow {
         let presets_data: [(&str, f64); 3] = [("Fine", 8.0), ("Medio", 16.0), ("Grande", 32.0)];
 
         let preset_buttons: Rc<RefCell<Vec<(Button, f64)>>> = Rc::new(RefCell::new(Vec::new()));
+        let radius_preset_anchor = preset_buttons.clone();
 
         for (name, preset_val) in presets_data {
             let p_btn = Button::builder()
@@ -777,21 +899,25 @@ impl UniNoteWindow {
         }
         eraser_pop_box.append(&presets_box);
 
-        let c_scale = canvas.clone();
+        let c_scale = Rc::downgrade(&canvas);
         let val_lbl_clone = lbl_radius_val.clone();
-        let preset_btns_clone = preset_buttons.clone();
+        let preset_btns_clone = Rc::downgrade(&preset_buttons);
         let prefs_scale = prefs.clone();
 
         radius_scale.connect_value_changed(move |scale| {
             let val = scale.value().round();
-            c_scale.set_eraser_radius(val);
+            if let Some(c_scale) = c_scale.upgrade() {
+                c_scale.set_eraser_radius(val);
+            }
             val_lbl_clone.set_label(&format!("{:.0} px", val));
 
-            for (btn, preset_val) in preset_btns_clone.borrow().iter() {
-                if (val - preset_val).abs() < 0.5 {
-                    btn.add_css_class("active");
-                } else {
-                    btn.remove_css_class("active");
+            if let Some(preset_btns_clone) = preset_btns_clone.upgrade() {
+                for (btn, preset_val) in preset_btns_clone.borrow().iter() {
+                    if (val - preset_val).abs() < 0.5 {
+                        btn.add_css_class("active");
+                    } else {
+                        btn.remove_css_class("active");
+                    }
                 }
             }
 
@@ -808,34 +934,50 @@ impl UniNoteWindow {
         let right_click_laser = GestureClick::builder()
             .button(gdk::BUTTON_SECONDARY)
             .build();
-        let pop_rc_laser = laser_popover.clone();
-        let tools_rc_laser = tool_buttons.clone();
-        let btn_rc_laser = laser_btn.clone();
-        let canvas_rc_laser = canvas.clone();
+        let pop_rc_laser = laser_popover.downgrade();
+        let tools_rc_laser = Rc::downgrade(&tool_buttons);
+        let btn_rc_laser = laser_btn.downgrade();
+        let canvas_rc_laser = Rc::downgrade(&canvas);
         right_click_laser.connect_pressed(move |gesture, _n, _x, _y| {
             gesture.set_state(gtk4::EventSequenceState::Claimed);
-            for b in tools_rc_laser.borrow().iter() {
-                b.remove_css_class("active");
+            if let Some(tools_rc_laser) = tools_rc_laser.upgrade() {
+                for b in tools_rc_laser.borrow().iter() {
+                    b.remove_css_class("active");
+                }
             }
-            btn_rc_laser.add_css_class("active");
-            canvas_rc_laser.set_active_tool(ActiveTool::LaserPointer);
-            pop_rc_laser.popup();
+            if let Some(btn_rc_laser) = btn_rc_laser.upgrade() {
+                btn_rc_laser.add_css_class("active");
+            }
+            if let Some(canvas_rc_laser) = canvas_rc_laser.upgrade() {
+                canvas_rc_laser.set_active_tool(ActiveTool::LaserPointer);
+            }
+            if let Some(pop_rc_laser) = pop_rc_laser.upgrade() {
+                pop_rc_laser.popup();
+            }
         });
         laser_btn.add_controller(right_click_laser);
 
         let long_press_laser = GestureLongPress::new();
         long_press_laser.set_touch_only(false);
-        let pop_lp_laser = laser_popover.clone();
-        let tools_lp_laser = tool_buttons.clone();
-        let btn_lp_laser = laser_btn.clone();
-        let canvas_lp_laser = canvas.clone();
+        let pop_lp_laser = laser_popover.downgrade();
+        let tools_lp_laser = Rc::downgrade(&tool_buttons);
+        let btn_lp_laser = laser_btn.downgrade();
+        let canvas_lp_laser = Rc::downgrade(&canvas);
         long_press_laser.connect_pressed(move |_gesture, _x, _y| {
-            for b in tools_lp_laser.borrow().iter() {
-                b.remove_css_class("active");
+            if let Some(tools_lp_laser) = tools_lp_laser.upgrade() {
+                for b in tools_lp_laser.borrow().iter() {
+                    b.remove_css_class("active");
+                }
             }
-            btn_lp_laser.add_css_class("active");
-            canvas_lp_laser.set_active_tool(ActiveTool::LaserPointer);
-            pop_lp_laser.popup();
+            if let Some(btn_lp_laser) = btn_lp_laser.upgrade() {
+                btn_lp_laser.add_css_class("active");
+            }
+            if let Some(canvas_lp_laser) = canvas_lp_laser.upgrade() {
+                canvas_lp_laser.set_active_tool(ActiveTool::LaserPointer);
+            }
+            if let Some(pop_lp_laser) = pop_lp_laser.upgrade() {
+                pop_lp_laser.popup();
+            }
         });
         laser_btn.add_controller(long_press_laser);
 
@@ -887,8 +1029,11 @@ impl UniNoteWindow {
             .css_classes(["caliber-preview"])
             .build();
 
-        let scale_prev_clone = laser_scale.clone();
+        let scale_prev_clone = laser_scale.downgrade();
         laser_preview.set_draw_func(move |_area, cr, width, height| {
+            let Some(scale_prev_clone) = scale_prev_clone.upgrade() else {
+                return;
+            };
             let w = width as f64;
             let h = height as f64;
             let width_pt = scale_prev_clone.value();
@@ -941,6 +1086,7 @@ impl UniNoteWindow {
 
         let laser_preset_buttons: Rc<RefCell<Vec<(Button, f64)>>> =
             Rc::new(RefCell::new(Vec::new()));
+        let laser_preset_anchor = laser_preset_buttons.clone();
 
         for (name, preset_val) in laser_presets_data {
             let p_btn = Button::builder()
@@ -960,23 +1106,27 @@ impl UniNoteWindow {
         }
         laser_pop_box.append(&laser_presets_box);
 
-        let c_scale_laser = canvas.clone();
+        let c_scale_laser = Rc::downgrade(&canvas);
         let val_lbl_laser = lbl_laser_val.clone();
         let laser_prev_clone = laser_preview.clone();
-        let preset_btns_laser = laser_preset_buttons.clone();
+        let preset_btns_laser = Rc::downgrade(&laser_preset_buttons);
         let prefs_scale_laser = prefs.clone();
 
         laser_scale.connect_value_changed(move |scale| {
             let val = scale.value();
-            c_scale_laser.set_laser_width(val);
+            if let Some(c_scale_laser) = c_scale_laser.upgrade() {
+                c_scale_laser.set_laser_width(val);
+            }
             val_lbl_laser.set_label(&format!("{:.1} pt", val));
             laser_prev_clone.queue_draw();
 
-            for (btn, preset_val) in preset_btns_laser.borrow().iter() {
-                if (val - preset_val).abs() < 0.25 {
-                    btn.add_css_class("active");
-                } else {
-                    btn.remove_css_class("active");
+            if let Some(preset_btns_laser) = preset_btns_laser.upgrade() {
+                for (btn, preset_val) in preset_btns_laser.borrow().iter() {
+                    if (val - preset_val).abs() < 0.25 {
+                        btn.add_css_class("active");
+                    } else {
+                        btn.remove_css_class("active");
+                    }
                 }
             }
 
@@ -1059,11 +1209,19 @@ impl UniNoteWindow {
 
         // Salva (.uninote)
         let card_save = make_export_item(IconKind::Export, "Salva", "Ctrl+S");
-        let c_save = canvas.clone();
-        let win_save = window.clone();
-        let exp_pop_ref = export_popover.clone();
+        let c_save = Rc::downgrade(&canvas);
+        let win_save = window.downgrade();
+        let exp_pop_ref = export_popover.downgrade();
         card_save.connect_clicked(move |_| {
-            exp_pop_ref.popdown();
+            if let Some(pop) = exp_pop_ref.upgrade() {
+                pop.popdown();
+            }
+            let Some(c_save) = c_save.upgrade() else {
+                return;
+            };
+            let Some(win_save) = win_save.upgrade() else {
+                return;
+            };
             let state_rc = c_save.state();
             let st = state_rc.borrow();
             if let Some(ref path) = st.file_path {
@@ -1091,12 +1249,23 @@ impl UniNoteWindow {
 
         // Nuovo Quaderno
         let card_new = make_export_item(IconKind::Add, "Nuovo quaderno", "Ctrl+N");
-        let c_new = canvas.clone();
-        let d_new = dashboard.clone();
-        let win_new = window.clone();
-        let exp_pop_ref2 = export_popover.clone();
+        let c_new = Rc::downgrade(&canvas);
+        let d_new = Rc::downgrade(&dashboard);
+        let win_new = window.downgrade();
+        let exp_pop_ref2 = export_popover.downgrade();
         card_new.connect_clicked(move |_| {
-            exp_pop_ref2.popdown();
+            if let Some(pop) = exp_pop_ref2.upgrade() {
+                pop.popdown();
+            }
+            let Some(win_new) = win_new.upgrade() else {
+                return;
+            };
+            let Some(c_new) = c_new.upgrade() else {
+                return;
+            };
+            let Some(d_new) = d_new.upgrade() else {
+                return;
+            };
             c_new.new_document();
             register_recent_from_canvas(&c_new, &d_new);
             let title = c_new.document_title();
@@ -1135,11 +1304,19 @@ impl UniNoteWindow {
             };
 
             let card = make_export_item(IconKind::Page, label, ".pdf");
-            let c_pdf = canvas.clone();
-            let win_pdf = window.clone();
-            let exp_pop_ref = export_popover.clone();
+            let c_pdf = Rc::downgrade(&canvas);
+            let win_pdf = window.downgrade();
+            let exp_pop_ref = export_popover.downgrade();
             card.connect_clicked(move |_| {
-                exp_pop_ref.popdown();
+                if let Some(pop) = exp_pop_ref.upgrade() {
+                    pop.popdown();
+                }
+                let Some(win_pdf) = win_pdf.upgrade() else {
+                    return;
+                };
+                let Some(c_pdf) = c_pdf.upgrade() else {
+                    return;
+                };
                 let doc_title = c_pdf.state().borrow().document.title.clone();
                 let initial_file = if doc_title.trim().is_empty() {
                     if is_dark {
@@ -1197,11 +1374,19 @@ impl UniNoteWindow {
 
         // Pacchetto Portabile (.uninote)
         let card_portable = make_export_item(IconKind::Copy, "Copia portabile", ".uninote");
-        let c_port = canvas.clone();
-        let win_port = window.clone();
-        let exp_pop_ref3 = export_popover.clone();
+        let c_port = Rc::downgrade(&canvas);
+        let win_port = window.downgrade();
+        let exp_pop_ref3 = export_popover.downgrade();
         card_portable.connect_clicked(move |_| {
-            exp_pop_ref3.popdown();
+            if let Some(pop) = exp_pop_ref3.upgrade() {
+                pop.popdown();
+            }
+            let Some(win_port) = win_port.upgrade() else {
+                return;
+            };
+            let Some(c_port) = c_port.upgrade() else {
+                return;
+            };
             let dialog = FileDialog::builder()
                 .title("Esporta Pacchetto Portabile UniNote")
                 .initial_name("quaderno_portabile.uninote")
@@ -1219,9 +1404,11 @@ impl UniNoteWindow {
         export_box.append(&card_portable);
 
         export_popover.set_child(Some(&export_box));
-        let exp_ref = export_popover.clone();
+        let exp_ref = export_popover.downgrade();
         btn_export.connect_clicked(move |_| {
-            exp_ref.popup();
+            if let Some(pop) = exp_ref.upgrade() {
+                pop.popup();
+            }
         });
         right_actions_box.append(&btn_export);
 
@@ -1276,18 +1463,20 @@ impl UniNoteWindow {
         ];
         let dropdown_touch = DropDown::from_strings(&touch_strings);
         dropdown_touch.set_selected(0);
-        let canvas_touch = canvas.clone();
+        let canvas_touch = Rc::downgrade(&canvas);
         let hud_touch = hud.clone();
         dropdown_touch.connect_selected_notify(move |dd| {
             let mode = match dd.selected() {
                 0 => TouchMode::GesturesOnly,
                 _ => TouchMode::Off,
             };
-            canvas_touch
-                .state()
-                .borrow_mut()
-                .palm_engine
-                .set_touch_mode(mode);
+            if let Some(canvas_touch) = canvas_touch.upgrade() {
+                canvas_touch
+                    .state()
+                    .borrow_mut()
+                    .palm_engine
+                    .set_touch_mode(mode);
+            }
             hud_touch.update_metrics(|m| m.touch_mode = mode);
             hud_touch.update_view();
         });
@@ -1309,7 +1498,7 @@ impl UniNoteWindow {
         ];
         let dropdown_thresh = DropDown::from_strings(&thresh_strings);
         dropdown_thresh.set_selected(0);
-        let canvas_thresh = canvas.clone();
+        let canvas_thresh = Rc::downgrade(&canvas);
         let hud_thresh = hud.clone();
         dropdown_thresh.connect_selected_notify(move |dd| {
             let new_thresh = match dd.selected() {
@@ -1319,7 +1508,9 @@ impl UniNoteWindow {
                 3 => 0.040,
                 _ => 0.020,
             };
-            canvas_thresh.state().borrow_mut().tip_pressure_threshold = new_thresh;
+            if let Some(canvas_thresh) = canvas_thresh.upgrade() {
+                canvas_thresh.state().borrow_mut().tip_pressure_threshold = new_thresh;
+            }
             hud_thresh.update_metrics(|m| m.tip_threshold = new_thresh);
             hud_thresh.update_view();
         });
@@ -1339,13 +1530,16 @@ impl UniNoteWindow {
         ];
         let dropdown_mode = DropDown::from_strings(&mode_strings);
         dropdown_mode.set_selected(0);
-        let canvas_smooth = canvas.clone();
+        let canvas_smooth = Rc::downgrade(&canvas);
         let hud_smooth = hud.clone();
         dropdown_mode.connect_selected_notify(move |dd| {
             let new_mode = match dd.selected() {
                 0 => PipelineMode::CatmullRomSpline,
                 1 => PipelineMode::OneEuroFiltered,
                 _ => PipelineMode::Baseline,
+            };
+            let Some(canvas_smooth) = canvas_smooth.upgrade() else {
+                return;
             };
             canvas_smooth.state().borrow_mut().pipeline_mode = new_mode;
             hud_smooth.update_metrics(|m| m.pipeline_mode = new_mode);
@@ -1355,8 +1549,11 @@ impl UniNoteWindow {
         settings_box.append(&dropdown_mode);
 
         settings_popover.set_child(Some(&settings_box));
-        let win_settings_ed = window.clone();
+        let win_settings_ed = window.downgrade();
         btn_settings.connect_clicked(move |_| {
+            let Some(win_settings_ed) = win_settings_ed.upgrade() else {
+                return;
+            };
             let settings_win = crate::settings::UniNoteSettingsWindow::new();
             settings_win.set_transient_for(Some(&win_settings_ed));
             settings_win.set_modal(true);
@@ -1400,11 +1597,14 @@ impl UniNoteWindow {
         let start_top_begin = start_top.clone();
         let max_drag_y_begin = max_drag_y.clone();
         let dock_begin = left_dock.clone();
-        let win_begin = window.clone();
+        let win_begin = window.downgrade();
         gesture_drag.connect_drag_begin(move |_, _, _| {
             let init_y = dock_begin.margin_top() as f64;
             start_top_begin.set(init_y);
-            let win_h = win_begin.height() as f64;
+            let win_h = win_begin
+                .upgrade()
+                .map(|w| w.height() as f64)
+                .unwrap_or(720.0);
             let dock_h = dock_begin.height() as f64;
             let max_y = (win_h - dock_h - 60.0).max(72.0);
             max_drag_y_begin.set(max_y);
@@ -1438,15 +1638,16 @@ impl UniNoteWindow {
         left_dock.append(&slots_box);
 
         let slot_buttons: Rc<RefCell<Vec<Button>>> = Rc::new(RefCell::new(Vec::new()));
+        let slot_buttons_anchor = slot_buttons.clone();
 
         let create_slot_btn = {
             let slot_buttons = slot_buttons.clone();
             let prefs = prefs.clone();
-            let canvas = canvas.clone();
+            let canvas = Rc::downgrade(&canvas);
             let caliber_dot = caliber_dot.clone();
             let tool_buttons = tool_buttons.clone();
             let stroke_preview = stroke_preview.clone();
-            let window = window.clone();
+            let window = window.downgrade();
             let slots_box = slots_box.clone();
 
             Rc::new(move |slot_cfg: PenSlotConfig| -> Button {
@@ -1470,14 +1671,23 @@ impl UniNoteWindow {
 
                 // Clic singolo: attiva lo slot
                 let c_color = canvas.clone();
-                let all_slots = slot_buttons.clone();
-                let slot_self = slot_btn.clone();
+                let all_slots = Rc::downgrade(&slot_buttons);
+                let slot_self = slot_btn.downgrade();
                 let cal_dot_ref = caliber_dot.clone();
                 let tool_btns_ref = tool_buttons.clone();
                 let stroke_prev_ref = stroke_preview.clone();
                 let prefs_click = prefs.clone();
 
                 slot_btn.connect_clicked(move |_| {
+                    let Some(slot_self) = slot_self.upgrade() else {
+                        return;
+                    };
+                    let Some(all_slots) = all_slots.upgrade() else {
+                        return;
+                    };
+                    let Some(c_color) = c_color.upgrade() else {
+                        return;
+                    };
                     let mut active_idx = 0;
                     for (idx, s) in all_slots.borrow().iter().enumerate() {
                         if s == &slot_self {
@@ -1515,16 +1725,22 @@ impl UniNoteWindow {
 
                 // Clic secondario e Long press per aprire il menu contestuale (Modifica Colore / Elimina Penna)
                 let open_context_menu = {
-                    let slot_self = slot_btn.clone();
-                    let all_slots = slot_buttons.clone();
+                    let slot_self = slot_btn.downgrade();
+                    let all_slots = Rc::downgrade(&slot_buttons);
                     let prefs_edit = prefs.clone();
                     let c_color = canvas.clone();
                     let cal_dot_ref = caliber_dot.clone();
                     let stroke_prev_ref = stroke_preview.clone();
                     let win = window.clone();
-                    let slots_box_ref = slots_box.clone();
+                    let slots_box_ref = slots_box.downgrade();
 
                     Rc::new(move || {
+                        let Some(slot_self) = slot_self.upgrade() else {
+                            return;
+                        };
+                        let Some(all_slots) = all_slots.upgrade() else {
+                            return;
+                        };
                         let idx = all_slots.borrow().iter().position(|b| b == &slot_self);
                         if idx.is_none() {
                             return;
@@ -1564,9 +1780,9 @@ impl UniNoteWindow {
                             .css_classes(["dms-menu-item-btn"])
                             .build();
 
-                        let pop_edit = popover.clone();
-                        let all_slots_edit = all_slots.clone();
-                        let slot_self_edit = slot_self.clone();
+                        let pop_edit = popover.downgrade();
+                        let all_slots_edit = Rc::downgrade(&all_slots);
+                        let slot_self_edit = slot_self.downgrade();
                         let prefs_edit_cb = prefs_edit.clone();
                         let win_edit = win.clone();
                         let c_color_edit = c_color.clone();
@@ -1574,7 +1790,21 @@ impl UniNoteWindow {
                         let stroke_prev_edit = stroke_prev_ref.clone();
 
                         btn_edit.connect_clicked(move |_| {
-                            pop_edit.popdown();
+                            if let Some(pop) = pop_edit.upgrade() {
+                                pop.popdown();
+                            }
+                            let Some(win_edit_up) = win_edit.upgrade() else {
+                                return;
+                            };
+                            let Some(all_slots_edit) = all_slots_edit.upgrade() else {
+                                return;
+                            };
+                            let Some(slot_self_edit) = slot_self_edit.upgrade() else {
+                                return;
+                            };
+                            let Some(c_color_edit) = c_color_edit.upgrade() else {
+                                return;
+                            };
                             let current_idx = all_slots_edit
                                 .borrow()
                                 .iter()
@@ -1602,14 +1832,14 @@ impl UniNoteWindow {
                                 current_rgba.3 as f32,
                             );
 
-                            let slot_btn_inner = slot_self_edit.clone();
+                            let slot_btn_inner = slot_self_edit.downgrade();
                             let prefs_cb = prefs_edit_cb.clone();
                             let c_color_cb = c_color_edit.clone();
                             let cal_dot_cb = cal_dot_edit.clone();
                             let stroke_prev_cb = stroke_prev_edit.clone();
 
                             dialog.choose_rgba(
-                                Some(&win_edit),
+                                Some(&win_edit_up),
                                 Some(&initial),
                                 gio::Cancellable::NONE,
                                 move |res| {
@@ -1639,8 +1869,10 @@ impl UniNoteWindow {
 
                                         let new_icon =
                                             create_icon(IconKind::PenLine, 18, Some(rgba));
-                                        slot_btn_inner.set_child(Some(&new_icon));
-                                        slot_btn_inner.set_tooltip_text(Some(&name));
+                                        if let Some(slot_btn_inner) = slot_btn_inner.upgrade() {
+                                            slot_btn_inner.set_child(Some(&new_icon));
+                                            slot_btn_inner.set_tooltip_text(Some(&name));
+                                        }
 
                                         if prefs_cb.borrow().active_slot_index == cur_slot_idx {
                                             c_color_cb.set_pen_color(tuple);
@@ -1677,9 +1909,9 @@ impl UniNoteWindow {
                             ));
                         }
 
-                        let pop_del = popover.clone();
-                        let all_slots_del = all_slots.clone();
-                        let slot_self_del = slot_self.clone();
+                        let pop_del = popover.downgrade();
+                        let all_slots_del = Rc::downgrade(&all_slots);
+                        let slot_self_del = slot_self.downgrade();
                         let prefs_del_cb = prefs_edit.clone();
                         let slots_box_del = slots_box_ref.clone();
                         let c_color_del = c_color.clone();
@@ -1687,7 +1919,18 @@ impl UniNoteWindow {
                         let stroke_prev_del = stroke_prev_ref.clone();
 
                         btn_del.connect_clicked(move |_| {
-                            pop_del.popdown();
+                            if let Some(pop) = pop_del.upgrade() {
+                                pop.popdown();
+                            }
+                            let Some(all_slots_del) = all_slots_del.upgrade() else {
+                                return;
+                            };
+                            let Some(slot_self_del) = slot_self_del.upgrade() else {
+                                return;
+                            };
+                            let Some(c_color_del) = c_color_del.upgrade() else {
+                                return;
+                            };
                             let current_idx = all_slots_del
                                 .borrow()
                                 .iter()
@@ -1698,7 +1941,9 @@ impl UniNoteWindow {
 
                             if prefs_del_cb.borrow_mut().remove_slot(cur_slot_idx) {
                                 let _ = prefs_del_cb.borrow().save();
-                                slots_box_del.remove(&slot_self_del);
+                                if let Some(slots_box_del) = slots_box_del.upgrade() {
+                                    slots_box_del.remove(&slot_self_del);
+                                }
                                 all_slots_del.borrow_mut().remove(cur_slot_idx);
 
                                 let active_idx = prefs_del_cb.borrow().active_slot_index;
@@ -1748,6 +1993,8 @@ impl UniNoteWindow {
             })
         };
 
+        let create_slot_anchor = create_slot_btn.clone();
+
         // Renderizza slot iniziali da preferences
         let active_slot = prefs.borrow().active_slot_index;
         for (i, slot_cfg) in prefs.borrow().slots.iter().enumerate() {
@@ -1766,12 +2013,12 @@ impl UniNoteWindow {
             .css_classes(["dms-add-pen-btn"])
             .build();
 
-        let win_color = window.clone();
+        let win_color = window.downgrade();
         let prefs_add = prefs.clone();
         let slots_box_ref = slots_box.clone();
         let slot_buttons_ref = slot_buttons.clone();
         let create_slot_btn_ref = create_slot_btn.clone();
-        let c_color_add = canvas.clone();
+        let c_color_add = Rc::downgrade(&canvas);
         let cal_dot_add = caliber_dot.clone();
         let tool_btns_add = tool_buttons.clone();
         let stroke_prev_add = stroke_preview.clone();
@@ -1791,12 +2038,18 @@ impl UniNoteWindow {
             let tool_btns_cb = tool_btns_add.clone();
             let stroke_prev_cb = stroke_prev_add.clone();
 
+            let Some(win_color) = win_color.upgrade() else {
+                return;
+            };
             dialog.choose_rgba(
                 Some(&win_color),
                 None::<&gdk::RGBA>,
                 gio::Cancellable::NONE,
                 move |res| {
                     if let Ok(rgba) = res {
+                        let Some(c_color_cb) = c_color_cb.upgrade() else {
+                            return;
+                        };
                         let tuple = (
                             rgba.red() as f64,
                             rgba.green() as f64,
@@ -1884,28 +2137,40 @@ impl UniNoteWindow {
             .css_classes(["dms-zoom-btn"])
             .build();
 
-        let c_page_nav = canvas.clone();
-        let lbl_page_clone1 = lbl_page.clone();
-        let btn_prev_page_clone = btn_prev_page.clone();
-        let btn_next_page_clone = btn_next_page.clone();
+        let lbl_page_clone1 = lbl_page.downgrade();
+        let btn_prev_page_clone = btn_prev_page.downgrade();
+        let btn_next_page_clone = btn_next_page.downgrade();
+        let c_page_nav = Rc::downgrade(&canvas);
         let update_page_lbl = {
-            let c = c_page_nav.clone();
-            let lbl = lbl_page_clone1.clone();
-            let bp = btn_prev_page_clone.clone();
-            let bn = btn_next_page_clone.clone();
+            let c = c_page_nav;
+            let lbl = lbl_page_clone1;
+            let bp = btn_prev_page_clone;
+            let bn = btn_next_page_clone;
             move || {
+                let Some(c) = c.upgrade() else {
+                    return;
+                };
                 let cur = c.current_page_index();
                 let tot = c.total_pages();
-                lbl.set_label(&format!("Pagina {} di {}", cur + 1, tot));
-                bp.set_sensitive(cur > 0);
-                bn.set_sensitive(cur + 1 < tot);
+                if let Some(lbl) = lbl.upgrade() {
+                    lbl.set_label(&format!("Pagina {} di {}", cur + 1, tot));
+                }
+                if let Some(bp) = bp.upgrade() {
+                    bp.set_sensitive(cur > 0);
+                }
+                if let Some(bn) = bn.upgrade() {
+                    bn.set_sensitive(cur + 1 < tot);
+                }
             }
         };
         update_page_lbl();
 
-        let c_prev = canvas.clone();
+        let c_prev = Rc::downgrade(&canvas);
         let upd_prev = update_page_lbl.clone();
         btn_prev_page.connect_clicked(move |_| {
+            let Some(c_prev) = c_prev.upgrade() else {
+                return;
+            };
             let cur = c_prev.current_page_index();
             if cur > 0 {
                 c_prev.scroll_to_page(cur - 1);
@@ -1913,9 +2178,12 @@ impl UniNoteWindow {
             }
         });
 
-        let c_next = canvas.clone();
+        let c_next = Rc::downgrade(&canvas);
         let upd_next = update_page_lbl.clone();
         btn_next_page.connect_clicked(move |_| {
+            let Some(c_next) = c_next.upgrade() else {
+                return;
+            };
             let cur = c_next.current_page_index();
             if cur + 1 < c_next.total_pages() {
                 c_next.scroll_to_page(cur + 1);
@@ -1942,10 +2210,12 @@ impl UniNoteWindow {
             .tooltip_text("Aggiungi Nuova Pagina A4")
             .css_classes(["dms-btn-add-page"])
             .build();
-        let c_add = canvas.clone();
+        let c_add = Rc::downgrade(&canvas);
         let upd_add = update_page_lbl.clone();
         btn_add_page.connect_clicked(move |_| {
-            c_add.add_page(PageBackground::Grid { grid_size: 14.17 });
+            if let Some(c_add) = c_add.upgrade() {
+                c_add.add_page(PageBackground::Grid { grid_size: 14.17 });
+            }
             upd_add();
         });
         notebook_dock_box.append(&btn_add_page);
@@ -1965,9 +2235,11 @@ impl UniNoteWindow {
             .tooltip_text("Ripristina la vista all'origine della lavagna")
             .css_classes(["dms-btn-recenter"])
             .build();
-        let c_recenter = canvas.clone();
+        let c_recenter = Rc::downgrade(&canvas);
         btn_recenter.connect_clicked(move |_| {
-            c_recenter.reset_zoom();
+            if let Some(c_recenter) = c_recenter.upgrade() {
+                c_recenter.reset_zoom();
+            }
         });
         whiteboard_dock_box.append(&btn_recenter);
 
@@ -2026,6 +2298,7 @@ impl UniNoteWindow {
             .build();
 
         let paper_cards: Rc<RefCell<Vec<Button>>> = Rc::new(RefCell::new(Vec::new()));
+        let paper_cards_anchor = paper_cards.clone();
 
         for (i, (card_title, label_text, bg_kind, kind_id)) in grid_options.into_iter().enumerate()
         {
@@ -2145,20 +2418,32 @@ impl UniNoteWindow {
                 card_btn.add_css_class("active");
             }
 
-            let c_bg = canvas.clone();
-            let btn_grid_lbl = btn_grid_select.clone();
-            let pop_close = grid_popover.clone();
-            let all_cards = paper_cards.clone();
-            let this_card = card_btn.clone();
+            let c_bg = Rc::downgrade(&canvas);
+            let btn_grid_lbl = btn_grid_select.downgrade();
+            let pop_close = grid_popover.downgrade();
+            let all_cards = Rc::downgrade(&paper_cards);
+            let this_card = card_btn.downgrade();
 
             card_btn.connect_clicked(move |_| {
-                for c in all_cards.borrow().iter() {
-                    c.remove_css_class("active");
+                let Some(c_bg) = c_bg.upgrade() else {
+                    return;
+                };
+                let Some(this_card) = this_card.upgrade() else {
+                    return;
+                };
+                if let Some(all_cards) = all_cards.upgrade() {
+                    for c in all_cards.borrow().iter() {
+                        c.remove_css_class("active");
+                    }
                 }
                 this_card.add_css_class("active");
-                pop_close.popdown();
+                if let Some(pop_close) = pop_close.upgrade() {
+                    pop_close.popdown();
+                }
                 c_bg.set_current_page_background(bg_kind.clone());
-                btn_grid_lbl.set_label(label_text);
+                if let Some(btn_grid_lbl) = btn_grid_lbl.upgrade() {
+                    btn_grid_lbl.set_label(label_text);
+                }
             });
 
             cards_row.append(&card_btn);
@@ -2168,9 +2453,11 @@ impl UniNoteWindow {
         grid_pop_box.append(&cards_row);
 
         grid_popover.set_child(Some(&grid_pop_box));
-        let grid_pop_ref = grid_popover.clone();
+        let grid_pop_ref = grid_popover.downgrade();
         btn_grid_select.connect_clicked(move |_| {
-            grid_pop_ref.popup();
+            if let Some(pop) = grid_pop_ref.upgrade() {
+                pop.popup();
+            }
         });
         bottom_dock.append(&btn_grid_select);
 
@@ -2203,27 +2490,36 @@ impl UniNoteWindow {
             .css_classes(["dms-zoom-btn"])
             .build();
 
-        let c_z_out = canvas.clone();
+        let c_z_out = Rc::downgrade(&canvas);
         let lbl_z1 = lbl_zoom.clone();
         btn_zoom_out.connect_clicked(move |_| {
+            let Some(c_z_out) = c_z_out.upgrade() else {
+                return;
+            };
             c_z_out.zoom_out();
             let z = (c_z_out.state().borrow().viewport.zoom * 100.0).round() as usize;
             lbl_z1.set_label(&format!("{}%", z));
         });
 
-        let c_z_in = canvas.clone();
+        let c_z_in = Rc::downgrade(&canvas);
         let lbl_z2 = lbl_zoom.clone();
         btn_zoom_in.connect_clicked(move |_| {
+            let Some(c_z_in) = c_z_in.upgrade() else {
+                return;
+            };
             c_z_in.zoom_in();
             let z = (c_z_in.state().borrow().viewport.zoom * 100.0).round() as usize;
             lbl_z2.set_label(&format!("{}%", z));
         });
 
-        let c_z_reset = canvas.clone();
-        let lbl_z3 = lbl_zoom.clone();
+        let c_z_reset = Rc::downgrade(&canvas);
+        let lbl_z3 = lbl_zoom.downgrade();
         let click_gesture = GestureClick::new();
         click_gesture.connect_pressed(move |_, n_press, _, _| {
             if n_press == 2 {
+                let Some(c_z_reset) = c_z_reset.upgrade() else {
+                    return;
+                };
                 let is_wb =
                     c_z_reset.state().borrow().document.format == DocumentFormat::Whiteboard;
                 if is_wb {
@@ -2232,16 +2528,20 @@ impl UniNoteWindow {
                     c_z_reset.reset_zoom();
                 }
                 let z = (c_z_reset.state().borrow().viewport.zoom * 100.0).round() as usize;
-                lbl_z3.set_label(&format!("{}%", z));
+                if let Some(lbl_z3) = lbl_z3.upgrade() {
+                    lbl_z3.set_label(&format!("{}%", z));
+                }
             }
         });
         lbl_zoom.add_controller(click_gesture);
 
         // Sincronizzazione fluida continua con GestureZoom / pinch touch
-        let lbl_zoom_live = lbl_zoom.clone();
+        let lbl_zoom_live = lbl_zoom.downgrade();
         canvas.connect_zoom_changed(move |zoom| {
             let pct = (zoom * 100.0).round() as usize;
-            lbl_zoom_live.set_label(&format!("{}%", pct));
+            if let Some(lbl_zoom_live) = lbl_zoom_live.upgrade() {
+                lbl_zoom_live.set_label(&format!("{}%", pct));
+            }
         });
 
         zoom_segment.append(&btn_zoom_out);
@@ -2265,12 +2565,18 @@ impl UniNoteWindow {
         // 7. SCORCIATOIE DA TASTIERA GLOBALI
         // =========================================================================
         let key_controller = EventControllerKey::new();
-        let c_keys = canvas.clone();
-        let win_keys = window.clone();
+        let c_keys = Rc::downgrade(&canvas);
+        let win_keys = window.downgrade();
         let d_keys = dashboard.clone();
         let hud_keys = hud.clone();
         let lbl_zoom_sync = lbl_zoom.clone();
         key_controller.connect_key_pressed(move |_ctrl, keyval, _keycode, modifier| {
+            let Some(c_keys) = c_keys.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            let Some(win_keys) = win_keys.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
             let is_ctrl = modifier.contains(gdk::ModifierType::CONTROL_MASK);
             let is_shift = modifier.contains(gdk::ModifierType::SHIFT_MASK);
 
@@ -2412,44 +2718,67 @@ impl UniNoteWindow {
             p6_init.add_css_class("light-theme");
         }
 
-        let win_sm = window.clone();
-        let p1_sm = thick_popover.clone();
-        let p2_sm = export_popover.clone();
-        let p3_sm = settings_popover.clone();
-        let p4_sm = grid_popover.clone();
-        let p5_sm = eraser_popover.clone();
-        let p6_sm = laser_popover.clone();
-        let d_sm = dashboard.clone();
-        libadwaita::StyleManager::default().connect_dark_notify(move |sm| {
+        // Listener debole: nessun riferimento forte alla finestra, ai popover o alla dashboard.
+        let win_sm = window.downgrade();
+        let p1_sm = thick_popover.downgrade();
+        let p2_sm = export_popover.downgrade();
+        let p3_sm = settings_popover.downgrade();
+        let p4_sm = grid_popover.downgrade();
+        let p5_sm = eraser_popover.downgrade();
+        let p6_sm = laser_popover.downgrade();
+        let d_sm = Rc::downgrade(&dashboard);
+        let sm_handler_slot: Rc<RefCell<Option<glib::SignalHandlerId>>> =
+            Rc::new(RefCell::new(None));
+        let sm = libadwaita::StyleManager::default();
+        let sm_handler = sm.connect_dark_notify(move |sm| {
             let is_dark = sm.is_dark();
-            if is_dark {
-                win_sm.remove_css_class("light-theme");
-                p1_sm.remove_css_class("light-theme");
-                p2_sm.remove_css_class("light-theme");
-                p3_sm.remove_css_class("light-theme");
-                p4_sm.remove_css_class("light-theme");
-                p5_sm.remove_css_class("light-theme");
-                p6_sm.remove_css_class("light-theme");
-            } else {
-                win_sm.add_css_class("light-theme");
-                p1_sm.add_css_class("light-theme");
-                p2_sm.add_css_class("light-theme");
-                p3_sm.add_css_class("light-theme");
-                p4_sm.add_css_class("light-theme");
-                p5_sm.add_css_class("light-theme");
-                p6_sm.add_css_class("light-theme");
+            let update = |widget: &gtk4::Widget| {
+                if is_dark {
+                    widget.remove_css_class("light-theme");
+                } else {
+                    widget.add_css_class("light-theme");
+                }
+            };
+            if let Some(win_sm) = win_sm.upgrade() {
+                update(win_sm.upcast_ref::<gtk4::Widget>());
             }
-            d_sm.refresh();
+            for pop in [&p1_sm, &p2_sm, &p3_sm, &p4_sm, &p5_sm, &p6_sm] {
+                if let Some(pop) = pop.upgrade() {
+                    update(pop.upcast_ref::<gtk4::Widget>());
+                }
+            }
+            if let Some(d_sm) = d_sm.upgrade() {
+                d_sm.refresh();
+            }
         });
+        *sm_handler_slot.borrow_mut() = Some(sm_handler);
 
-        // Connessione dei segnali della Dashboard
-        let c_open = canvas.clone();
-        let s_open = stack.clone();
-        let w_open = window.clone();
-        let d_open = dashboard.clone();
-        let nb_open = notebook_dock_box.clone();
-        let wb_open = whiteboard_dock_box.clone();
+        // Connessione dei segnali della Dashboard (riferimenti deboli a finestra/stack/canvas/dashboard)
+        let c_open = Rc::downgrade(&canvas);
+        let s_open = stack.downgrade();
+        let w_open = window.downgrade();
+        let d_open = Rc::downgrade(&dashboard);
+        let nb_open = notebook_dock_box.downgrade();
+        let wb_open = whiteboard_dock_box.downgrade();
         dashboard.connect_open_document(move |path| {
+            let (
+                Some(c_open),
+                Some(s_open),
+                Some(w_open),
+                Some(d_open),
+                Some(nb_open),
+                Some(wb_open),
+            ) = (
+                c_open.upgrade(),
+                s_open.upgrade(),
+                w_open.upgrade(),
+                d_open.upgrade(),
+                nb_open.upgrade(),
+                wb_open.upgrade(),
+            )
+            else {
+                return;
+            };
             let is_pdf = path
                 .extension()
                 .and_then(|ext| ext.to_str())
@@ -2463,11 +2792,26 @@ impl UniNoteWindow {
                         path.display(),
                         e
                     );
+                    show_error_dialog(
+                        &w_open,
+                        "Errore apertura PDF",
+                        &format!("Impossibile aprire {}: {}", path.display(), e),
+                    );
                     return;
                 }
                 register_recent_from_canvas(&c_open, &d_open);
-            } else {
-                let _ = c_open.open_file(path);
+            } else if let Err(e) = c_open.open_file(path.clone()) {
+                eprintln!(
+                    "Errore durante l'apertura del documento {}: {}",
+                    path.display(),
+                    e
+                );
+                show_error_dialog(
+                    &w_open,
+                    "Errore apertura documento",
+                    &format!("Impossibile aprire {}: {}", path.display(), e),
+                );
+                return;
             }
             let is_wb = c_open.document_format() == DocumentFormat::Whiteboard;
             nb_open.set_visible(!is_wb);
@@ -2478,13 +2822,31 @@ impl UniNoteWindow {
             s_open.set_visible_child_name("editor");
         });
 
-        let c_create = canvas.clone();
-        let s_create = stack.clone();
-        let w_create = window.clone();
-        let nb_create = notebook_dock_box.clone();
-        let wb_create = whiteboard_dock_box.clone();
-        let d_create = dashboard.clone();
+        let c_create = Rc::downgrade(&canvas);
+        let s_create = stack.downgrade();
+        let w_create = window.downgrade();
+        let nb_create = notebook_dock_box.downgrade();
+        let wb_create = whiteboard_dock_box.downgrade();
+        let d_create = Rc::downgrade(&dashboard);
         dashboard.connect_create_document(move |title, format, bg| {
+            let (
+                Some(c_create),
+                Some(s_create),
+                Some(w_create),
+                Some(nb_create),
+                Some(wb_create),
+                Some(d_create),
+            ) = (
+                c_create.upgrade(),
+                s_create.upgrade(),
+                w_create.upgrade(),
+                nb_create.upgrade(),
+                wb_create.upgrade(),
+                d_create.upgrade(),
+            )
+            else {
+                return;
+            };
             let store = d_create.store();
             let active_dir = d_create.current_folder();
             if !active_dir.exists() {
@@ -2545,34 +2907,62 @@ impl UniNoteWindow {
             s_create.set_visible_child_name("editor");
         });
 
-        let c_import = canvas.clone();
-        let s_import = stack.clone();
-        let w_import = window.clone();
-        let d_import = dashboard.clone();
-        let nb_import = notebook_dock_box.clone();
-        let wb_import = whiteboard_dock_box.clone();
-        dashboard.connect_import_pdf(move |path| match c_import.create_from_pdf(&path) {
-            Ok(_) => {
-                register_recent_from_canvas(&c_import, &d_import);
-                let is_wb = c_import.document_format() == DocumentFormat::Whiteboard;
-                nb_import.set_visible(!is_wb);
-                wb_import.set_visible(is_wb);
-                c_import.center_page_1();
-                let title = c_import.document_title();
-                w_import.set_title(Some(&format!("UniNote — {}", title)));
-                s_import.set_visible_child_name("editor");
-            }
-            Err(e) => {
-                eprintln!(
-                    "Errore durante l'importazione del PDF {}: {}",
-                    path.display(),
-                    e
-                );
+        let c_import = Rc::downgrade(&canvas);
+        let s_import = stack.downgrade();
+        let w_import = window.downgrade();
+        let d_import = Rc::downgrade(&dashboard);
+        let nb_import = notebook_dock_box.downgrade();
+        let wb_import = whiteboard_dock_box.downgrade();
+        dashboard.connect_import_pdf(move |path| {
+            let (
+                Some(c_import),
+                Some(s_import),
+                Some(w_import),
+                Some(d_import),
+                Some(nb_import),
+                Some(wb_import),
+            ) = (
+                c_import.upgrade(),
+                s_import.upgrade(),
+                w_import.upgrade(),
+                d_import.upgrade(),
+                nb_import.upgrade(),
+                wb_import.upgrade(),
+            )
+            else {
+                return;
+            };
+            match c_import.create_from_pdf(&path) {
+                Ok(_) => {
+                    register_recent_from_canvas(&c_import, &d_import);
+                    let is_wb = c_import.document_format() == DocumentFormat::Whiteboard;
+                    nb_import.set_visible(!is_wb);
+                    wb_import.set_visible(is_wb);
+                    c_import.center_page_1();
+                    let title = c_import.document_title();
+                    w_import.set_title(Some(&format!("UniNote — {}", title)));
+                    s_import.set_visible_child_name("editor");
+                }
+                Err(e) => {
+                    eprintln!(
+                        "Errore durante l'importazione del PDF {}: {}",
+                        path.display(),
+                        e
+                    );
+                    show_error_dialog(
+                        &w_import,
+                        "Errore importazione PDF",
+                        &format!("Impossibile importare {}: {}", path.display(), e),
+                    );
+                }
             }
         });
 
-        let win_settings_dash = window.clone();
+        let win_settings_dash = window.downgrade();
         dashboard.connect_open_settings(move || {
+            let Some(win_settings_dash) = win_settings_dash.upgrade() else {
+                return;
+            };
             let settings_win = crate::settings::UniNoteSettingsWindow::new();
             settings_win.set_transient_for(Some(&win_settings_dash));
             settings_win.set_modal(true);
@@ -2587,10 +2977,55 @@ impl UniNoteWindow {
 
         // Salvataggio garantito prima della chiusura della finestra: committa l'editor inline
         // e attende lo svuotamento della coda FIFO del worker di storage.
-        let c_close = canvas.clone();
+        let c_close = Rc::downgrade(&canvas);
+        let sm_close = libadwaita::StyleManager::default();
+        let sm_slot_close = sm_handler_slot.clone();
         window.connect_close_request(move |_| {
-            c_close.flush_finalize();
+            if let Some(handler) = sm_slot_close.borrow_mut().take() {
+                sm_close.disconnect(handler);
+            }
+            if let Some(c_close) = c_close.upgrade() {
+                c_close.flush_finalize();
+            }
             glib::Propagation::Proceed
+        });
+
+        // Ancora i riferimenti Rc alla vita della finestra: alla distruzione vengono rilasciati
+        // esplicitamente, evitando che le closure dei widget li mantengano in vita.
+        let destroy_anchors = Rc::new(RefCell::new(Some((
+            canvas.clone(),
+            dashboard.clone(),
+            thick_preset_anchor,
+            radius_preset_anchor,
+            laser_preset_anchor,
+            tool_buttons_anchor,
+            slot_buttons_anchor,
+            paper_cards_anchor,
+            create_slot_anchor,
+            vec![
+                thick_popover.clone(),
+                export_popover.clone(),
+                settings_popover.clone(),
+                grid_popover.clone(),
+                eraser_popover.clone(),
+                laser_popover.clone(),
+            ],
+        ))));
+        let sm_destroy = libadwaita::StyleManager::default();
+        let sm_slot_destroy = sm_handler_slot.clone();
+        window.connect_destroy(move |_| {
+            if let Some(handler) = sm_slot_destroy.borrow_mut().take() {
+                sm_destroy.disconnect(handler);
+            }
+            // I popover parentati manualmente devono essere sganciati prima della
+            // finalizzazione della finestra per evitare warning/leak GTK.
+            if let Some((_canvas, _dashboard, _p1, _p2, _p3, _p4, _p5, _p6, _p7, popovers)) =
+                destroy_anchors.borrow_mut().take()
+            {
+                for popover in popovers {
+                    popover.unparent();
+                }
+            }
         });
 
         let win = Self {
@@ -2658,15 +3093,36 @@ impl UniNoteWindow {
                         path.display(),
                         e
                     );
-                    Self::new(app)
+                    let win = Self::new(app);
+                    show_error_dialog(
+                        &win.window,
+                        "Errore apertura PDF",
+                        &format!("Impossibile aprire {}: {}", path.display(), e),
+                    );
+                    win
                 }
             }
         } else {
             let win = Self::new(app);
-            let _ = win.canvas.open_file(path.to_path_buf());
-            win.sync_dock_mode();
-            win.canvas.center_page_1();
-            win.show_editor();
+            match win.canvas.open_file(path.to_path_buf()) {
+                Ok(()) => {
+                    win.sync_dock_mode();
+                    win.canvas.center_page_1();
+                    win.show_editor();
+                }
+                Err(e) => {
+                    eprintln!(
+                        "Errore durante l'apertura del documento {}: {}",
+                        path.display(),
+                        e
+                    );
+                    show_error_dialog(
+                        &win.window,
+                        "Errore apertura documento",
+                        &format!("Impossibile aprire {}: {}", path.display(), e),
+                    );
+                }
+            }
             win
         }
     }
@@ -2722,6 +3178,79 @@ impl UniNoteWindow {
     pub fn present(&self) {
         self.window.present();
     }
+}
+
+/// Mostra un dialogo di errore non bloccante sul thread GTK.
+fn show_error_dialog(parent: &impl IsA<gtk4::Window>, title: &str, message: &str) {
+    let dialog = gtk4::AlertDialog::builder()
+        .message(title)
+        .detail(message)
+        .modal(true)
+        .build();
+    dialog.show(Some(parent));
+}
+
+/// Riconosce in modo restrittivo un documento auto-nominato dal sistema ("Nuova nota N")
+/// verificando anche che il nome del file corrisponda al titolo.
+pub fn is_auto_named_document(title: &str, file_path: Option<&std::path::Path>) -> bool {
+    let Some(rest) = title.strip_prefix("Nuova nota ") else {
+        return false;
+    };
+    let Ok(number) = rest.parse::<usize>() else {
+        return false;
+    };
+    if number == 0 || number.to_string() != rest {
+        return false;
+    }
+    let Some(path) = file_path else {
+        return false;
+    };
+    let stem_matches = path.file_stem().and_then(|s| s.to_str()) == Some(title);
+    let ext_matches = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("uninote"));
+    stem_matches && ext_matches
+}
+
+/// Rimuove il file della nota e gli eventuali sidecar SQLite `-wal`/`-shm`.
+fn remove_note_and_sidecars(path: &std::path::Path) -> Result<(), String> {
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let sidecar = std::path::PathBuf::from(sidecar);
+        if sidecar.exists() {
+            std::fs::remove_file(&sidecar).map_err(|e| {
+                format!(
+                    "Impossibile rimuovere il file temporaneo {}: {e}",
+                    sidecar.display()
+                )
+            })?;
+        }
+    }
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("Impossibile eliminare {}: {e}", path.display())),
+    }
+}
+
+/// Elimina una nota auto-nominata fermando prima il worker, pulendo i sidecar e
+/// azzerando lo stato del canvas per non ricreare il file dopo la rimozione.
+pub fn delete_auto_named_document(
+    canvas: &NoteCanvas,
+    path: &std::path::Path,
+) -> Result<(), String> {
+    // Chiude e attende il worker SQLite, committendo l'editor inline.
+    canvas.flush_finalize();
+    if let Err(err) = remove_note_and_sidecars(path) {
+        // Il file principale è ancora sul disco: ripristina l'autosave sul documento corrente.
+        let _ = canvas.save_as(path.to_path_buf());
+        return Err(err);
+    }
+    // Sgancia il documento precedente dal percorso eliminato.
+    canvas.load_document(uninote_core::Document::new_empty("Quaderno Senza Titolo"));
+    Ok(())
 }
 
 /// Registra/aggiorna nei recenti il documento attualmente collegato a un file su disco.
