@@ -265,9 +265,104 @@ jobs:
           path: "*.pkg.tar.zst"
           if-no-files-found: error
 
+  build-appimage:
+    name: Build AppImage (Linux x86_64)
+    needs: verify-version
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.inputs.tag_name || github.ref }}
+          persist-credentials: false
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libgtk-4-dev \
+            libadwaita-1-dev \
+            libcairo2-dev \
+            libpoppler-glib-dev \
+            libsqlite3-dev \
+            librsvg2-common \
+            libgdk-pixbuf-2.0-dev \
+            libglib2.0-bin \
+            pkg-config \
+            gsettings-desktop-schemas \
+            appstream \
+            desktop-file-utils \
+            xvfb
+
+      - name: Setup Rust toolchain (stable)
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: release-appimage
+
+      - name: Validate desktop entry and AppStream metainfo
+        run: |
+          desktop-file-validate data/org.uninote.UniNote.desktop
+          appstreamcli validate --no-net data/org.uninote.UniNote.metainfo.xml
+
+      - name: Build AppImage
+        env:
+          RAW_TAG: ${{ github.event.inputs.tag_name || github.ref }}
+        run: |
+          set -euo pipefail
+          VERSION="${RAW_TAG#refs/tags/}"
+          VERSION="${VERSION#v}"
+          bash scripts/build_appimage.sh "${VERSION}"
+
+      - name: Smoke test AppImage
+        env:
+          RAW_TAG: ${{ github.event.inputs.tag_name || github.ref }}
+        run: |
+          set -euo pipefail
+          VERSION="${RAW_TAG#refs/tags/}"
+          VERSION="${VERSION#v}"
+          APPIMAGE="$(find "$PWD/dist" -maxdepth 1 -name "uninote-v${VERSION}-linux-x86_64.AppImage" -print -quit)"
+          test -x "${APPIMAGE}"
+          (cd "$PWD/dist" && sha256sum -c "$(basename "${APPIMAGE}").sha256")
+          SMOKE_DIR="$(mktemp -d)"
+          mkdir -p "${SMOKE_DIR}/home/.cache"
+          (
+            cd "${SMOKE_DIR}"
+            "${APPIMAGE}" --appimage-extract >/dev/null
+          )
+          VERSION_OUT="$("${SMOKE_DIR}/squashfs-root/AppRun" --version)"
+          test "${VERSION_OUT}" = "uninote ${VERSION}"
+          set +e
+          HOME="${SMOKE_DIR}/home" XDG_CACHE_HOME="${SMOKE_DIR}/home/.cache" \
+            GTK_A11Y=none xvfb-run --auto-servernum timeout 5s \
+            "${SMOKE_DIR}/squashfs-root/AppRun" >"${SMOKE_DIR}/gui.out" 2>"${SMOKE_DIR}/gui.err"
+          rc=$?
+          set -e
+          if [ "${rc}" -ne 124 ] && [ "${rc}" -ne 143 ]; then
+            echo "Smoke test GUI fallito (exit ${rc}):" >&2
+            cat "${SMOKE_DIR}/gui.out" "${SMOKE_DIR}/gui.err" >&2
+            exit 1
+          fi
+          if grep -Eq "error while loading shared libraries|symbol lookup error|Failed to load module|cannot open shared object" "${SMOKE_DIR}/gui.err"; then
+            cat "${SMOKE_DIR}/gui.err" >&2
+            exit 1
+          fi
+          rm -rf "${SMOKE_DIR}"
+
+      - name: Upload AppImage Artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: appimage
+          path: dist/uninote-v*-linux-x86_64.AppImage*
+          if-no-files-found: error
+
   create-release:
     name: Publish GitHub Release
-    needs: [verify-version, build-tarball, build-flatpak, build-arch]
+    needs: [verify-version, build-tarball, build-flatpak, build-arch, build-appimage]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -337,6 +432,13 @@ jobs:
               echo '```bash'
               echo "tar -xzf uninote-v${TAG}-linux-x86_64.tar.gz"
               echo "cd uninote-v${TAG}-linux-x86_64 && ./install.sh"
+              echo '```'
+              echo
+              echo "#### 🖼️ AppImage Portatile (Linux x86_64)"
+              echo '```bash'
+              echo "sha256sum -c uninote-v${TAG}-linux-x86_64.AppImage.sha256"
+              echo "chmod +x uninote-v${TAG}-linux-x86_64.AppImage"
+              echo "./uninote-v${TAG}-linux-x86_64.AppImage"
               echo '```'
               echo
               echo "#### 🏗️ Arch Linux / CachyOS (Pacchetto precompilato)"
