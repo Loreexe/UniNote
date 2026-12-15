@@ -20,7 +20,7 @@ env:
 jobs:
   verify-version:
     name: Verify release metadata and quality gate
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -69,7 +69,7 @@ jobs:
   build-tarball:
     name: Build Standalone Tarball (Linux x86_64)
     needs: verify-version
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -181,7 +181,7 @@ jobs:
   build-flatpak:
     name: Build Flatpak Bundle (.flatpak)
     needs: verify-version
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     container:
       image: bilelmoussaoui/flatpak-github-actions:gnome-47@sha256:1bcc94399a82b7102820ac91037971fa61577c1cda1ffac0145ad12ce606e8c4
       options: --privileged
@@ -209,7 +209,7 @@ jobs:
   build-arch:
     name: Build Arch Package (.pkg.tar.zst)
     needs: verify-version
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     container:
       image: archlinux:base-devel@sha256:4ae23828f35c51930f5c86bb48832100e371907cd9762bd1a1ff5dcee6dae062
     steps:
@@ -268,7 +268,7 @@ jobs:
   build-appimage:
     name: Build AppImage (Linux x86_64)
     needs: verify-version
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -363,7 +363,7 @@ jobs:
   create-release:
     name: Publish GitHub Release
     needs: [verify-version, build-tarball, build-flatpak, build-arch, build-appimage]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
